@@ -44,7 +44,7 @@ __global__ void rmsnorm_residual_bf16_weight_kernel(float* x,
         float x_val = cur_x[h];
         float res_val = cur_res[h];
         
-        // 🎯 Сложение остаточного потока с принудительной упаковкой в сетку Bfloat16
+        // 🎯 Остаточное сложение сохраняет строгую эмуляцию шины Bfloat16
         res_val += x_val;
         res_val = __bfloat162float(__float2bfloat16(res_val));
         
@@ -65,7 +65,6 @@ __global__ void rmsnorm_residual_bf16_weight_kernel(float* x,
     for (size_t h = threadIdx.x; h < hidden_dim; h += blockDim.x) {
         float w_val = __bfloat162float(weight[h]);
         float out_val = cur_res[h] * rsqrt * w_val;
-        // 🎯 Выход нормализации также сохраняет семантику Bfloat16 буфера
         cur_x[h] = __bfloat162float(__float2bfloat16(out_val));
     }
 }
@@ -98,9 +97,8 @@ __global__ void rmsnorm_bf16_weight_kernel(const float* __restrict__ input,
     float rsqrt = s_rsqrt;
     for (size_t idx = threadIdx.x; idx < hidden_dim; idx += blockDim.x) {
         float w_val = __bfloat162float(weight[idx]);
-        float out_val = cur_input[idx] * rsqrt * w_val;
-        // 🎯 Гарантируем, что на вход lm_head пойдут строго усеченные значения
-        cur_output[idx] = __bfloat162float(__float2bfloat16(out_val));
+        // 🎯 Снимаем принудительное усечение: lm_head получает кристально чистый сигнал
+        cur_output[idx] = cur_input[idx] * rsqrt * w_val;
     }
 }
 

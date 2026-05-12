@@ -31,6 +31,7 @@ static std::vector<float> load_golden_dump(const std::string& filename, size_t n
 
 // Структура для хранения метрик деградации вектора
 struct TelemetryMetrics {
+    int max_error_idx;
     double rmse;
     double max_abs_error;
     double cosine_similarity;
@@ -43,6 +44,7 @@ static TelemetryMetrics compute_vector_telemetry(const std::vector<float>& golde
     double dot_product = 0.0;
     double norm_golden = 0.0;
     double norm_actual = 0.0;
+    int max_error_idx = 0;
 
     for (size_t i = 0; i < n; ++i) {
         double g = static_cast<double>(golden[i]);
@@ -50,7 +52,10 @@ static TelemetryMetrics compute_vector_telemetry(const std::vector<float>& golde
         double err = std::abs(g - a);
 
         sum_sq_err += err * err;
-        if (err > max_err) max_err = err;
+        if (err > max_err) {
+            max_err = err;
+            max_error_idx = i;
+        }
 
         dot_product += g * a;
         norm_golden += g * g;
@@ -63,6 +68,7 @@ static TelemetryMetrics compute_vector_telemetry(const std::vector<float>& golde
     
     double denom = std::sqrt(norm_golden) * std::sqrt(norm_actual);
     metrics.cosine_similarity = (denom > 1e-9) ? (dot_product / denom) : 0.0;
+    metrics.max_error_idx = max_error_idx;
     
     return metrics;
 }
@@ -176,15 +182,6 @@ TEST(EngineVerificationTest, LayerByLayerComparison) {
 
         // --- 3. Выходная проекция Внимания и нормализация перед MLP ---
         engine.step_attention_out(l);
-
-        if (l == 31) {
-            CUDA_CHECK(cudaDeviceSynchronize());
-            CUDA_CHECK(cudaMemcpy(h_gpu_buffer.data(), engine.d_X_accum, hidden_dim * sizeof(float), cudaMemcpyDeviceToHost));
-            std::vector<float> g_attn_out = load_golden_dump("layer_31_post_attn.bin", hidden_dim); // если есть такой дамп
-            TelemetryMetrics m = compute_vector_telemetry(g_attn_out, h_gpu_buffer);
-            std::cout << "  [Debug L31] Post-Attention RMSE: " << m.rmse << "\n";
-        }
-
         engine.step_mlp_norm(l);
 
         // --- 4. Проекции MLP (Gate & Up) ---

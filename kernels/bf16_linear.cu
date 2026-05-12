@@ -17,8 +17,8 @@ __global__ void bf16_gemv_warp_kernel(const __nv_bfloat16* __restrict__ W_bf16,
 
     float dot = 0.0f;
     for (size_t col = lane; col < K; col += 32) {
+        // Чистая аппаратная конвертация: X уже деквантован и обрезан шиной памяти
         float w_val = __bfloat162float(cur_W_row[col]);
-        // Входной буфер X уже идеально согласован с сеткой Bfloat16 на этапе нормализации
         dot += w_val * X[col];
     }
 

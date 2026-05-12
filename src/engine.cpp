@@ -12,11 +12,9 @@
 BlackwellEngine::BlackwellEngine(const std::string& index_path, size_t max_seq_len) 
     : loader(index_path), arena(loader, max_seq_len) 
 {
-    // 1. Bind core activation buffers from the arena
     d_X_accum = arena.get_activation_buffer_A();
     d_X_norm  = arena.get_activation_buffer_B();
 
-    // 2. Allocate layer-scoped compute buffers once
     CUDA_CHECK(cudaMalloc(&d_Q, 32 * 128 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_K, 8 * 128 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_V, 8 * 128 * sizeof(float)));
@@ -28,17 +26,18 @@ BlackwellEngine::BlackwellEngine(const std::string& index_path, size_t max_seq_l
 
     CUDA_CHECK(cudaMalloc(&d_logits, vocab_size * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_next_token, sizeof(int)));
+    
+    // 🎯 Выделяем 2 ячейки float под детерминированный скейл токена
+    CUDA_CHECK(cudaMalloc(&d_token_scale, 2 * sizeof(float)));
 }
 
 BlackwellEngine::~BlackwellEngine() {
     cudaFree(d_Q); cudaFree(d_K); cudaFree(d_V);
     cudaFree(d_Attn_out); cudaFree(d_Gate); cudaFree(d_Up); cudaFree(d_Swiglu_out);
     cudaFree(d_logits); cudaFree(d_next_token);
+    cudaFree(d_token_scale);
 }
 
-// ============================================================================
-// STAGE 1: Embedding
-// ============================================================================
 void BlackwellEngine::step_embedding(int token_id) {
     CudaVector<int> d_tokens(1);
     std::vector<int> h_tokens = {token_id};
@@ -50,9 +49,6 @@ void BlackwellEngine::step_embedding(int token_id) {
     launch_bf16_embedding_kernel(d_tokens, d_embed_table, d_X_accum, 1, hidden_dim);
 }
 
-// ============================================================================
-// STAGE 2: Granular Attention
-// ============================================================================
 void BlackwellEngine::step_attention_norm(int layer_idx) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".";
     const void* d_w = arena.get_weight_ptr(prefix + "input_layernorm.weight");
@@ -62,13 +58,16 @@ void BlackwellEngine::step_attention_norm(int layer_idx) {
 void BlackwellEngine::step_attention_qkv_projections(int layer_idx) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".";
     
+    // 🎯 Перед проекциями один раз рассчитываем идеальный Per-Token скейл для нормализованного потока
+    launch_quantize_per_token_kernel(d_X_norm, d_token_scale, hidden_dim);
+    
     auto proj = [&](const std::string& name, float* out, size_t M) {
         const void* w   = arena.get_weight_ptr(prefix + "self_attn." + name + ".weight");
         const void* w_s = arena.get_weight_ptr(prefix + "self_attn." + name + ".weight_scale");
-        // Safely retrieve input_scale if present, pass nullptr otherwise
         const void* i_s = arena.get_weight_ptr_optional(prefix + "self_attn." + name + ".input_scale");
         
-        launch_fp8_gemv_kernel(w, d_X_norm, w_s, i_s, out, M, hidden_dim, 1);
+        // Передаем d_token_scale в ядро. Если i_s присутствует, ядро использует его, иначе берет наш динамический
+        launch_fp8_gemv_kernel(w, d_X_norm, w_s, i_s, d_token_scale, out, M, hidden_dim, 1);
     };
     proj("q_proj", d_Q, 4096); 
     proj("k_proj", d_K, 1024); 
@@ -82,16 +81,17 @@ void BlackwellEngine::step_attention_math(int layer_idx, int pos) {
 
 void BlackwellEngine::step_attention_out(int layer_idx) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".";
+    
+    // 🎯 Рассчитываем скейл для выхода внимания перед сверткой остаточным ядром
+    launch_quantize_per_token_kernel(d_Attn_out, d_token_scale, hidden_dim);
+
     const void* o_w   = arena.get_weight_ptr(prefix + "self_attn.o_proj.weight");
     const void* o_w_s = arena.get_weight_ptr(prefix + "self_attn.o_proj.weight_scale");
     const void* o_i_s = arena.get_weight_ptr_optional(prefix + "self_attn.o_proj.input_scale");
     
-    launch_fp8_gemv_residual_kernel(o_w, d_Attn_out, o_w_s, o_i_s, d_X_accum, hidden_dim, hidden_dim, 1);
+    launch_fp8_gemv_residual_kernel(o_w, d_Attn_out, o_w_s, o_i_s, d_token_scale, d_X_accum, hidden_dim, hidden_dim, 1);
 }
 
-// ============================================================================
-// STAGE 3: Granular MLP
-// ============================================================================
 void BlackwellEngine::step_mlp_norm(int layer_idx) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".";
     const void* d_w = arena.get_weight_ptr(prefix + "post_attention_layernorm.weight");
@@ -100,32 +100,35 @@ void BlackwellEngine::step_mlp_norm(int layer_idx) {
 
 void BlackwellEngine::step_mlp_projections(int layer_idx) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".";
+    
+    // 🎯 Оцениваем скейл токена перед входом в широкие слои перцептрона
+    launch_quantize_per_token_kernel(d_X_norm, d_token_scale, hidden_dim);
 
     const void* gate_w   = arena.get_weight_ptr(prefix + "mlp.gate_proj.weight");
     const void* gate_w_s = arena.get_weight_ptr(prefix + "mlp.gate_proj.weight_scale");
     const void* gate_i_s = arena.get_weight_ptr_optional(prefix + "mlp.gate_proj.input_scale");
-    launch_fp8_gemv_kernel(gate_w, d_X_norm, gate_w_s, gate_i_s, d_Gate, intermediate_dim, hidden_dim, 1);
+    launch_fp8_gemv_kernel(gate_w, d_X_norm, gate_w_s, gate_i_s, d_token_scale, d_Gate, intermediate_dim, hidden_dim, 1);
 
     const void* up_w   = arena.get_weight_ptr(prefix + "mlp.up_proj.weight");
     const void* up_w_s = arena.get_weight_ptr(prefix + "mlp.up_proj.weight_scale");
     const void* up_i_s = arena.get_weight_ptr_optional(prefix + "mlp.up_proj.input_scale");
-    launch_fp8_gemv_kernel(up_w, d_X_norm, up_w_s, up_i_s, d_Up, intermediate_dim, hidden_dim, 1);
+    launch_fp8_gemv_kernel(up_w, d_X_norm, up_w_s, up_i_s, d_token_scale, d_Up, intermediate_dim, hidden_dim, 1);
 }
 
 void BlackwellEngine::step_mlp_out(int layer_idx) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".";
 
     launch_fused_swiglu_kernel(d_Gate, d_Up, d_Swiglu_out, intermediate_dim);
+    
+    // 🎯 Рассчитываем скейл для широкого вектора (14336 элементов) перед сжатием в down_proj
+    launch_quantize_per_token_kernel(d_Swiglu_out, d_token_scale, intermediate_dim);
 
     const void* down_w   = arena.get_weight_ptr(prefix + "mlp.down_proj.weight");
     const void* down_w_s = arena.get_weight_ptr(prefix + "mlp.down_proj.weight_scale");
     const void* down_i_s = arena.get_weight_ptr_optional(prefix + "mlp.down_proj.input_scale");
-    launch_fp8_gemv_residual_kernel(down_w, d_Swiglu_out, down_w_s, down_i_s, d_X_accum, hidden_dim, intermediate_dim, 1);
+    launch_fp8_gemv_residual_kernel(down_w, d_Swiglu_out, down_w_s, down_i_s, d_token_scale, d_X_accum, hidden_dim, intermediate_dim, 1);
 }
 
-// ============================================================================
-// STAGE 4: Final Operations
-// ============================================================================
 void BlackwellEngine::step_final_ops() {
     const void* d_w = arena.get_weight_ptr("model.norm.weight");
     launch_rmsnorm_kernel(d_X_accum, d_X_norm, d_w, 1, hidden_dim);
@@ -136,9 +139,6 @@ void BlackwellEngine::step_final_ops() {
     launch_argmax_kernel(d_logits, d_next_token, vocab_size);
 }
 
-// ============================================================================
-// Full Engine Inference
-// ============================================================================
 int BlackwellEngine::forward(int token_id, int pos) {
     step_embedding(token_id);
     

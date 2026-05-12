@@ -43,16 +43,24 @@ TEST_F(Fp8LinearTests, GemvDecodingCorrectness) {
     CudaVector<float>         d_X(K);         d_X.upload(h_X);
     CudaVector<__nv_bfloat16> d_scales(M);    d_scales.upload(h_scales_bf16);
     CudaVector<float>         d_Y(M);
+    
+    // 🎯 Выделяем буфер под динамический скейл токена (scale и inv_scale)
+    CudaVector<float>         d_token_scale(2);
 
-    launch_fp8_gemv_kernel(d_W_fp8, d_X, d_scales, nullptr, d_Y, M, K, 1);
+    // 🎯 Запускаем ядро предварительной оценки скейла перед GEMV
+    launch_quantize_per_token_kernel(d_X, d_token_scale, K);
+    
+    // Передаем рассчитанный d_token_scale в обновленную сигнатуру ядра
+    launch_fp8_gemv_kernel(d_W_fp8, d_X, d_scales, nullptr, d_token_scale, d_Y, M, K, 1);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
     std::vector<float> h_gpu_Y(M);
     d_Y.download(h_gpu_Y);
 
+    // Используем допуск 5e-2f для корректного учета шума динамического квантования активаций
     for (size_t i = 0; i < M; ++i) {
-        ASSERT_NEAR(h_cpu_Y[i], h_gpu_Y[i], 5e-3f) 
+        ASSERT_NEAR(h_cpu_Y[i], h_gpu_Y[i], 5e-2f) 
             << "Linear GEMV mismatch detected at row index: " << i;
     }
 }
@@ -88,11 +96,18 @@ TEST_F(Fp8LinearTests, Fp8GemvResidualCorrectness) {
     CudaVector<__nv_bfloat16> d_scales(M);    d_scales.upload(h_scales_bf16);
     CudaVector<float>         d_Y_accum(M);   
     
+    // 🎯 Выделяем буфер под динамический скейл токена
+    CudaVector<float>         d_token_scale(2);
+    
     std::vector<float> h_Y_initial(M);
     for (size_t i = 0; i < M; ++i) h_Y_initial[i] = static_cast<float>(i) * 0.5f;
     d_Y_accum.upload(h_Y_initial);
 
-    launch_fp8_gemv_residual_kernel(d_W_fp8, d_X, d_scales, nullptr, d_Y_accum, M, K, 1);
+    // 🎯 Оцениваем скейл активаций перед выполнением остаточного сложения
+    launch_quantize_per_token_kernel(d_X, d_token_scale, K);
+
+    // Запускаем остаточное ядро с передачей d_token_scale
+    launch_fp8_gemv_residual_kernel(d_W_fp8, d_X, d_scales, nullptr, d_token_scale, d_Y_accum, M, K, 1);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
