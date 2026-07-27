@@ -57,7 +57,8 @@ __global__ void attention_decoding_kernel(
     size_t kv_heads,
     size_t head_dim,
     size_t max_seq_len,
-    float scale) 
+    int kv_base,
+    float scale)
 {
     int qh = blockIdx.x;
     int tid = threadIdx.x;
@@ -73,8 +74,10 @@ __global__ void attention_decoding_kernel(
 
     __shared__ float shared_sums[ATTN_BLOCK_SIZE / 32];
 
+    // t is the LOCAL position within this sequence's zone; kv_base shifts it to
+    // the zone's physical column. kv_base == 0 reproduces the original indexing.
     for (int t = 0; t <= pos; ++t) {
-        size_t k_offset = (kvh * max_seq_len + t) * head_dim + tid;
+        size_t k_offset = (kvh * max_seq_len + kv_base + t) * head_dim + tid;
         float k_val = (tid < head_dim) ? K_cache[k_offset] : 0.0f;
 
         float dot_elem = q_val * k_val;
@@ -90,7 +93,7 @@ __global__ void attention_decoding_kernel(
 
         l = l * exp_prev + exp_score;
 
-        size_t v_offset = (kvh * max_seq_len + t) * head_dim + tid;
+        size_t v_offset = (kvh * max_seq_len + kv_base + t) * head_dim + tid;
         float v_val = (tid < head_dim) ? V_cache[v_offset] : 0.0f;
 
         acc = acc * exp_prev + exp_score * v_val;
@@ -112,14 +115,16 @@ void launch_attention_decoding_kernel(
     size_t q_heads,
     size_t kv_heads,
     size_t head_dim,
-    size_t max_seq_len) 
+    size_t max_seq_len,
+    int kv_base)
 {
     float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    
+
     dim3 blocks(q_heads);
     dim3 threads(ATTN_BLOCK_SIZE);
 
     attention_decoding_kernel<<<blocks, threads>>>(
-        d_Q, d_K_cache, d_V_cache, d_O, pos, kv_heads, head_dim, max_seq_len, scale
+        d_Q, d_K_cache, d_V_cache, d_O, pos, kv_heads, head_dim, max_seq_len,
+        kv_base, scale
     );
 }

@@ -34,15 +34,16 @@
 //   * BARGE-IN ROUTING IS TIME-BASED. A decode can hold the pipeline in
 //     DECODE_TRANSLATING for a minute, so "speech arrived while decoding" says
 //     nothing about intent. is_continuation() measures the SILENCE since the
-//     user stopped speaking: a breath (<= kContinuationTimeoutS) continues the
+//     user stopped speaking: a breath (<= the continuation window) continues the
 //     utterance; a longer gap is a new thought and takes the full rewind to
-//     history_base_pos_, flushing the stale audio even mid-generation.
+//     history_base_pos, flushing the stale audio even mid-generation.
 //   * DEGENERATE-LOOP GUARDS. Every live decode runs through ONE loop
 //     (decode_assistant_turn) carrying a repetition penalty (kRepetitionPenalty,
 //     applied in the sampler over this turn's rolling window) and a hard
 //     per-turn ceiling (kMaxGeneratedTokens) that force-closes the turn cleanly.
 // -----------------------------------------------------------------------------
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -52,6 +53,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -63,6 +65,7 @@
 
 #include "common.h"                     // CUDA_CHECK_THROW
 #include "engine_impl.h"                // BlackwellEngine::Impl (white-box step_* + d_X_accum)
+#include "kv_cache/continuous_kv_manager.h"  // ContinuousKVManager::kMaxSlots (KV zone split)
 #include "kernels/sampling.cuh"         // sample_top_p + launch_repetition_penalty_kernel
 #include "ping_pong_audio_buffer.h"     // blackwell::audio::PingPongAudioBuffer
 #include "audio_embedding_pipeline.h"   // blackwell::audio::AudioEmbeddingPipeline
@@ -76,18 +79,83 @@
 
 namespace rt {
 
+// The hardcoded ping-pong slot count. Mirrors the engine's static KV zone split
+// (ContinuousKVManager::kMaxSlots) so the app can never size a context the cache
+// cannot zone; a divergence is a compile error, not a runtime surprise.
+inline constexpr int kNumPingPongSlots = blackwell::ContinuousKVManager::kMaxSlots;
+static_assert(kNumPingPongSlots == 2,
+              "the ping-pong MVP is hardcoded to exactly two slots (CLAUDE.md: no "
+              "generic continuous-batching scheduler)");
+
 class RealEngineControl : public blackwell::bridge::EngineControlBridge {
 public:
     using Config = blackwell::bridge::EngineControlBridge::Config;
 
+    // ---- Explicit KV checkpoint / rollback (Phase 0, speculative prefill) -----
+    // A lightweight snapshot of the sequence pointer + verified-prefix boundary.
+    // Captured before speculatively prefilling audio/text soft-tokens, restored to
+    // discard those tokens without leaving stale KV above the rewound position.
+    // Positions are LOCAL to the owning slot (see SlotState::pos).
+    struct KVCheckpoint {
+        int      pos = 0;               // logical decode position at capture time
+        uint32_t verified_tokens = 0;   // prompt tokens confirmed committed
+    };
+
+    // One completed dialogue turn re-encoded as TEXT for KV rebuilds: user turn =
+    // the transcript the model itself produced, assistant turn = the full
+    // formatted reply. The in-place KV keeps the richer audio form until a
+    // rebuild evicts it, so between rebuilds the model attends to full turns.
+    struct TurnRecord {
+        std::vector<int> ids;
+    };
+
+    // ---- One ping-pong slot ---------------------------------------------------
+    // Everything that belongs to ONE sequence rather than to the app. The two
+    // slots are asymmetric BY ROLE (one generates, one listens) but they SWAP
+    // roles — a finished turn hands the microphone to the other slot — so the
+    // fields of both roles live in one struct and `decode_slot_`/`listen_slot_`
+    // say which is which right now. Swapping is an index swap; no KV moves.
+    //
+    // `pos` is LOCAL to this slot's KV zone: the engine's ContinuousKVManager
+    // adds the zone base (seq_id * slot_stride) on every cache access, and RoPE
+    // rotates by the local value, so both slots' positions legitimately start
+    // at 0 and neither can address the other's columns.
+    struct SlotState {
+        // The engine-facing sequence id == this slot's index == its KV zone
+        // selector. Assigned once in the ctor and never mutated (a role swap
+        // moves the ROLE between slots, never the identity of a slot).
+        int seq_id = 0;
+
+        // --- sequence pointer (both roles) ---
+        int      pos = 0;                       // LOCAL decode position in this zone
+        uint32_t verified_prompt_tokens = 0;    // committed-prefix boundary
+        KVCheckpoint pause_cp{};                // pre-edge-commit snapshot (CenterSlice)
+        bool     pause_pending = false;         // an edge commit awaits finalize-or-resume
+
+        // --- LISTENING role: the utterance being streamed into this zone ---
+        std::vector<float> utterance_pcm;       // accumulated PCM for this utterance
+        int  streamed_mel_end = 0;              // mel frames already covered by hops
+        bool utterance_open = false;            // user-turn header prefilled (mode latch)
+
+        // --- GENERATING role: the retained dialogue history above the system floor ---
+        std::deque<TurnRecord> turn_history;
+        std::size_t history_text_tokens = 0;    // sum of turn_history id counts
+        // System floor + retained turns. Atomic ONLY for the cross-thread UI
+        // invariant readout; the engine thread is its sole writer.
+        std::atomic<int> history_base_pos{0};
+    };
+
     // engine + tok are non-owning; both outlive this object (single-thread
-    // doctrine). max_context caps the persistent KV growth across utterances.
+    // doctrine). max_context is the PER-SLOT KV budget (each slot owns its own
+    // zone of that many columns), not the engine's whole slab.
     // The forced-language atomics seed from the engine's RESOLVED tier-3 plan
     // (CLI/InferenceConfig defaults); the UI dropdowns override them at runtime.
     RealEngineControl(BlackwellEngine* engine, blackwell::ITokenizer* tok,
                       int max_context, const Config& cfg = {})
         : blackwell::bridge::EngineControlBridge(engine, cfg),
           tok_(tok), max_context_(max_context) {
+        // Slot identity == slot index == KV zone selector, fixed for life.
+        for (int i = 0; i < kNumPingPongSlots; ++i) slots_[i].seq_id = i;
         if (engine != nullptr) {
             const auto& plan = engine->get_impl()->m_runtime;
             src_lang_.store(rt::language_index_or_auto(plan.source_language),
@@ -102,6 +170,19 @@ public:
                                std::memory_order_relaxed);
         }
     }
+
+    // ---- Ping-pong slot roles (engine thread only) ----------------------------
+    // Which slot currently GENERATES and which currently LISTENS. In Mode 1 (the
+    // only mode this phase runs) both point at slot 0, so every path below is the
+    // single-sequence behaviour byte for byte; Mode 2 is what makes them differ.
+    int decode_slot() const noexcept { return decode_slot_; }
+    int listen_slot() const noexcept { return listen_slot_; }
+
+    // THE ping-pong. Handing the microphone to the other slot is an INDEX SWAP —
+    // no KV is copied, moved, or re-prefilled, because each slot's tokens already
+    // live in its own physical zone and its `pos` is already local to that zone.
+    // That is the entire reason the zone split exists.
+    void swap_slots() noexcept { std::swap(decode_slot_, listen_slot_); }
 
     // ---- Live streaming-mode toggle (UI thread writes, engine thread reads at
     //      UTTERANCE boundaries — an open utterance latches its mode, so a
@@ -175,7 +256,7 @@ public:
     //
     // Nothing cached is invalidated by a flip: the task directive lives in the
     // per-turn user prefix, never in the frozen system prefix that
-    // history_base_pos_ measures. (Even if it did, a ~40-token text re-prefill is
+    // history_base_pos measures. (Even if it did, a ~40-token text re-prefill is
     // sub-millisecond.)
     void set_tasks(bool transcribe, bool translate) noexcept {
         task_transcribe_.store(transcribe, std::memory_order_release);
@@ -188,28 +269,60 @@ public:
         return task_translate_.load(std::memory_order_acquire);
     }
 
-    // The retained-history base (system prefix + retained turns): the KV floor a
-    // barge-in rewind honours in bounded mode. Engine thread writes it at turn
-    // boundaries; any thread may read it (UI/tests invariant readout).
+    // ---- Barge-in continuation window (UI-configurable) -----------------------
+    // How long a gap in speech may be and still count as the SAME utterance (a
+    // breath) rather than a new thought. See is_continuation() for why this is
+    // measured in silence rather than inferred from the decode state.
+    //
+    // Live testing at 2.0 s found the window far too generous for a live
+    // translator: the user is left waiting out a stale generation before their
+    // next sentence registers. The default is 0.5 s, and it is a UI slider
+    // because the right value is a conversational-style judgement, not a
+    // constant — a fast back-and-forth wants it shorter than dictation does.
+    // Same UI-thread -> engine-thread handoff as the languages: one atomic, read
+    // only at barge-in routing time, so a mid-decode change applies immediately
+    // to the NEXT routing decision and can never tear.
+    static constexpr float kMinContinuationTimeoutS = 0.05f;
+    static constexpr float kMaxContinuationTimeoutS = 3.0f;
+    void set_continuation_timeout_s(float s) noexcept {
+        continuation_timeout_s_.store(
+            std::clamp(s, kMinContinuationTimeoutS, kMaxContinuationTimeoutS),
+            std::memory_order_release);
+    }
+    float continuation_timeout_s() const noexcept {
+        return continuation_timeout_s_.load(std::memory_order_acquire);
+    }
+
+    // The retained-history base (system prefix + retained turns) of the slot that
+    // is currently generating: the KV floor a barge-in rewind honours in bounded
+    // mode. Engine thread writes it at turn boundaries; any thread may read it
+    // (UI/tests invariant readout).
     int history_base_pos() const noexcept {
-        return history_base_pos_.load(std::memory_order_acquire);
+        return dec().history_base_pos.load(std::memory_order_acquire);
     }
 
     // Engine-thread setup: prefill the frozen system prompt through the REAL
     // engine (BOS + system block via the checkpoint's chat template) and freeze
     // its length as the KV rewind floor. Returns the prefix token count.
+    //
+    // PHASE 2 (Mode 1 only): prefills the DECODE slot alone, exactly as before.
+    // The Phase-3 seam is to run this per slot — each zone needs its own copy of
+    // the frozen prefix, since zones are physically unaddressable to each other
+    // and there is no cross-zone prefix sharing (that is the CoW paged cache's
+    // trick, deliberately not ours).
     uint32_t prefill_system_prompt(const std::string& system_prompt) {
+        SlotState& s = dec();
         const std::vector<int> ids = tok_->encode_chat_prelude(system_prompt);
         int next = -1;
         for (const int id : ids) {
-            if (engine_->forward_status(id, pos_, /*temperature=*/0.0f, /*top_p=*/1.0f,
-                                        cfg_.seq_id, &next) != blackwell::EngineStatus::Success)
+            if (engine_->forward_status(id, s.pos, /*temperature=*/0.0f, /*top_p=*/1.0f,
+                                        s.seq_id, &next) != blackwell::EngineStatus::Success)
                 break;
-            ++pos_;
+            ++s.pos;
         }
         const auto n = static_cast<uint32_t>(ids.size());
         set_system_prefix_tokens(n);   // KV rewind floor (barge-in never truncates it)
-        history_base_pos_.store(pos_, std::memory_order_relaxed);  // no history yet
+        s.history_base_pos.store(s.pos, std::memory_order_relaxed);  // no history yet
         return n;
     }
 
@@ -219,59 +332,15 @@ public:
         return last_rewind_keep_.load(std::memory_order_acquire);
     }
 
-    // ---- Explicit KV checkpoint / rollback (Phase 0, speculative prefill) -----
-    // A lightweight snapshot of the sequence pointer + verified-prefix boundary.
-    // Captured before speculatively prefilling audio/text soft-tokens, restored to
-    // discard those tokens without leaving stale KV above the rewound position.
-    struct KVCheckpoint {
-        int      pos = 0;               // logical decode position at capture time
-        uint32_t verified_tokens = 0;   // prompt tokens confirmed committed
-    };
+    // Snapshot the generating slot's pointer + verified-prefix boundary. Engine
+    // thread only (reads slot state without a lock).
+    KVCheckpoint kv_cache_checkpoint() { return kv_cache_checkpoint(dec()); }
 
-    // Snapshot the current sequence pointer + verified-prefix boundary. Engine
-    // thread only (reads pos_ / verified_prompt_tokens_ without a lock).
-    KVCheckpoint kv_cache_checkpoint() {
-        const KVCheckpoint cp{pos_, verified_prompt_tokens_};
-        if (std::getenv("BLACKWELL_AV_DEBUG")) {
-            std::printf("[kv-ckpt] checkpoint pos=%d verified_tokens=%u\n",
-                        cp.pos, cp.verified_tokens);
-            std::fflush(stdout);
-        }
-        return cp;
-    }
-
-    // Roll the sequence back to a checkpoint, discarding every KV column above it.
-    // Enforces the frozen system-prefix floor (a rollback may keep MORE than the
-    // checkpoint but never truncate the system prompt), restores the sequence
-    // pointer + verified boundary, then reconciles the arena's offload high-water
-    // marks through the Continuous KV rewind (VRAMArena::truncate_kv). Engine
-    // thread only.
-    //
-    // EVERY KV drop in this app flows through here or do_rewind — the two choke
-    // points — so each prints an UNCONDITIONAL, highly visible invalidation line
-    // with its reason: any multi-second re-prefill must be traceable to a named
-    // cause in the log, never a silent cache flush.
+    // Roll the generating slot back to a checkpoint. See the slot-explicit
+    // overload below for the contract.
     void kv_cache_rollback(const KVCheckpoint& cp,
                            const char* reason = "explicit checkpoint rollback") {
-        const int floor    = static_cast<int>(effective_keep_tokens(0));
-        const int safe_pos = std::max(cp.pos, floor);
-        const int from_pos = pos_;
-        const auto t0      = std::chrono::steady_clock::now();
-
-        pos_ = safe_pos;
-        verified_prompt_tokens_ = cp.verified_tokens;
-        // Continuous KV rewind() delegates to VRAMArena::truncate_kv; safe below the
-        // engine's public API (single-thread doctrine) and a no-op for a fully
-        // resident model (nothing offloaded), so regular decode is unaffected.
-        engine_->get_impl()->kv_mgr->rewind(cfg_.seq_id, safe_pos);
-
-        const double us = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - t0).count();
-        std::printf("[KV CACHE INVALIDATION] Reason: %s. pos %d -> %d "
-                    "(dropping %d KV tokens; floor=%d, verified=%u)  %.1f us\n",
-                    reason, from_pos, safe_pos, from_pos - safe_pos, floor,
-                    cp.verified_tokens, us);
-        std::fflush(stdout);
+        kv_cache_rollback(dec(), cp, reason);
     }
 
     // Engine-thread setup: load the Whisper encoder + Ultravox projector weights
@@ -309,10 +378,10 @@ public:
     // CONSUME on Stream 2 (event-gated step_* prefill into the KV). d_mel is a
     // device pointer to the log-mel [num_mel_bins, conv_frames]. Returns the decode
     // position after the audio block. Engine-owning thread only.
-    int prefill_audio(const float* d_mel) {
+    int prefill_audio(SlotState& s, const float* d_mel) {
         audio_pipeline_->process_frame(d_mel, *audio_pp_, audio_frame_);
-        const int p =
-            prefill_audio_embeddings(*audio_pp_, audio_frame_, audio_pipeline_->out_frames());
+        const int p = prefill_audio_embeddings(s, *audio_pp_, audio_frame_,
+                                               audio_pipeline_->out_frames());
         ++audio_frame_;
         return p;
     }
@@ -320,7 +389,7 @@ public:
     // Prefill one Ultravox user turn whose content is the audio in d_mel: the
     // audio soft-tokens ARE the placeholder, spliced between the user header and
     // the turn close, followed by the assistant generation cue. The frozen system
-    // prompt (prefill_system_prompt) must already be prefilled. Advances pos_ and
+    // prompt (prefill_system_prompt) must already be prefilled. Advances pos and
     // writes the first assistant token to decode into *first_token. Returns
     // Success, or InvalidConfig if no audio head is loaded. Engine thread only.
     //
@@ -329,14 +398,18 @@ public:
     //     <|start_header_id|>assistant<|end_header_id|>\n\n   -> decode
     blackwell::EngineStatus prefill_ultravox_turn(const float* d_mel, int* first_token) {
         if (!audio_head_loaded()) return blackwell::EngineStatus::InvalidConfig;
+        // The whole-utterance path prefills AND decodes in one slot; it is the
+        // non-streaming fallback and never ping-pongs, so it runs on the slot
+        // that is generating.
+        SlotState& s = dec();
         int next = -1;
         auto prefill_ids = [&](const std::vector<int>& ids) -> bool {
             for (const int id : ids) {
-                if (pos_ >= max_context_) return false;
-                if (engine_->forward_status(id, pos_, /*temp=*/0.0f, /*top_p=*/1.0f,
-                                            cfg_.seq_id, &next) != blackwell::EngineStatus::Success)
+                if (s.pos >= max_context_) return false;
+                if (engine_->forward_status(id, s.pos, /*temp=*/0.0f, /*top_p=*/1.0f,
+                                            s.seq_id, &next) != blackwell::EngineStatus::Success)
                     return false;
-                ++pos_;
+                ++s.pos;
             }
             return true;
         };
@@ -347,14 +420,14 @@ public:
         // frozen system prefix).
         const TurnFrame frame = make_turn_frame();
 
-        std::printf("[prompt] <sys:%d tok>%s<|audio x%d|><|eot_id|>%s\n", pos_,
+        std::printf("[prompt] <sys:%d tok>%s<|audio x%d|><|eot_id|>%s\n", s.pos,
                     tok_->decode(frame.user_hdr, /*render_special=*/true).c_str(),
                     audio_pipeline_->out_frames(),
                     tok_->decode(frame.gen_cue, /*render_special=*/true).c_str());
         std::fflush(stdout);
 
         if (!prefill_ids(frame.user_hdr)) return blackwell::EngineStatus::StateMismatch;
-        prefill_audio(d_mel);  // the 188 audio embeddings occupy the placeholder slot
+        prefill_audio(s, d_mel);  // the 188 audio embeddings occupy the placeholder slot
 
         // DEBUG (env-gated; does a device sync, so keep it off the live hot path):
         // confirm the injected audio embeddings are real (not zeros/noise).
@@ -382,17 +455,18 @@ public:
     // max_new_tokens of the assistant reply, returning the detokenized text. Used
     // by the --wav path; the live mic path streams the same decode via a sink.
     std::string transcribe(const float* d_mel, int max_new_tokens) {
+        SlotState& s = dec();
         int next = -1;
         if (prefill_ultravox_turn(d_mel, &next) != blackwell::EngineStatus::Success)
             return std::string();
         std::string out;
-        for (int i = 0; i < max_new_tokens && pos_ < max_context_; ++i) {
+        for (int i = 0; i < max_new_tokens && s.pos < max_context_; ++i) {
             if (tok_->is_stop(next)) break;
             out += tok_->decode(next, /*render_special=*/false);
-            if (engine_->forward_status(next, pos_, /*temp=*/0.0f, /*top_p=*/1.0f,
-                                        cfg_.seq_id, &next) != blackwell::EngineStatus::Success)
+            if (engine_->forward_status(next, s.pos, /*temp=*/0.0f, /*top_p=*/1.0f,
+                                        s.seq_id, &next) != blackwell::EngineStatus::Success)
                 break;
-            ++pos_;
+            ++s.pos;
         }
         return out;
     }
@@ -411,13 +485,15 @@ public:
         const int W   = plan.window_tokens * blackwell::audio::kMelFramesPerSoftToken;
         const int hop = plan.hop_tokens    * blackwell::audio::kMelFramesPerSoftToken;
 
+        // Headless --wav path: one slot streams and decodes the whole utterance.
+        SlotState& s = dec();
         int next = -1;
         auto prefill_ids = [&](const std::vector<int>& ids) -> bool {
             for (const int id : ids) {
-                if (pos_ >= max_context_) return false;
-                if (engine_->forward_status(id, pos_, 0.0f, 1.0f, cfg_.seq_id, &next) !=
+                if (s.pos >= max_context_) return false;
+                if (engine_->forward_status(id, s.pos, 0.0f, 1.0f, s.seq_id, &next) !=
                     blackwell::EngineStatus::Success) return false;
-                ++pos_;
+                ++s.pos;
             }
             return true;
         };
@@ -445,24 +521,24 @@ public:
                 static_cast<std::size_t>(frames) * sizeof(float),
                 static_cast<std::size_t>(num_mel_bins), cudaMemcpyDeviceToDevice));
             // `start` is the window's absolute mel-frame offset -> monotonic positions.
-            if (center) prefill_audio_center_hop(d_window_stage_.get(), frames, start);
-            else        prefill_audio_hop(d_window_stage_.get(), frames, start);
+            if (center) prefill_audio_center_hop(s, d_window_stage_.get(), frames, start);
+            else        prefill_audio_hop(s, d_window_stage_.get(), frames, start);
             if (end >= total_frames) break;
         }
         // End of utterance == the VAD pause: complete the phrase by committing the
         // withheld right-edge tokens before closing the turn frame.
-        if (center) commit_audio_right_edge();
+        if (center) commit_audio_right_edge(s);
 
         if (!prefill_ids(frame.user_eot)) return std::string();
         if (!prefill_ids(frame.gen_cue))  return std::string();
 
         std::string out;
-        for (int i = 0; i < max_new_tokens && pos_ < max_context_; ++i) {
+        for (int i = 0; i < max_new_tokens && s.pos < max_context_; ++i) {
             if (tok_->is_stop(next)) break;
             out += tok_->decode(next, /*render_special=*/false);
-            if (engine_->forward_status(next, pos_, 0.0f, 1.0f, cfg_.seq_id, &next) !=
+            if (engine_->forward_status(next, s.pos, 0.0f, 1.0f, s.seq_id, &next) !=
                 blackwell::EngineStatus::Success) break;
-            ++pos_;
+            ++s.pos;
         }
         return out;
     }
@@ -543,19 +619,25 @@ public:
     // An interrupted (barge-in) or empty turn is never recorded — the rollback
     // here is idempotent with the barge-in's pending do_rewind.
     void finalize_turn(const std::string& reply, bool completed) {
-        pause_pending_ = false;   // the turn is over: the edge commit is resolved
+        finalize_turn(dec(), reply, completed);
+    }
+
+    // Slot-explicit form: finalize the turn held by `s`.
+    void finalize_turn(SlotState& s, const std::string& reply, bool completed) {
+        s.pause_pending = false;   // the turn is over: the edge commit is resolved
         const bool bounded = context_mode() == ContextMode::BoundedHistory;
         if (!bounded) {
             // Also covers a live Bounded -> Stateless switch: drop the retained
             // text history and re-anchor the base to the frozen system prefix.
-            turn_history_.clear();
-            history_text_tokens_ = 0;
-            history_base_pos_.store(static_cast<int>(system_prefix_tokens()),
-                                    std::memory_order_relaxed);
+            s.turn_history.clear();
+            s.history_text_tokens = 0;
+            s.history_base_pos.store(static_cast<int>(system_prefix_tokens()),
+                                     std::memory_order_relaxed);
         }
         if (!bounded || !completed || reply.empty()) {
-            kv_cache_rollback({history_base_pos_.load(std::memory_order_relaxed),
-                               verified_prompt_tokens_},
+            kv_cache_rollback(s,
+                              {s.history_base_pos.load(std::memory_order_relaxed),
+                               s.verified_prompt_tokens},
                               !bounded ? "end-of-turn stateless flush (by design: audio + "
                                          "generated text leave no trace)"
                                        : "incomplete/empty turn discarded");
@@ -563,32 +645,90 @@ public:
             return;
         }
 
-        close_assistant_turn();  // <|eot_id|> keeps the in-place KV template-valid
+        close_assistant_turn(s);  // <|eot_id|> keeps the in-place KV template-valid
 
         TurnRecord rec{encode_history_turn(reply)};
-        history_text_tokens_ += rec.ids.size();
-        turn_history_.push_back(std::move(rec));
+        s.history_text_tokens += rec.ids.size();
+        s.turn_history.push_back(std::move(rec));
         // Prune the RECORDS to the budget every turn (cheap bookkeeping)...
         const auto budget = static_cast<size_t>(history_budget_tokens());
-        while (!turn_history_.empty() && history_text_tokens_ > budget) {
-            history_text_tokens_ -= turn_history_.front().ids.size();
-            turn_history_.pop_front();
+        while (!s.turn_history.empty() && s.history_text_tokens > budget) {
+            s.history_text_tokens -= s.turn_history.front().ids.size();
+            s.turn_history.pop_front();
         }
-        // ...but rebuild the KV only when the next turn would not fit.
-        if (pos_ + kTurnHeadroomTokens > max_context_) {
-            rebuild_history_kv();
+        // ...but rebuild the KV only when the next turn would not fit. The budget
+        // is PER SLOT: each zone is its own context window.
+        if (s.pos + kTurnHeadroomTokens > max_context_) {
+            rebuild_history_kv(s);
         } else {
-            history_base_pos_.store(pos_, std::memory_order_relaxed);
+            s.history_base_pos.store(s.pos, std::memory_order_relaxed);
         }
         if (std::getenv("BLACKWELL_AV_DEBUG")) {
-            std::printf("[context] bounded turn recorded: history=%zu turn(s)/%zu text tok, "
-                        "base=%d pos=%d\n", turn_history_.size(), history_text_tokens_,
-                        history_base_pos_.load(std::memory_order_relaxed), pos_);
+            std::printf("[context] slot %d bounded turn recorded: history=%zu turn(s)/%zu "
+                        "text tok, base=%d pos=%d\n", s.seq_id, s.turn_history.size(),
+                        s.history_text_tokens,
+                        s.history_base_pos.load(std::memory_order_relaxed), s.pos);
             std::fflush(stdout);
         }
     }
 
 protected:
+    // ---- Slot resolution (engine thread only) --------------------------------
+    // Every engine-facing primitive below takes an explicit SlotState& so the
+    // slot is never implicit at a call site; these two resolve the ROLE to a
+    // slot for the entry points (do_* hooks, public API) that start a flow.
+    SlotState&       dec()       noexcept { return slots_[decode_slot_]; }
+    const SlotState& dec() const noexcept { return slots_[decode_slot_]; }
+    SlotState&       lis()       noexcept { return slots_[listen_slot_]; }
+    const SlotState& lis() const noexcept { return slots_[listen_slot_]; }
+
+    // Snapshot one slot's pointer + verified-prefix boundary.
+    KVCheckpoint kv_cache_checkpoint(const SlotState& s) const {
+        const KVCheckpoint cp{s.pos, s.verified_prompt_tokens};
+        if (std::getenv("BLACKWELL_AV_DEBUG")) {
+            std::printf("[kv-ckpt] slot %d checkpoint pos=%d verified_tokens=%u\n",
+                        s.seq_id, cp.pos, cp.verified_tokens);
+            std::fflush(stdout);
+        }
+        return cp;
+    }
+
+    // Roll ONE slot back to a checkpoint, discarding every KV column above it
+    // WITHIN THAT SLOT'S ZONE (the other slot is physically unreachable from
+    // here, which is what makes a rollback during ping-pong safe). Enforces the
+    // frozen system-prefix floor (a rollback may keep MORE than the checkpoint
+    // but never truncate the system prompt), restores the slot's pointer +
+    // verified boundary, then reconciles the arena's offload high-water marks
+    // through the Continuous KV rewind. Engine thread only.
+    //
+    // EVERY KV drop in this app flows through here or do_rewind — the two choke
+    // points — so each prints an UNCONDITIONAL, highly visible invalidation line
+    // with its reason: any multi-second re-prefill must be traceable to a named
+    // cause in the log, never a silent cache flush.
+    void kv_cache_rollback(SlotState& s, const KVCheckpoint& cp,
+                           const char* reason = "explicit checkpoint rollback") {
+        const int floor    = static_cast<int>(effective_keep_tokens(0));
+        const int safe_pos = std::max(cp.pos, floor);
+        const int from_pos = s.pos;
+        const auto t0      = std::chrono::steady_clock::now();
+
+        s.pos = safe_pos;
+        s.verified_prompt_tokens = cp.verified_tokens;
+        // Continuous KV rewind() delegates to VRAMArena::truncate_kv; safe below the
+        // engine's public API (single-thread doctrine) and a no-op for a fully
+        // resident model (nothing offloaded), so regular decode is unaffected.
+        // Positions are LOCAL: the manager re-applies this slot's zone base.
+        engine_->get_impl()->kv_mgr->rewind(s.seq_id, safe_pos);
+
+        const double us = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::printf("[KV CACHE INVALIDATION] Slot %d. Reason: %s. pos %d -> %d "
+                    "(dropping %d KV tokens; floor=%d, verified=%u)  %.1f us\n",
+                    s.seq_id, reason, from_pos, safe_pos, from_pos - safe_pos, floor,
+                    cp.verified_tokens, us);
+        std::fflush(stdout);
+    }
+
     struct TurnFrame {
         std::vector<int> user_hdr;   // user header + forced-language instruction
         std::vector<int> user_eot;   // "<|eot_id|>"
@@ -613,14 +753,15 @@ protected:
     // arrived while we were decoding" is NOT evidence that the user is continuing
     // the same sentence. What distinguishes the two cases is how long they were
     // SILENT:
-    //   <= kContinuationTimeoutS : they took a breath -> continuation; keep the
+    //   <= continuation_timeout_s() : they took a breath -> continuation; keep the
     //                              utterance's committed center tokens and resume
     //                              with a pointer-only rollback;
-    //   >  kContinuationTimeoutS : a new thought      -> FULL rewind down to
-    //                              history_base_pos_, flushing the stale (and
+    //   >  continuation_timeout_s() : a new thought      -> FULL rewind down to
+    //                              the slot's history base, flushing the stale (and
     //                              possibly hallucination-poisoned) audio, even
     //                              though a generation is still in flight.
-    static constexpr float kContinuationTimeoutS = 2.0f;
+    // The window itself is a UI slider (set_continuation_timeout_s, default
+    // 0.5 s) — see the setter for why it is not a constant.
 
     // Engine thread. *out_silence_s (optional) receives the measured gap. A turn
     // with no recorded speech end — the very first utterance of the session — is
@@ -634,7 +775,7 @@ protected:
             std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                           last_speech_end_).count());
         if (out_silence_s != nullptr) *out_silence_s = s;
-        return s <= kContinuationTimeoutS;
+        return s <= continuation_timeout_s();
     }
 
     // The user stopped speaking: the VAD's stable boundary handed us the
@@ -647,28 +788,32 @@ protected:
     }
 
     // Barge-in micro-rewind. The 8B AWQ backbone runs Continuous KV: the resident
-    // slabs are position-addressed and overwritten in place, so re-anchoring pos_ is
+    // slabs are position-addressed and overwritten in place, so re-anchoring pos is
     // enough for the decode math. But when layers are offloaded, the host mirror /
     // staging slots keep a high-water mark that would otherwise leak stale KV above
     // the rewound position across the barge-in; ContinuousKVManager::rewind() now
     // reconciles those via VRAMArena::truncate_kv (a no-op when nothing is
     // offloaded, so the resident-only path is unaffected). We honour the frozen-
     // prefix floor (effective_keep_tokens) so the rewind never drops the system
-    // prefix, and re-anchor pos_ to the resolved keep so the next utterance decodes
+    // prefix, and re-anchor pos to the resolved keep so the next utterance decodes
     // on top of the system prefix, not on top of the previous (superseded) answer.
     blackwell::EngineStatus do_rewind(const Command& cmd) override {
+        // The utterance being interrupted lives in the LISTENING slot: that is
+        // where the audio was streamed and where a rewind must land.
+        SlotState& s = lis();
+
         // ROUTING: continuation vs fresh utterance is decided by the SILENCE
         // DURATION, never by "were we decoding?" — see is_continuation(). A
         // degenerate decode can hold the engine for a minute, and the speech that
         // finally arrives is then a new sentence, not a barge-in.
         float silence_s = 0.0f;
         const bool cont = is_continuation(&silence_s);
-        if (utterance_open_ && center_slice_available()) {
+        if (s.utterance_open && center_slice_available()) {
             std::printf("[Barge-in Route] %s (silence %.2f s vs %.2f s continuation "
                         "window)\n",
                         cont ? "CONTINUATION — keep the utterance's center tokens"
                              : "FRESH UTTERANCE — full rewind, flush the stale audio",
-                        silence_s, kContinuationTimeoutS);
+                        silence_s, continuation_timeout_s());
             std::fflush(stdout);
         }
 
@@ -679,11 +824,12 @@ protected:
         // the interrupted decode's resume_after_pause(); this call is its
         // idempotent twin for the decode-not-yet-started case. A full rewind to
         // the floor here would throw the utterance's audio away mid-sentence.
-        if (utterance_open_ && center_slice_available() && cont) {  // latch, not the live toggle
-            resume_after_pause();
-            last_rewind_keep_.store(static_cast<uint32_t>(pos_), std::memory_order_release);
+        if (s.utterance_open && center_slice_available() && cont) {  // latch, not the live toggle
+            resume_after_pause(s);
+            last_rewind_keep_.store(static_cast<uint32_t>(s.pos), std::memory_order_release);
             if (std::getenv("BLACKWELL_AV_DEBUG")) {
-                std::printf("[center] barge-in resume: utterance continues at pos=%d\n", pos_);
+                std::printf("[center] slot %d barge-in resume: utterance continues at pos=%d\n",
+                            s.seq_id, s.pos);
                 std::fflush(stdout);
             }
             return blackwell::EngineStatus::Success;
@@ -695,26 +841,27 @@ protected:
         // them (they would silently vanish until the next rebuild). In stateless
         // mode the base equals the system floor, so this clamp is a no-op there.
         const auto hist_floor =
-            static_cast<uint32_t>(history_base_pos_.load(std::memory_order_relaxed));
+            static_cast<uint32_t>(s.history_base_pos.load(std::memory_order_relaxed));
         if (keep < hist_floor) keep = hist_floor;
         last_rewind_keep_.store(keep, std::memory_order_release);
-        std::printf("[KV CACHE INVALIDATION] Reason: speech-start full rewind (fresh "
-                    "utterance after %.2f s of silence). pos %d -> %u (dropping %d KV "
-                    "tokens; system floor=%u, history base=%u)\n",
-                    silence_s, pos_, keep, pos_ - static_cast<int>(keep),
+        std::printf("[KV CACHE INVALIDATION] Slot %d. Reason: speech-start full rewind "
+                    "(fresh utterance after %.2f s of silence). pos %d -> %u (dropping %d "
+                    "KV tokens; system floor=%u, history base=%u)\n",
+                    s.seq_id, silence_s, s.pos, keep, s.pos - static_cast<int>(keep),
                     system_prefix_tokens(), hist_floor);
         std::fflush(stdout);
-        pos_ = static_cast<int>(keep);
+        s.pos = static_cast<int>(keep);
         // Full host-mirror reconciliation (Phase 0 truncate_kv), safe below the
-        // engine's public API on the single engine-owning thread.
-        engine_->get_impl()->kv_mgr->rewind(cfg_.seq_id, static_cast<int>(keep));
+        // engine's public API on the single engine-owning thread. The position is
+        // LOCAL; the KV manager re-applies this slot's zone base.
+        engine_->get_impl()->kv_mgr->rewind(s.seq_id, static_cast<int>(keep));
         // The KV is rewound to (at most) the frozen system prefix, so no audio soft-
         // tokens survive: drop the overlap-reconciliation / center-slice history too
         // (reset_history covers both), any outstanding pause-edge commit, and the
         // live utterance accumulators (a fresh utterance starts here).
         if (audio_pipeline_) audio_pipeline_->reset_history();
-        pause_pending_ = false;
-        reset_utterance();
+        s.pause_pending = false;
+        reset_utterance(s);
 
         // HARD AUDIO FLUSH: a fresh utterance starts from THIS moment's audio.
         // Everything still buffered in the ring is pre-speech-start material —
@@ -759,13 +906,14 @@ protected:
     // Falls back to the documented no-op (Success, state machine keeps warming)
     // when the center-slice live path is not armed.
     blackwell::EngineStatus do_warm_prefill(const Command& cmd) override {
-        // utterance_open_ = the mode latch: an utterance the center path opened
+        SlotState& s = lis();   // warm hops always grow the LISTENING slot's zone
+        // utterance_open = the mode latch: an utterance the center path opened
         // keeps hopping even if the UI toggled mid-speech (flip applies next turn).
-        if (cmd.stream == nullptr || (!center_streaming_live() && !utterance_open_))
+        if (cmd.stream == nullptr || (!center_streaming_live() && !s.utterance_open))
             return blackwell::EngineStatus::Success;
-        drain_stream_pcm(cmd.stream->ring);
-        open_utterance_if_needed();
-        run_pending_center_hops(/*flush_tail=*/false);
+        drain_stream_pcm(s, cmd.stream->ring);
+        open_utterance_if_needed(s);
+        run_pending_center_hops(s, /*flush_tail=*/false);
         return blackwell::EngineStatus::Success;
     }
 
@@ -785,7 +933,7 @@ protected:
         // (right-edge commit), closes the turn frame, and decodes. An OPEN
         // utterance always commits here regardless of the live toggle (the mode
         // latch — only the center path ever opens one).
-        if (cmd.stream != nullptr && (center_streaming_live() || utterance_open_))
+        if (cmd.stream != nullptr && (center_streaming_live() || lis().utterance_open))
             return commit_center_decode(cmd);
 
         // WHOLE-UTTERANCE LIVE PATH: with an audio head + DSP bound, transcribe
@@ -819,25 +967,26 @@ protected:
         const std::vector<int> gen = tok_->encode_generation_prompt();
         turn.insert(turn.end(), gen.begin(), gen.end());
 
+        SlotState& s = dec();
         int next = -1;
         const auto t_turn0 = std::chrono::steady_clock::now();  // placeholder TTFT clock
         for (const int id : turn) {
-            if (pos_ >= max_context_ ||
-                engine_->forward_status(id, pos_, 0.0f, 1.0f, cfg_.seq_id, &next) !=
+            if (s.pos >= max_context_ ||
+                engine_->forward_status(id, s.pos, 0.0f, 1.0f, s.seq_id, &next) !=
                     blackwell::EngineStatus::Success) {
-                finalize_turn(std::string(), /*completed=*/false);  // drop partial prefill
+                finalize_turn(s, std::string(), /*completed=*/false);  // drop partial prefill
                 clear_in_flight();
                 return finish(cmd, 0);
             }
-            ++pos_;
+            ++s.pos;
         }
 
         // Decode the assistant turn, streaming real detokenized tokens. t_turn0
         // seeds the per-token clock, so the first [Decode] line reports the
         // prefill-to-first-token wall time (no VAD trigger on this text path).
-        const TurnDecode d = decode_assistant_turn(cmd, next, t_turn0,
+        const TurnDecode d = decode_assistant_turn(s, cmd, next, t_turn0,
                                                    /*temperature=*/0.7f, /*top_p=*/0.9f);
-        finalize_turn(d.reply, d.completed());
+        finalize_turn(s, d.reply, d.completed());
         clear_in_flight();
         return finish(cmd, d.emitted);
     }
@@ -861,7 +1010,7 @@ protected:
     // unit-tested at the buffer/handoff level (tests/integration/
     // test_audio_pingpong_pipeline), but not yet driven from the live UI loop --
     // the remaining seam is the DSP log-mel -> pipeline feed in main.cpp.
-    int prefill_audio_embeddings(blackwell::audio::PingPongAudioBuffer& pp,
+    int prefill_audio_embeddings(SlotState& s, blackwell::audio::PingPongAudioBuffer& pp,
                                  long long frame, int num_audio) {
         auto* core = engine_->get_impl();
         const int hidden = static_cast<int>(core->m_config.hidden_dim);
@@ -869,19 +1018,21 @@ protected:
 
         pp.consumer_acquire(frame, /*engine default stream=*/nullptr);
 
-        for (int a = 0; a < num_audio && pos_ < max_context_; ++a, ++pos_) {
+        for (int a = 0; a < num_audio && s.pos < max_context_; ++a, ++s.pos) {
             CUDA_CHECK_THROW(cudaMemcpyAsync(
                 core->d_X_accum, pp.slot(frame) + static_cast<size_t>(a) * hidden,
                 static_cast<size_t>(hidden) * sizeof(float),
                 cudaMemcpyDeviceToDevice, /*stream 0*/ nullptr));
-            core->kv_mgr->prepare_decode_step(cfg_.seq_id, pos_);
+            // Latches this slot's KV zone for the layer sweep below (the local pos
+            // is what RoPE rotates by; the manager adds the zone base).
+            core->kv_mgr->prepare_decode_step(s.seq_id, s.pos);
 
             bool ok = true;
             for (int l = 0; l < num_layers && ok; ++l) {
                 using S = blackwell::EngineStatus;
                 ok = core->step_attention_norm(l) == S::Success
                   && core->step_attention_qkv_projections(l) == S::Success
-                  && core->step_attention_math(l, pos_) == S::Success
+                  && core->step_attention_math(l, s.pos) == S::Success
                   && core->step_attention_out(l) == S::Success
                   && core->step_mlp_norm(l) == S::Success
                   && core->step_mlp_projections(l) == S::Success
@@ -892,31 +1043,33 @@ protected:
         }
 
         pp.consumer_release(frame, /*stream 0*/ nullptr);
-        return pos_;
+        return s.pos;
     }
 
     // Inject `count` projector soft-token rows starting at d_embeds[start_row] into
-    // the KV via the white-box step_* sweep, advancing pos_. d_embeds is the audio-
+    // the KV via the white-box step_* sweep, advancing pos. d_embeds is the audio-
     // stream projector output; the caller must have synchronized that stream first.
     // Returns Success, or the first failing step's status.
-    blackwell::EngineStatus inject_embedding_rows(const float* d_embeds, int start_row,
-                                                  int count) {
+    blackwell::EngineStatus inject_embedding_rows(SlotState& s, const float* d_embeds,
+                                                  int start_row, int count) {
         auto* core = engine_->get_impl();
         const int hidden = static_cast<int>(core->m_config.hidden_dim);
         const int num_layers = static_cast<int>(core->m_config.num_layers);
-        for (int a = 0; a < count && pos_ < max_context_; ++a, ++pos_) {
+        for (int a = 0; a < count && s.pos < max_context_; ++a, ++s.pos) {
             CUDA_CHECK_THROW(cudaMemcpyAsync(
                 core->d_X_accum,
                 d_embeds + static_cast<size_t>(start_row + a) * hidden,
                 static_cast<size_t>(hidden) * sizeof(float),
                 cudaMemcpyDeviceToDevice, /*stream 0*/ nullptr));
-            core->kv_mgr->prepare_decode_step(cfg_.seq_id, pos_);
+            // Latches this slot's KV zone for the layer sweep (local pos in, zone
+            // base applied inside the manager).
+            core->kv_mgr->prepare_decode_step(s.seq_id, s.pos);
             using S = blackwell::EngineStatus;
             bool ok = true;
             for (int l = 0; l < num_layers && ok; ++l) {
                 ok = core->step_attention_norm(l) == S::Success
                   && core->step_attention_qkv_projections(l) == S::Success
-                  && core->step_attention_math(l, pos_) == S::Success
+                  && core->step_attention_math(l, s.pos) == S::Success
                   && core->step_attention_out(l) == S::Success
                   && core->step_mlp_norm(l) == S::Success
                   && core->step_mlp_projections(l) == S::Success
@@ -934,9 +1087,10 @@ protected:
     //   * divergence -> kv_cache_rollback(rewind_to_pos) then re-inject the corrected
     //     overlap tail + the new hop (from refill_from), or
     //   * stable     -> inject only the tail delta (hop_tokens).
-    // Then record what was committed. Returns pos_ after the hop. Engine thread only;
+    // Then record what was committed. Returns pos after the hop. Engine thread only;
     // no-op reconcile (plan disabled) degenerates to Phase-1 tail-slicing.
-    int prefill_audio_hop(const float* d_mel, int mel_frames, int mel_frame_offset = 0) {
+    int prefill_audio_hop(SlotState& s, const float* d_mel, int mel_frames,
+                          int mel_frame_offset = 0) {
         const auto win = audio_pipeline_->encode_project_window(d_mel, mel_frames,
                                                                mel_frame_offset);
         // The projector ran on the audio stream; make its output visible to the
@@ -957,7 +1111,7 @@ protected:
             start_row = 0;
             count     = win.num_tokens;
         } else if (rec.diverged) {
-            kv_cache_rollback({rec.rewind_to_pos, verified_prompt_tokens_},
+            kv_cache_rollback(s, {rec.rewind_to_pos, s.verified_prompt_tokens},
                               "reconcile divergence (overlap cosine below threshold)");
             start_row = rec.refill_from;
             count     = win.num_tokens - rec.refill_from;
@@ -968,8 +1122,8 @@ protected:
         }
 
         const int hidden = static_cast<int>(engine_->get_impl()->m_config.hidden_dim);
-        const int inject_pos = pos_;
-        inject_embedding_rows(win.embeds, start_row, count);
+        const int inject_pos = s.pos;
+        inject_embedding_rows(s, win.embeds, start_row, count);
         audio_pipeline_->record_injected(
             win.embeds + static_cast<size_t>(start_row) * hidden, inject_pos, count);
 
@@ -977,78 +1131,93 @@ protected:
             if (rec.diverged)
                 std::printf("[reconcile] divergence: rollback pos=%d, refill %d row(s) "
                             "(window %d tok) -> pos=%d\n",
-                            rec.rewind_to_pos, count, win.num_tokens, pos_);
+                            rec.rewind_to_pos, count, win.num_tokens, s.pos);
             else
                 std::printf("[reconcile] stable: appended delta %d row(s) (window %d tok) "
-                            "-> pos=%d\n", count, win.num_tokens, pos_);
+                            "-> pos=%d\n", count, win.num_tokens, s.pos);
             std::fflush(stdout);
         }
-        return pos_;
+        return s.pos;
     }
 
     // ---- CenterSlice streaming (append-only during speech) -----------------------
     // One hop: encode+project the window, then inject ONLY the new stable center
     // rows (the pipeline drops both CNN-distorted edges and tracks the absolute
-    // committed count). No cosine checks, no rollbacks — pos_ only moves forward
+    // committed count). No cosine checks, no rollbacks — pos only moves forward
     // while speech is active. Engine thread only.
-    int prefill_audio_center_hop(const float* d_mel, int mel_frames, int mel_frame_offset) {
+    int prefill_audio_center_hop(SlotState& s, const float* d_mel, int mel_frames,
+                                 int mel_frame_offset) {
         const auto slice = audio_pipeline_->center_hop(d_mel, mel_frames, mel_frame_offset);
         // The hop ran on the audio stream; the injection below runs on stream 0.
         CUDA_CHECK_THROW(cudaStreamSynchronize(audio_pipeline_->audio_stream()));
         if (slice.count > 0) {
-            inject_embedding_rows(slice.embeds, slice.start_row, slice.count);
+            inject_embedding_rows(s, slice.embeds, slice.start_row, slice.count);
             // Visible proof the incremental path is alive DURING speech: if these
             // lines are absent before a commit, the commit will be a full re-prefill.
-            std::printf("[Warm Hop] +%d center token(s) (utterance committed: %d) -> pos=%d\n",
-                        slice.count, audio_pipeline_->center_committed(), pos_);
+            std::printf("[Warm Hop] slot %d: +%d center token(s) (utterance committed: %d)"
+                        " -> pos=%d\n", s.seq_id, slice.count,
+                        audio_pipeline_->center_committed(), s.pos);
             std::fflush(stdout);
         } else if (std::getenv("BLACKWELL_AV_DEBUG")) {
             std::printf("[center] hop: window not grown yet (committed=%d, pos=%d)\n",
-                        audio_pipeline_->center_committed(), pos_);
+                        audio_pipeline_->center_committed(), s.pos);
             std::fflush(stdout);
         }
-        return pos_;
+        return s.pos;
+    }
+
+    // Overload keeping the historical signature (listening slot), so white-box
+    // consumers that drive one utterance at a time need not name a slot.
+    int prefill_audio_center_hop(const float* d_mel, int mel_frames, int mel_frame_offset) {
+        return prefill_audio_center_hop(lis(), d_mel, mel_frames, mel_frame_offset);
     }
 
     // VAD pause: capture the KV checkpoint, then commit the withheld right-edge
     // tokens to complete the phrase (they were persisted by the last hop — zero
     // encoder work here). If speech resumes before the turn finalizes,
-    // resume_after_pause() undoes exactly this commit. pause_pending_ arms even
+    // resume_after_pause() undoes exactly this commit. pause_pending arms even
     // when the edge slice is empty: everything the caller prefills ABOVE the
     // checkpoint (turn-close template + generated tokens) is tentative until the
     // turn finalizes, and a resume must discard it either way. Engine thread only.
-    int commit_audio_right_edge() {
-        pause_cp_ = kv_cache_checkpoint();
-        pause_pending_ = true;
+    int commit_audio_right_edge(SlotState& s) {
+        s.pause_cp = kv_cache_checkpoint(s);
+        s.pause_pending = true;
         const auto slice = audio_pipeline_->commit_pending_edge();
         if (slice.count > 0)
-            inject_embedding_rows(slice.embeds, slice.start_row, slice.count);
+            inject_embedding_rows(s, slice.embeds, slice.start_row, slice.count);
         if (std::getenv("BLACKWELL_AV_DEBUG")) {
-            std::printf("[center] pause: committed %d edge row(s) -> pos=%d\n",
-                        slice.count, pos_);
+            std::printf("[center] slot %d pause: committed %d edge row(s) -> pos=%d\n",
+                        s.seq_id, slice.count, s.pos);
             std::fflush(stdout);
         }
-        return pos_;
+        return s.pos;
     }
+
+    // Historical signature (listening slot) — see prefill_audio_center_hop.
+    int commit_audio_right_edge() { return commit_audio_right_edge(lis()); }
 
     // Speech resumed after a pause-commit (barge-in / micro-pause): pointer-only
     // rollback of the tentative edge tokens (pos -= K; truncate_kv is a no-op for
     // the resident model — 0 ms of GPU compute) and un-commit the pipeline's
     // counter, so the next hop overwrites the edge region with fresh,
     // context-complete center tokens. Idempotent. Engine thread only.
-    void resume_after_pause() {
-        if (!pause_pending_) return;
-        pause_pending_ = false;
-        kv_cache_rollback(pause_cp_,
+    void resume_after_pause(SlotState& s) {
+        if (!s.pause_pending) return;
+        s.pause_pending = false;
+        kv_cache_rollback(s, s.pause_cp,
                           "barge-in resume (pointer-only: tentative edge/template/"
                           "generated tokens dropped, center tokens KEPT)");
         audio_pipeline_->uncommit_pending_edge();
         if (std::getenv("BLACKWELL_AV_DEBUG")) {
-            std::printf("[center] resume: edge un-committed -> pos=%d (committed=%d)\n",
-                        pos_, audio_pipeline_->center_committed());
+            std::printf("[center] slot %d resume: edge un-committed -> pos=%d "
+                        "(committed=%d)\n",
+                        s.seq_id, s.pos, audio_pipeline_->center_committed());
             std::fflush(stdout);
         }
     }
+
+    // Historical signature (listening slot) — see prefill_audio_center_hop.
+    void resume_after_pause() { resume_after_pause(lis()); }
 
 private:
     // Emit the final callback (clean supersede or cap/fault both report OK to the
@@ -1093,8 +1262,8 @@ private:
     // never drift between them. `first_token` is the token the prefill's last
     // forward_status already sampled; t_start seeds the per-token clock (the VAD
     // trigger on the audio paths), so the first [Decode] line reports true TTFT.
-    // Engine thread only; advances pos_.
-    TurnDecode decode_assistant_turn(const Command& cmd, int first_token,
+    // Engine thread only; advances pos.
+    TurnDecode decode_assistant_turn(SlotState& s, const Command& cmd, int first_token,
                                      std::chrono::steady_clock::time_point t_start,
                                      float temperature, float top_p) {
         TurnDecode out;
@@ -1102,7 +1271,7 @@ private:
         const char* stop_reason = "max length hit (context budget)";
         reset_repetition_window();
         auto t_tok = t_start;
-        while (pos_ < max_context_) {
+        while (s.pos < max_context_) {
             if (cancelled(cmd.gen)) {                              // wait-free barge-in
                 out.interrupted = true;
                 stop_reason = "barge-in detected (gen superseded)";
@@ -1129,15 +1298,15 @@ private:
             }
             ++out.emitted;
             push_repetition_token(next);   // this turn's rolling penalty window
-            if (decode_step(next, pos_, temperature, top_p, &next) !=
+            if (decode_step(s, next, s.pos, temperature, top_p, &next) !=
                 blackwell::EngineStatus::Success) {
                 out.faulted = true;
                 stop_reason = "engine fault (run_token/sample != Success)";
                 break;
             }
-            ++pos_;
+            ++s.pos;
         }
-        log_decode_stop(stop_reason, pos_, out.emitted);
+        log_decode_stop(stop_reason, s.pos, out.emitted);
         return out;
     }
 
@@ -1147,12 +1316,13 @@ private:
     // decode path stay UNTOUCHED (hard rule): the extra stage sits between two
     // calls the white-box tier already owns, exactly like the step_* audio
     // injection sweep above. RUNTIME error tier: noexcept, reports by status.
-    blackwell::EngineStatus decode_step(int token_id, int pos, float temperature,
-                                        float top_p, int* out_token) noexcept {
+    blackwell::EngineStatus decode_step(const SlotState& s, int token_id, int pos,
+                                        float temperature, float top_p,
+                                        int* out_token) noexcept {
         auto* core = engine_->get_impl();
         try {
             const blackwell::EngineStatus st =
-                core->run_token(token_id, pos, cfg_.seq_id);
+                core->run_token(token_id, pos, s.seq_id);
             if (st != blackwell::EngineStatus::Success) return st;
             launch_repetition_penalty_kernel(
                 core->d_logits, core->m_config.vocab_size, d_penalty_ids_,
@@ -1223,24 +1393,16 @@ private:
     // amortized history rebuild.
     static constexpr int kTurnHeadroomTokens = 320;
 
-    // One completed dialogue turn re-encoded as TEXT for KV rebuilds: user turn =
-    // the transcript the model itself produced, assistant turn = the full
-    // formatted reply. The in-place KV keeps the richer audio form until a
-    // rebuild evicts it, so between rebuilds the model attends to full turns.
-    struct TurnRecord {
-        std::vector<int> ids;
-    };
-
     // The decode loop breaks on is_stop BEFORE forwarding the stop token, so the
     // assistant turn is still open in the KV; feed one <|eot_id|> to close it.
-    void close_assistant_turn() {
+    void close_assistant_turn(SlotState& s) {
         int next = -1;
         for (const int id : tok_->encode("<|eot_id|>", /*add_special=*/false)) {
-            if (pos_ >= max_context_) break;
-            if (engine_->forward_status(id, pos_, 0.0f, 1.0f, cfg_.seq_id, &next) !=
+            if (s.pos >= max_context_) break;
+            if (engine_->forward_status(id, s.pos, 0.0f, 1.0f, s.seq_id, &next) !=
                 blackwell::EngineStatus::Success)
                 break;
-            ++pos_;
+            ++s.pos;
         }
     }
 
@@ -1279,26 +1441,27 @@ private:
     // ONLY the retained text turns. Costs one forward_status per retained token
     // (<= the budget), which is why finalize_turn defers it until the context
     // headroom demands it.
-    void rebuild_history_kv() {
+    void rebuild_history_kv(SlotState& s) {
         const bool dbg = std::getenv("BLACKWELL_AV_DEBUG") != nullptr;
         const int floor = static_cast<int>(system_prefix_tokens());
-        kv_cache_rollback({floor, verified_prompt_tokens_},
+        kv_cache_rollback(s, {floor, s.verified_prompt_tokens},
                           "bounded-history KV rebuild (context headroom exhausted)");
         if (audio_pipeline_) audio_pipeline_->reset_history();
         int next = -1;
-        for (const TurnRecord& t : turn_history_) {
+        for (const TurnRecord& t : s.turn_history) {
             for (const int id : t.ids) {
-                if (pos_ >= max_context_) break;
-                if (engine_->forward_status(id, pos_, 0.0f, 1.0f, cfg_.seq_id, &next) !=
+                if (s.pos >= max_context_) break;
+                if (engine_->forward_status(id, s.pos, 0.0f, 1.0f, s.seq_id, &next) !=
                     blackwell::EngineStatus::Success)
                     break;
-                ++pos_;
+                ++s.pos;
             }
         }
-        history_base_pos_.store(pos_, std::memory_order_relaxed);
+        s.history_base_pos.store(s.pos, std::memory_order_relaxed);
         if (dbg) {
-            std::printf("[context] history rebuild: %zu turn(s), %zu text tok -> base=%d\n",
-                        turn_history_.size(), history_text_tokens_, pos_);
+            std::printf("[context] slot %d history rebuild: %zu turn(s), %zu text tok "
+                        "-> base=%d\n", s.seq_id, s.turn_history.size(),
+                        s.history_text_tokens, s.pos);
             std::fflush(stdout);
         }
     }
@@ -1312,7 +1475,7 @@ private:
 
     // Is the append-only live path selected RIGHT NOW? Static capability
     // (center_slice_available) AND the UI's live toggle. Callers that may run
-    // mid-utterance must OR this with utterance_open_ (the mode latch): an open
+    // mid-utterance must OR this with utterance_open (the mode latch): an open
     // utterance always finishes on the center path that started it, so a live
     // flip applies from the next utterance and can never corrupt an open turn.
     bool center_streaming_live() const {
@@ -1320,45 +1483,45 @@ private:
                live_center_.load(std::memory_order_acquire);
     }
 
-    // Move every sample buffered in the ring into the utterance accumulator.
-    void drain_stream_pcm(blackwell::bridge::AudioRingBuffer& ring) {
+    // Move every sample buffered in the ring into the slot's utterance accumulator.
+    void drain_stream_pcm(SlotState& s, blackwell::bridge::AudioRingBuffer& ring) {
         const std::size_t avail = ring.available_samples();
         if (avail == 0) return;
-        const std::size_t old = utterance_pcm_.size();
-        utterance_pcm_.resize(old + avail);
-        const std::size_t got = ring.read_samples(utterance_pcm_.data() + old, avail);
-        utterance_pcm_.resize(old + got);
+        const std::size_t old = s.utterance_pcm.size();
+        s.utterance_pcm.resize(old + avail);
+        const std::size_t got = ring.read_samples(s.utterance_pcm.data() + old, avail);
+        s.utterance_pcm.resize(old + got);
     }
 
     // First audio of an utterance: prefill the user header (with the CURRENT
     // forced-language instruction) so the streamed soft-tokens land inside a
     // template-valid user turn. Idempotent per utterance.
-    void open_utterance_if_needed() {
-        if (utterance_open_) return;
-        utterance_open_ = true;
+    void open_utterance_if_needed(SlotState& s) {
+        if (s.utterance_open) return;
+        s.utterance_open = true;
         int next = -1;
         for (const int id : make_turn_frame().user_hdr) {
-            if (pos_ >= max_context_) break;
-            if (engine_->forward_status(id, pos_, 0.0f, 1.0f, cfg_.seq_id, &next) !=
+            if (s.pos >= max_context_) break;
+            if (engine_->forward_status(id, s.pos, 0.0f, 1.0f, s.seq_id, &next) !=
                 blackwell::EngineStatus::Success)
                 break;
-            ++pos_;
+            ++s.pos;
         }
     }
 
     // Recompute the utterance log-mel (whole-buffer WhisperDSP; incremental STFT
     // is a future optimization — CPU cost is ms-scale for seconds of audio) and
     // advance the sliding window by whole hops through prefill_audio_center_hop.
-    // streamed_mel_end_ tracks the mel frames already covered; flush_tail also
+    // streamed_mel_end tracks the mel frames already covered; flush_tail also
     // commits a final short window at the commit boundary.
-    void run_pending_center_hops(bool flush_tail) {
-        if (utterance_pcm_.empty()) return;
+    void run_pending_center_hops(SlotState& s, bool flush_tail) {
+        if (s.utterance_pcm.empty()) return;
         const auto& plan = engine_->get_impl()->m_runtime.audio_streaming;
         const int W   = plan.window_tokens * blackwell::audio::kMelFramesPerSoftToken;
         const int hop = plan.hop_tokens    * blackwell::audio::kMelFramesPerSoftToken;
         const int nmb = dsp_->config().n_mels;
 
-        const whisper::LogMel mel = dsp_->process(utterance_pcm_);
+        const whisper::LogMel mel = dsp_->process(s.utterance_pcm);
         int total = std::min(mel.n_frames, kMaxUtteranceMelFrames);
         total -= total % blackwell::audio::kMelFramesPerSoftToken;   // whole soft-tokens
 
@@ -1367,11 +1530,11 @@ private:
 
         while (true) {
             int end;
-            if (streamed_mel_end_ == 0)                     end = std::min(W, total);
-            else if (streamed_mel_end_ + hop <= total)      end = streamed_mel_end_ + hop;
-            else if (flush_tail && streamed_mel_end_ < total) end = total;
+            if (s.streamed_mel_end == 0)                       end = std::min(W, total);
+            else if (s.streamed_mel_end + hop <= total)        end = s.streamed_mel_end + hop;
+            else if (flush_tail && s.streamed_mel_end < total) end = total;
             else break;
-            if (end <= streamed_mel_end_) break;
+            if (end <= s.streamed_mel_end) break;
 
             const int start  = std::max(0, end - W);
             const int frames = end - start;
@@ -1384,16 +1547,17 @@ private:
             CUDA_CHECK_THROW(cudaMemcpy(d_window_stage_.get(), mel_stage_.data(),
                                         mel_stage_.size() * sizeof(float),
                                         cudaMemcpyHostToDevice));
-            prefill_audio_center_hop(d_window_stage_.get(), frames, /*mel_frame_offset=*/start);
-            streamed_mel_end_ = end;
+            prefill_audio_center_hop(s, d_window_stage_.get(), frames,
+                                     /*mel_frame_offset=*/start);
+            s.streamed_mel_end = end;
         }
     }
 
     // Per-utterance live state reset (turn finalized, or a fresh utterance began).
-    void reset_utterance() {
-        utterance_pcm_.clear();
-        streamed_mel_end_ = 0;
-        utterance_open_ = false;
+    void reset_utterance(SlotState& s) {
+        s.utterance_pcm.clear();
+        s.streamed_mel_end = 0;
+        s.utterance_open = false;
     }
 
     // The CenterSlice commit: flush the mel tail, complete the phrase with the
@@ -1402,32 +1566,39 @@ private:
     // above the checkpoint is discarded (pointer rollback) and the queued
     // do_rewind sees the open utterance and preserves the audio context.
     blackwell::EngineStatus commit_center_decode(const Command& cmd) {
+        // The utterance was streamed into the LISTENING slot, and this commit
+        // decodes the reply on top of it — the same slot, in place. (PHASE 3 SEAM:
+        // this is exactly where the ping-pong swap goes, so the freed slot can
+        // start listening while this one generates. swap_slots() is the whole
+        // operation; no KV moves, because the audio is already in the right zone.)
+        SlotState& s = lis();
+
         const auto t_vad = std::chrono::steady_clock::now();   // VAD trigger -> TTFT clock
-        const int resident_kv = pos_;            // tokens ALREADY in the KV at the trigger
-        drain_stream_pcm(cmd.stream->ring);
-        if (!utterance_open_ && utterance_pcm_.empty()) {
+        const int resident_kv = s.pos;           // tokens ALREADY in the KV at the trigger
+        drain_stream_pcm(s, cmd.stream->ring);
+        if (!s.utterance_open && s.utterance_pcm.empty()) {
             clear_in_flight();
             return finish(cmd, 0);
         }
-        open_utterance_if_needed();
-        run_pending_center_hops(/*flush_tail=*/true);
-        commit_audio_right_edge();               // pause checkpoint + K edge rows
+        open_utterance_if_needed(s);
+        run_pending_center_hops(s, /*flush_tail=*/true);
+        commit_audio_right_edge(s);              // pause checkpoint + K edge rows
 
         const TurnFrame frame = make_turn_frame();
         int next = -1;
         auto prefill_ids = [&](const std::vector<int>& ids) -> bool {
             for (const int id : ids) {
-                if (pos_ >= max_context_) return false;
-                if (engine_->forward_status(id, pos_, 0.0f, 1.0f, cfg_.seq_id, &next) !=
+                if (s.pos >= max_context_) return false;
+                if (engine_->forward_status(id, s.pos, 0.0f, 1.0f, s.seq_id, &next) !=
                     blackwell::EngineStatus::Success)
                     return false;
-                ++pos_;
+                ++s.pos;
             }
             return true;
         };
         if (!prefill_ids(frame.user_eot) || !prefill_ids(frame.gen_cue)) {
-            finalize_turn(std::string(), /*completed=*/false);
-            reset_utterance();
+            finalize_turn(s, std::string(), /*completed=*/false);
+            reset_utterance(s);
             clear_in_flight();
             return finish(cmd, 0);
         }
@@ -1439,17 +1610,17 @@ private:
         // What actually hit the GPU on the critical path: the resident streamed
         // tokens were accepted as-is; only the delta was prefilled. If the delta
         // ever balloons toward the full utterance, the fast path is broken.
-        std::printf("[Prefill Start] Mode: Center-Slice | Resident KV: %d tokens | "
-                    "Prefill Batch (Delta): %d tokens (tail hops + K edge + turn close)\n",
-                    resident_kv, pos_ - resident_kv);
+        std::printf("[Prefill Start] Mode: Center-Slice | Slot: %d | Resident KV: %d tokens"
+                    " | Prefill Batch (Delta): %d tokens (tail hops + K edge + turn close)\n",
+                    s.seq_id, resident_kv, s.pos - resident_kv);
         std::fflush(stdout);
 
         // Seed the per-token clock at the VAD trigger: the FIRST [Decode] line
         // then reports the true wall-clock TTFT, not ~0.
-        const TurnDecode d = decode_assistant_turn(cmd, next, t_vad,
+        const TurnDecode d = decode_assistant_turn(s, cmd, next, t_vad,
                                                    /*temperature=*/0.0f, /*top_p=*/1.0f);
 
-        if (d.interrupted && pause_pending_) {
+        if (d.interrupted && s.pause_pending) {
             // Speech returned before the turn finalized. WHICH kind of return it
             // is comes down to TIME, not to the fact that we were decoding: a
             // breath continues this utterance, a long gap means the user gave up
@@ -1460,19 +1631,19 @@ private:
                 // template + generated tokens and keep the utterance open — the
                 // next warm hop overwrites the edge region with fresh,
                 // context-complete center tokens.
-                resume_after_pause();
+                resume_after_pause(s);
                 clear_in_flight();
                 return finish(cmd, d.emitted);
             }
             // Fresh utterance: drop this one outright. finalize_turn's rollback to
-            // history_base_pos_ resolves pause_pending_, so the do_rewind the
+            // the slot's history base resolves pause_pending, so the do_rewind the
             // barge-in queued finds a clean slate and only has to flush the ring.
             std::printf("[Barge-in Route] FRESH UTTERANCE after %.2f s of silence — "
                         "discarding the interrupted turn (no resume)\n", silence_s);
             std::fflush(stdout);
         }
-        finalize_turn(d.reply, d.completed());
-        reset_utterance();
+        finalize_turn(s, d.reply, d.completed());
+        reset_utterance(s);
         clear_in_flight();
         return finish(cmd, d.emitted);
     }
@@ -1482,6 +1653,7 @@ private:
     // -> stream the assistant reply through the sink, checking cancelled(gen) before
     // every token for wait-free barge-in. Mirrors the proven --wav transcribe path.
     blackwell::EngineStatus commit_audio_decode(const Command& cmd) {
+        SlotState& s = dec();   // whole-utterance fallback: prefill + decode, one slot
         const auto t_vad = std::chrono::steady_clock::now();   // VAD trigger -> TTFT clock
         blackwell::bridge::AudioRingBuffer& ring = cmd.stream->ring;
         const std::size_t avail = ring.available_samples();
@@ -1492,15 +1664,15 @@ private:
 
         // Announce the batch BEFORE the multi-second work so the log shows what
         // is about to hit the GPU (header + ALL audio soft-tokens + turn close).
-        std::printf("[Prefill Start] Mode: Whole-Utterance | Resident KV: %d tokens | "
-                    "Prefill Batch: FULL utterance (~%d audio soft-tokens + turn framing)\n",
-                    pos_, audio_out_frames());
+        std::printf("[Prefill Start] Mode: Whole-Utterance | Slot: %d | Resident KV: %d "
+                    "tokens | Prefill Batch: FULL utterance (~%d audio soft-tokens + turn "
+                    "framing)\n", s.seq_id, s.pos, audio_out_frames());
         std::fflush(stdout);
 
         const float* d_mel = stage_logmel(pcm_stage_);
         int next = -1;
         if (prefill_ultravox_turn(d_mel, &next) != blackwell::EngineStatus::Success) {
-            finalize_turn(std::string(), /*completed=*/false);  // drop the partial prefill
+            finalize_turn(s, std::string(), /*completed=*/false);  // drop the partial prefill
             clear_in_flight();
             return finish(cmd, 0);
         }
@@ -1512,9 +1684,9 @@ private:
 
         // Seed the per-token clock at the VAD trigger: the FIRST [Decode] line
         // then reports the true wall-clock TTFT, not ~0.
-        const TurnDecode d = decode_assistant_turn(cmd, next, t_vad,
+        const TurnDecode d = decode_assistant_turn(s, cmd, next, t_vad,
                                                    /*temperature=*/0.0f, /*top_p=*/1.0f);
-        finalize_turn(d.reply, d.completed());
+        finalize_turn(s, d.reply, d.completed());
         clear_in_flight();
         return finish(cmd, d.emitted);
     }
@@ -1544,11 +1716,19 @@ protected:
     //      subclass this control and drive the SAME single-threaded flow the
     //      do_* overrides use — white-box tier, engine thread only) -----------
     blackwell::ITokenizer* tok_ = nullptr;   // non-owning
-    int  max_context_ = 0;
-    int  pos_ = 0;                            // logical decode position (engine thread only)
-    uint32_t verified_prompt_tokens_ = 0;     // committed-prefix boundary (checkpoint/rollback)
-    KVCheckpoint pause_cp_{};                 // pre-edge-commit snapshot (CenterSlice pause)
-    bool pause_pending_ = false;              // an edge commit awaits finalize-or-resume
+    int  max_context_ = 0;                    // PER-SLOT KV budget (one zone's width)
+
+    // ---- the two ping-pong slots + their current roles (engine thread only) ---
+    // Each slot owns an independent KV zone in the engine's Continuous cache, so
+    // the roles below are pure bookkeeping: swap_slots() hands the microphone
+    // over by exchanging two ints, never by moving a token of KV.
+    std::array<SlotState, kNumPingPongSlots> slots_{};
+    int decode_slot_ = 0;   // generating
+    int listen_slot_ = 0;   // listening — PHASE 2 runs Mode 1 only, so BOTH roles
+                            // sit on slot 0 and every path is the single-sequence
+                            // behaviour byte for byte. Phase 3 initialises this to
+                            // 1 and starts swapping.
+
     std::atomic<uint32_t> last_rewind_keep_{0};
     std::atomic<std::size_t> turn_counter_{0};
 
@@ -1562,13 +1742,9 @@ protected:
     std::atomic<bool> task_translate_{true};  // emit [Translation] (see set_tasks)
     std::atomic<bool> live_center_{false};    // UI streaming toggle (utterance-latched)
     std::atomic<float> last_ttft_ms_{0.0f};   // VAD->first-token, panel readout (0 = none)
-
-    // Bounded-history state. The deque/counter are engine-thread-only; the base
-    // position is atomic solely for the cross-thread invariant readout (the
-    // engine thread is its only writer).
-    std::deque<TurnRecord> turn_history_;
-    std::size_t history_text_tokens_ = 0;     // sum of turn_history_ id counts
-    std::atomic<int> history_base_pos_{0};    // system floor + retained turns
+    // Barge-in continuation window in seconds (UI slider; see the setter for why
+    // 0.5 s and not the old 2.0 s constant).
+    std::atomic<float> continuation_timeout_s_{0.5f};
 
     // Audio frontend (owned; loaded lazily via load_audio_head). Both are driven
     // only from the engine-owning thread; the pipeline runs on its own stream.
@@ -1582,13 +1758,6 @@ protected:
     std::vector<float>          mel_stage_;
     blackwell::DeviceBuffer<float> d_mel_;
     blackwell::DeviceBuffer<float> d_window_stage_;   // contiguous sliding-window slice
-
-    // CenterSlice live-utterance state (engine thread only): the utterance's
-    // accumulated PCM, the mel frames already covered by hops, and whether the
-    // user turn's header is prefilled (utterance open until finalize/rewind).
-    std::vector<float> utterance_pcm_;
-    int  streamed_mel_end_ = 0;
-    bool utterance_open_ = false;
 
     // Barge-in routing clock (engine thread only): when the user last stopped
     // speaking, stamped at the VAD commit. See is_continuation().

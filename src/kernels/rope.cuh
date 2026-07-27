@@ -41,11 +41,19 @@ __device__ __forceinline__ float apply_rope_scaling(float inv_freq, RopeScaling 
 // rotate_half RoPE on Q and K plus append of rotated K / raw V into the
 // KV cache slot for `pos`.
 //
+// ZONE OFFSET (ping-pong dual-slot MVP) — the write-side twin of
+// launch_attention_decoding_kernel's kv_base. The cache slot is column
+// (kv_base + pos), but the ROTATION ANGLE uses the LOCAL `pos`: each zone is an
+// independent sequence whose positions start at 0, so the zone offset must never
+// leak into RoPE. kv_base == 0 (the default) is the original single-sequence
+// behaviour, byte for byte.
+//
 // HARD LAUNCH CONTRACT (violations are NOT diagnosed at runtime):
 //   * head_dim must be even (rotate_half pairs channel k with
 //     k + head_dim/2) and head_dim/2 <= 1024 (one thread per pair,
 //     blockDim.x = head_dim / 2).
 //   * K_cache / V_cache layout: float[kv_heads][max_seq_len][head_dim].
+//   * kv_base + pos < max_seq_len (the caller owns the zone bound).
 void launch_fused_rope_kv_kernel(
     float* d_Q,
     float* d_K,
@@ -58,7 +66,8 @@ void launch_fused_rope_kv_kernel(
     size_t head_dim,
     size_t max_seq_len,
     float rope_theta = 500000.0f,
-    RopeScaling scaling = {});
+    RopeScaling scaling = {},
+    int kv_base = 0);
 
 // rotate_half RoPE applied IN PLACE to a [num_heads, head_dim] buffer, with no
 // cache write. Used by the paged KV path, which appends the rotated K/V into a

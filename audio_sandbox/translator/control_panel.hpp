@@ -40,6 +40,7 @@ public:
         tgt_idx_ = control_->target_language_index();
         task_transcribe_ = control_->task_transcribe();
         task_translate_ = control_->task_translate();
+        continuation_s_ = control_->continuation_timeout_s();
     }
 
     // UI thread, once per ImGui frame.
@@ -167,6 +168,22 @@ private:
         if (ImGui::Checkbox("Manual only (push-to-talk, auto-VAD muted)", &manual_only_)) {
             (void)speech_pipeline_set_manual_mode(pipe_, manual_only_);
         }
+
+        // Barge-in routing window: how long a gap may be and still count as the
+        // SAME sentence. Above it, incoming speech preempts whatever is being
+        // generated. This is the knob that decides how quickly a user can cut in,
+        // so it belongs in the panel rather than in a constant — the right value
+        // is a conversational-style judgement (fast back-and-forth wants it much
+        // shorter than dictation does).
+        ImGui::SetNextItemWidth(200.0f);
+        if (ImGui::SliderFloat("Continuation window (s)", &continuation_s_,
+                               RealEngineControl::kMinContinuationTimeoutS,
+                               RealEngineControl::kMaxContinuationTimeoutS,
+                               "%.2f")) {
+            control_->set_continuation_timeout_s(continuation_s_);
+        }
+        ImGui::TextDisabled("silence <= %.2f s continues the utterance; longer "
+                            "preempts and starts a new one", continuation_s_);
     }
 
     void draw_hotkey_section() {
@@ -219,6 +236,7 @@ private:
     bool task_transcribe_ = true;
     bool task_translate_ = true;
     int  silence_ms_ = 800;
+    float continuation_s_ = 0.5f;   // seeded from the control's atomic in the ctor
     bool manual_only_ = false;
     int  hotkey_idx_ = 0;
     bool ptt_down_ = false;

@@ -123,20 +123,23 @@ public:
     using rt::RealEngineControl::commit_audio_right_edge;
     using rt::RealEngineControl::resume_after_pause;
 
-    int position() const { return pos_; }
+    // This profiler drives ONE utterance at a time, so it runs entirely on the
+    // slot that is currently listening+generating (Mode 1: they are the same).
+    int position() const { return dec().pos; }
 
     rt::RealEngineControl::TurnFrame turn_frame() const { return make_turn_frame(); }
 
     // Greedy prefill of a token-id span; *next_out receives the sampled token
     // after the LAST id (the first decode token when ids end with the gen cue).
     int prefill_ids(const std::vector<int>& ids, int* next_out = nullptr) {
+        SlotState& s = dec();
         int next = -1, n = 0;
         for (const int id : ids) {
-            if (pos_ >= max_context_) break;
-            if (engine_->forward_status(id, pos_, 0.0f, 1.0f, cfg_.seq_id, &next) !=
+            if (s.pos >= max_context_) break;
+            if (engine_->forward_status(id, s.pos, 0.0f, 1.0f, s.seq_id, &next) !=
                 EngineStatus::Success)
                 break;
-            ++pos_;
+            ++s.pos;
             ++n;
         }
         if (next_out) *next_out = next;
@@ -145,15 +148,16 @@ public:
 
     // Greedy decode of up to n tokens starting from `first`; returns the text.
     std::string decode_n(int first, int n) {
+        SlotState& s = dec();
         std::string out;
         int next = first;
-        for (int i = 0; i < n && pos_ < max_context_; ++i) {
+        for (int i = 0; i < n && s.pos < max_context_; ++i) {
             if (tok_->is_stop(next)) break;
             out += tok_->decode(next, /*render_special=*/false);
-            if (engine_->forward_status(next, pos_, 0.0f, 1.0f, cfg_.seq_id, &next) !=
+            if (engine_->forward_status(next, s.pos, 0.0f, 1.0f, s.seq_id, &next) !=
                 EngineStatus::Success)
                 break;
-            ++pos_;
+            ++s.pos;
         }
         return out;
     }

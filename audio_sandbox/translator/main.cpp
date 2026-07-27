@@ -79,7 +79,16 @@ constexpr const char* kSystemPrompt =
 
 // The persistent KV budget (tokens). Utterances are short; a small context keeps
 // VRAM near the ~5.3 GB AWQ weight footprint and decode latency low.
-constexpr size_t kMaxContext = 2048;
+//
+// PING-PONG DUAL-SLOT LAYOUT: the engine's slab is now sized for BOTH slots and
+// statically halved by ContinuousKVManager (slot s owns columns
+// [s * kSlotContext, (s+1) * kSlotContext)). kSlotContext is the budget ONE slot
+// sees, and it is deliberately the old kMaxContext value — each slot keeps
+// exactly the context the single-sequence build had, so nothing shrinks. The
+// cost is the second zone: FP32 KV on this model is ~256 KB/token, so doubling
+// the slab adds ~512 MB VRAM on top of the ~5.3 GB of weights.
+constexpr size_t kSlotContext = 2048;                                       // per slot
+constexpr size_t kMaxContext  = kSlotContext * rt::kNumPingPongSlots;       // whole slab
 
 // ---- speech-pipeline callbacks (fire on the engine / VAD threads) -------------
 // They only hand results off to the thread-safe TranscriptView (never touch ImGui,
@@ -216,7 +225,9 @@ int main(int argc, char** argv) {
             req.source_language = args.src_lang;
             req.target_language = args.tgt_lang;
             BlackwellEngine engine(args.model_dir + "/model.safetensors.index.json", req);
-            rt::RealEngineControl control(&engine, tokenizer.get(), static_cast<int>(kMaxContext));
+            // Per-SLOT budget: the engine's slab spans every zone, but a slot's
+            // local positions must stay inside its own zone (kSlotContext).
+            rt::RealEngineControl control(&engine, tokenizer.get(), static_cast<int>(kSlotContext));
             control.set_context_mode(args.context_mode == "bounded"
                                          ? rt::RealEngineControl::ContextMode::BoundedHistory
                                          : rt::RealEngineControl::ContextMode::Stateless);
@@ -301,7 +312,7 @@ int main(int argc, char** argv) {
 
         // ---- speech pipeline over the REAL engine (real control plane) ---------
         rt::RealEngineControl control(&engine, tokenizer.get(),
-                                      static_cast<int>(kMaxContext));
+                                      static_cast<int>(kSlotContext));
         control.set_context_mode(args.context_mode == "bounded"
                                      ? rt::RealEngineControl::ContextMode::BoundedHistory
                                      : rt::RealEngineControl::ContextMode::Stateless);

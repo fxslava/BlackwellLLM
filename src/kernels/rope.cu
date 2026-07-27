@@ -44,6 +44,7 @@ __global__ void rope_kv_append_kernel(float* __restrict__ K,
                                       int pos,
                                       size_t head_dim,
                                       size_t max_seq_len,
+                                      int kv_base,
                                       float rope_theta,
                                       RopeScaling scaling)
 {
@@ -55,9 +56,11 @@ __global__ void rope_kv_append_kernel(float* __restrict__ K,
     float* cur_k = K + head_idx * head_dim;
     const float* cur_v = V + head_idx * head_dim;
 
-    // Линейные смещения для слотов глобального кэша
-    float* k_slot = K_cache + (head_idx * max_seq_len + pos) * head_dim;
-    float* v_slot = V_cache + (head_idx * max_seq_len + pos) * head_dim;
+    // Линейные смещения для слотов глобального кэша. kv_base сдвигает СТОЛБЕЦ
+    // записи в зону этой последовательности; угол вращения ниже остаётся
+    // локальным (pos), поэтому позиции каждой зоны начинаются с нуля.
+    float* k_slot = K_cache + (head_idx * max_seq_len + kv_base + pos) * head_dim;
+    float* v_slot = V_cache + (head_idx * max_seq_len + kv_base + pos) * head_dim;
 
     float freq = __fdividef(1.0f, powf(rope_theta, __fdividef(static_cast<float>(2 * k), static_cast<float>(head_dim))));
     freq = apply_rope_scaling(freq, scaling);
@@ -96,12 +99,14 @@ void launch_fused_rope_kv_kernel(
     size_t head_dim,
     size_t max_seq_len,
     float rope_theta,
-    RopeScaling scaling)
+    RopeScaling scaling,
+    int kv_base)
 {
     dim3 threads(head_dim / 2);
 
+    // Q carries no cache slot, so it never sees kv_base — only the LOCAL pos.
     rope_q_kernel<<<q_heads, threads>>>(d_Q, pos, head_dim, rope_theta, scaling);
-    rope_kv_append_kernel<<<kv_heads, threads>>>(d_K, d_V, d_K_cache, d_V_cache, pos, head_dim, max_seq_len, rope_theta, scaling);
+    rope_kv_append_kernel<<<kv_heads, threads>>>(d_K, d_V, d_K_cache, d_V_cache, pos, head_dim, max_seq_len, kv_base, rope_theta, scaling);
 }
 
 // In-place rotate_half over a [num_heads, head_dim] buffer (no cache write).
