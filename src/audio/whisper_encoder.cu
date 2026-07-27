@@ -271,7 +271,21 @@ WhisperEncoder::WhisperEncoder(const WhisperEncoderConfig& cfg) : cfg_(cfg) {
     const int c2 = cfg_.conv_out_frames();
     const size_t sD = (size_t)seq * D;
 
-    CUDA_CHECK_THROW(cudaStreamCreate(&stream_));
+    // NON-BLOCKING is load-bearing, not a micro-optimisation. The engine decodes
+    // on the LEGACY default stream, and a stream created with plain
+    // cudaStreamCreate is a *blocking* stream: every legacy-stream op would
+    // implicitly wait for all outstanding work here, and vice versa. Under that
+    // rule the encoder can NEVER overlap the decode, no matter how the callers
+    // are gated -- removing their host-side syncs would buy exactly nothing.
+    // cudaStreamNonBlocking drops that implicit edge, which is what makes the
+    // audio front-end genuinely concurrent with the LLM.
+    //
+    // The flip side: ordering against the default stream is now the CALLER's
+    // responsibility, expressed with events. Every consumer in-tree does that --
+    // AudioEmbeddingPipeline's ping-pong slots and its CenterSlice window gates,
+    // the reconcile path's explicit cudaStreamSynchronize(audio_stream()), and
+    // the encoder tests' cudaStreamSynchronize(enc.stream()) before each D2H.
+    CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
     CUBLAS_CHECK_THROW(cublasCreate(&blas_));
     CUBLAS_CHECK_THROW(cublasSetStream(blas_, stream_));
     blas_ws_.allocate(32u * 1024u * 1024u);  // 32 MB, capture-safe

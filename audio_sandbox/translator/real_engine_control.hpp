@@ -1237,8 +1237,12 @@ protected:
                           int mel_frame_offset = 0) {
         const auto win = audio_pipeline_->encode_project_window(d_mel, mel_frames,
                                                                mel_frame_offset);
-        // The projector ran on the audio stream; make its output visible to the
-        // host-side reconcile (D2H) and the stream-0 injection below.
+        // The projector ran on the audio stream. This path KEEPS the host-side
+        // sync (Phase 4 only replaced the CenterSlice one): reconcile() below does
+        // a blocking D2H of the overlap and compares it on the CPU, so the host
+        // genuinely has to wait here — an event gate orders streams, not the host.
+        // The audio stream is non-blocking, so this sync is also what makes the
+        // projector output visible to the stream-0 injection further down.
         CUDA_CHECK_THROW(cudaStreamSynchronize(audio_pipeline_->audio_stream()));
 
         const auto& plan = engine_->get_impl()->m_runtime.audio_streaming;
@@ -1292,10 +1296,17 @@ protected:
     int prefill_audio_center_hop(SlotState& s, const float* d_mel, int mel_frames,
                                  int mel_frame_offset) {
         const auto slice = audio_pipeline_->center_hop(d_mel, mel_frames, mel_frame_offset);
-        // The hop ran on the audio stream; the injection below runs on stream 0.
-        CUDA_CHECK_THROW(cudaStreamSynchronize(audio_pipeline_->audio_stream()));
+        // PHASE 4 — EVENT-GATED, NOT HOST-BLOCKED. The hop is enqueued on the audio
+        // stream and the injection below runs on stream 0; ordering them with an
+        // event instead of cudaStreamSynchronize keeps the host free and lets the
+        // encoder start the NEXT window while this one is being injected. Called
+        // unconditionally (even for an empty slice) because it also orders the
+        // caller's next H2D into d_window_stage_ after this hop's read of it.
+        audio_pipeline_->gate_consumer(/*stream 0*/ nullptr);
         if (slice.count > 0) {
             inject_embedding_rows(s, slice.embeds, slice.start_row, slice.count);
+            // Consumer done with last_window_: let the next hop overwrite it.
+            audio_pipeline_->release_window(/*stream 0*/ nullptr);
             // Visible proof the incremental path is alive DURING speech: if these
             // lines are absent before a commit, the commit will be a full re-prefill.
             std::printf("[Warm Hop] slot %d: +%d center token(s) (utterance committed: %d)"
@@ -1327,8 +1338,14 @@ protected:
         s.pause_cp = kv_cache_checkpoint(s);
         s.pause_pending = true;
         const auto slice = audio_pipeline_->commit_pending_edge();
-        if (slice.count > 0)
+        if (slice.count > 0) {
+            // Same persisted window, same gate: no encoder work runs here, but the
+            // rows were written by the last hop on the audio stream, and this
+            // injection reads them on stream 0.
+            audio_pipeline_->gate_consumer(/*stream 0*/ nullptr);
             inject_embedding_rows(s, slice.embeds, slice.start_row, slice.count);
+            audio_pipeline_->release_window(/*stream 0*/ nullptr);
+        }
         if (std::getenv("BLACKWELL_AV_DEBUG")) {
             std::printf("[center] slot %d pause: committed %d edge row(s) -> pos=%d\n",
                         s.seq_id, slice.count, s.pos);
@@ -1389,6 +1406,13 @@ private:
     static constexpr float kRepetitionPenalty  = 1.15f;
     static constexpr int   kMaxGeneratedTokens = 256;
     static constexpr int   kRepetitionWindow   = 64;
+
+protected:
+    // TurnDecode + decode_assistant_turn are protected, not private, for the same
+    // reason the slot state is (see the state block): the Tier-2 tests drive the
+    // REAL decode loop — including its Mode 2 interleave — on the engine thread
+    // rather than reimplementing it, which is the only way an interference test
+    // proves anything about the shipping path.
 
     // What a decode loop produced. `completed` deliberately treats a max-token or
     // context-cap stop as CLEAN: only a barge-in or an engine fault leaves the
@@ -1463,6 +1487,7 @@ private:
         return out;
     }
 
+private:
     // One PENALIZED decode step. Mirrors BlackwellEngine::forward_status — the
     // same run_token then sample_top_p pair — but shapes the logits with this
     // turn's repetition window in between. The engine's public API and its own
@@ -1523,17 +1548,23 @@ private:
         ++penalty_count_;
     }
 
+protected:
     // ---- raw decode telemetry (stdout diagnostics for the TRANSLATION stall) --
     // One line per generated token. The text is SPECIAL-rendered so invisible
     // tokens (<|eot_id|>, headers, hallucinated specials) are identifiable —
     // the piece the sink streams stays render_special=false as before. dt_ms is
     // the time this token took to produce; the FIRST token's clock is seeded at
     // the VAD trigger, so its line reports the true wall-clock TTFT.
-    void log_decode_token(int token_id, double dt_ms) const {
+    // Virtual + protected: this is the ONE hook called exactly once per produced
+    // token with the RAW id, which makes it the natural seam for a Tier-2 test to
+    // capture the generated sequence without reimplementing the decode loop.
+    virtual void log_decode_token(int token_id, double dt_ms) {
         std::printf("[Decode] TokenID: %d | String: '%s' | Time: %.1f ms\n", token_id,
                     tok_->decode(token_id, /*render_special=*/true).c_str(), dt_ms);
         std::fflush(stdout);
     }
+
+private:
     static void log_decode_stop(const char* reason, int pos, int emitted) {
         std::printf("[Decode Stop] Reason: %s (pos=%d, emitted=%d)\n", reason, pos, emitted);
         std::fflush(stdout);

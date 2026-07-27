@@ -52,7 +52,22 @@ public:
                            const ProjectorConfig& proj_cfg)
         : encoder_(enc_cfg),
           projector_(proj_cfg, enc_cfg.max_source_positions),
-          num_input_frames_(enc_cfg.max_source_positions) {}
+          num_input_frames_(enc_cfg.max_source_positions) {
+        // INIT tier. cudaEventDisableTiming: these are ordering primitives, never
+        // measured, and the flag removes the timing bookkeeping from every record.
+        CUDA_CHECK_THROW(cudaEventCreateWithFlags(&window_ready_, cudaEventDisableTiming));
+        CUDA_CHECK_THROW(cudaEventCreateWithFlags(&window_free_, cudaEventDisableTiming));
+    }
+
+    ~AudioEmbeddingPipeline() {
+        // Teardown: nothing useful to do with a failure here, and a destructor
+        // must not throw.
+        if (window_ready_ != nullptr) cudaEventDestroy(window_ready_);
+        if (window_free_ != nullptr) cudaEventDestroy(window_free_);
+    }
+
+    AudioEmbeddingPipeline(const AudioEmbeddingPipeline&) = delete;
+    AudioEmbeddingPipeline& operator=(const AudioEmbeddingPipeline&) = delete;
 
     // One-time weight upload (host fp32). Not on the forward path.
     void load_weights(const WhisperWeights& enc_w,
@@ -229,6 +244,12 @@ public:
     // audio_stream(); the caller must sync it before injecting on the engine stream.
     // Engine thread only; allocation-free (buffer sized at configure_streaming).
     CenterSlice center_hop(const float* d_mel, int mel_frames, int mel_frame_offset) {
+        // WAR gate: last_window_ is a SINGLE reused buffer, so this hop must not
+        // overwrite it while the consumer stream is still reading the previous
+        // hop's rows. A freshly created event counts as already-occurred, so the
+        // first hop passes straight through.
+        CUDA_CHECK_THROW(cudaStreamWaitEvent(audio_stream(), window_free_, 0));
+
         const auto win = encode_project_window(d_mel, mel_frames, mel_frame_offset);
         if (win.num_tokens <= 0) return {};
         const int H = text_hidden();
@@ -260,6 +281,30 @@ public:
         pre_commit_committed_ = center_committed_;
         center_committed_     = last_w0_ + last_n_;
         return { last_window_.get(), start_row, count };
+    }
+
+    // ---- Event-gated handoff of the persisted window (CenterSlice) -------------
+    // The whole-utterance path hands embeddings over through PingPongAudioBuffer's
+    // two-event protocol; this is the same protocol for the CenterSlice path,
+    // whose slices point into last_window_ rather than a ping-pong slot. It
+    // replaces a host-side cudaStreamSynchronize(audio_stream()), so the host
+    // never blocks and the encoder can already be working on the next window
+    // while the engine injects this one. Both directions are needed:
+    //
+    //   RAW  the consumer must not read before this hop's D2D write lands
+    //          -> gate_consumer() : record on audio, wait on consumer
+    //   WAR  the next hop must not overwrite while the consumer is still reading
+    //          -> center_hop() waits on window_free_, recorded by release_window()
+    //
+    // gate_consumer() must be called after EVERY hop, including one that yields no
+    // rows: it is also what orders the caller's next host-side H2D into its mel
+    // staging buffer after this hop's encoder read of it.
+    void gate_consumer(cudaStream_t consumer) {
+        CUDA_CHECK_THROW(cudaEventRecord(window_ready_, audio_stream()));
+        CUDA_CHECK_THROW(cudaStreamWaitEvent(consumer, window_ready_, 0));
+    }
+    void release_window(cudaStream_t consumer) {
+        CUDA_CHECK_THROW(cudaEventRecord(window_free_, consumer));
     }
 
     // Speech resumed after a pause-commit: restore the committed counter to the
@@ -302,6 +347,9 @@ private:
     // tokens already injected into the KV; pre_commit remembers the counter across
     // a pause-commit so a resume can restore it (-1 = none outstanding).
     blackwell::DeviceBuffer<float> last_window_;
+    // Handshake events for last_window_ (see gate_consumer/release_window).
+    cudaEvent_t window_ready_ = nullptr;   // audio stream finished writing it
+    cudaEvent_t window_free_  = nullptr;   // consumer finished reading it
     int center_committed_     = 0;
     int pre_commit_committed_ = -1;
     int last_w0_ = 0;                  // persisted window's first absolute soft-token
