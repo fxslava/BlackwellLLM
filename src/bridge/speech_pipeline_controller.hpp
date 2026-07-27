@@ -53,6 +53,18 @@ public:
     void set_manual_mode(bool enabled) noexcept;
     bool manual_mode() const noexcept { return manual_mode_.load(std::memory_order_acquire); }
 
+    // BACKGROUND LISTENING (non-preempting barge-in). OFF by default: speech
+    // arriving mid-translation preempts the in-flight decode, exactly as it
+    // always has. ON, and only on an engine whose second KV slot is armed
+    // (IEngineControl::supports_background_listening), speech mid-translation
+    // instead opens a second lane — the translation finishes while the new speech
+    // streams into the other slot. See on_speech_start for the full contract.
+    // Any thread; one atomic store, effective on the next boundary event.
+    void set_background_listening(bool enabled) noexcept;
+    bool background_listening() const noexcept {
+        return background_listening_.load(std::memory_order_acquire);
+    }
+
     // ---- Engine-thread bookkeeping hooks (called by the IEngineControl impl) -
     // The engine owns the exact token accounting; it publishes it here so the
     // barge-in micro-rewind knows the verified prefix and the speculative depth.
@@ -89,6 +101,8 @@ private:
     uint32_t block_size_ = 160;          // 10 ms @ sample_rate
     std::atomic<uint32_t> hangover_samples_{0};  // silence_hangover_ms -> samples (0 = off)
     std::atomic<bool> manual_mode_{false};       // true = auto-VAD transitions muted (PTT)
+    // false = classic preempting barge-in (the default and the shipped policy).
+    std::atomic<bool> background_listening_{false};
     uint32_t warm_interval_samples_ = 0; // warm_prefill_interval_ms -> samples (0 = disabled)
     float release_db_ = 0.0f;            // resolved hysteresis release threshold
 

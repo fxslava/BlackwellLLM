@@ -159,6 +159,25 @@ BRIDGE_API BridgeStatus speech_pipeline_set_silence_hangover_ms(SpeechPipelineHa
 BRIDGE_API BridgeStatus speech_pipeline_set_manual_mode(SpeechPipelineHandle handle,
                                                         bool enabled);
 
+/* BACKGROUND LISTENING (non-preempting barge-in). DEFAULT OFF — speech arriving
+ * mid-translation preempts the in-flight decode, which is the classic and
+ * shipped policy.
+ *
+ * Enabled, AND only on an engine that reports a second sequence slot armed,
+ * speech arriving while DECODE_TRANSLATING no longer bumps the barge-in epoch
+ * and no longer marshals a KV rewind: the translation runs to its natural end
+ * (<|eot_id|> / turn cap) while the new speech streams into the other slot. The
+ * slot swap then happens at the normal boundary (turn completion or the silence
+ * flush), never at the onset. Without such an engine the flag is inert and the
+ * classic path runs regardless, since there would be nowhere to put the speech.
+ *
+ * Lock-free (one atomic store), callable from any thread, read at the next
+ * boundary event. Turning it off mid-translation does not retroactively preempt
+ * the live generation. ADDITIVE ABI: callers that never call this keep the
+ * classic preempting behaviour. */
+BRIDGE_API BridgeStatus speech_pipeline_set_background_listening(SpeechPipelineHandle handle,
+                                                                 bool enabled);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

@@ -172,17 +172,101 @@ public:
     }
 
     // ---- Ping-pong slot roles (engine thread only) ----------------------------
-    // Which slot currently GENERATES and which currently LISTENS. In Mode 1 (the
-    // only mode this phase runs) both point at slot 0, so every path below is the
-    // single-sequence behaviour byte for byte; Mode 2 is what makes them differ.
+    // Which slot currently GENERATES and which currently LISTENS. When ping-pong
+    // is inactive both indices are 0 and every path degenerates to the original
+    // single-sequence behaviour, byte for byte.
     int decode_slot() const noexcept { return decode_slot_; }
     int listen_slot() const noexcept { return listen_slot_; }
+    bool ping_pong_active() const noexcept { return decode_slot_ != listen_slot_; }
 
     // THE ping-pong. Handing the microphone to the other slot is an INDEX SWAP —
     // no KV is copied, moved, or re-prefilled, because each slot's tokens already
     // live in its own physical zone and its `pos` is already local to that zone.
     // That is the entire reason the zone split exists.
     void swap_slots() noexcept { std::swap(decode_slot_, listen_slot_); }
+
+    // Can this engine physically host two slots? Three hard requirements, checked
+    // once at setup (capability gating, CLAUDE.md extension pattern #1) rather
+    // than guessed at per step:
+    //   * the KV slab must be wide enough for kNumPingPongSlots zones of the
+    //     per-slot budget — otherwise slot 1's zone would overlap slot 0's;
+    //   * ALL layers resident — the arena's offload control plane tracks one host
+    //     mirror per layer, which a second zone would alias (the same restriction
+    //     ContinuousKVManager enforces at the cache edge);
+    //   * STATELESS context mode — the two slots keep INDEPENDENT dialogue
+    //     histories, so under BoundedHistory alternating turns would each see only
+    //     every other turn. Ping-pong is the live-translator feature; a voice
+    //     assistant that wants continuous memory stays single-slot.
+    bool ping_pong_available() const {
+        if (engine_ == nullptr || kNumPingPongSlots < 2) return false;
+        if (context_mode() != ContextMode::Stateless) return false;
+        const auto* core = engine_->get_impl();
+        if (core->arena.num_gpu_layers() < core->m_config.num_layers) return false;
+        return core->arena.get_max_seq_len() >=
+               static_cast<std::size_t>(max_context_) * kNumPingPongSlots;
+    }
+
+    // ---- The 2-lane step mode (the hardcoded state machine) -------------------
+    // Exactly two operating modes, chosen per step from two observable facts:
+    // whether the generating lane has a token to produce, and whether the
+    // listening lane has audio waiting. There is no queue, no scheduler and no
+    // arbitrary batch width — this is the whole policy.
+    //
+    //   generating | audio pending | mode
+    //   -----------+---------------+--------------------------------------------
+    //       no     |      no       | Idle
+    //      YES     |      no       | Mode 1 — DecodeOnly   (decode slot A)
+    //       no     |     YES       | Mode 1 — PrefillOnly  (hop into slot B)
+    //      YES     |     YES       | Mode 2 — Dual         (both lanes, in turn)
+    //
+    // Mode 2 is SEQUENTIAL by design: the engine control plane is single-threaded,
+    // so the two lanes interleave on one thread (one decode token, then one audio
+    // hop when a whole hop has accumulated) rather than running concurrently. The
+    // hop cadence self-throttles — a hop needs hop_tokens x 160 ms of new audio,
+    // which is tens of decode tokens — so the decode lane keeps the GPU.
+    enum class StepMode : int { Idle = 0, DecodeOnly = 1, PrefillOnly = 2, Dual = 3 };
+
+    static const char* step_mode_name(StepMode m) noexcept {
+        switch (m) {
+            case StepMode::DecodeOnly:  return "Mode 1 (Single: decode)";
+            case StepMode::PrefillOnly: return "Mode 1 (Single: prefill)";
+            case StepMode::Dual:        return "Mode 2 (Dual: decode + prefill)";
+            case StepMode::Idle:        break;
+        }
+        return "Idle";
+    }
+
+    // The transition table above, as one expression. `generating` is the decode
+    // lane's liveness; `audio_pending` is the listening lane's queue depth
+    // reduced to a bool (a whole hop's worth of samples has arrived).
+    static StepMode select_mode(bool generating, bool audio_pending) noexcept {
+        if (generating && audio_pending) return StepMode::Dual;
+        if (generating)                  return StepMode::DecodeOnly;
+        if (audio_pending)               return StepMode::PrefillOnly;
+        return StepMode::Idle;
+    }
+
+    // The mode the LAST executed step ran in, for the UI readout.
+    StepMode last_step_mode() const noexcept {
+        return static_cast<StepMode>(last_step_mode_.load(std::memory_order_acquire));
+    }
+
+    // ---- IEngineControl: background-listening capability ----------------------
+    // The pipeline asks this before choosing NOT to preempt an in-flight decode.
+    // Answer yes only when there really is a second lane to put the speech in:
+    // the slots must be armed AND the center-slice front-end (which is what the
+    // Mode 2 interleave actually runs) must be live. Otherwise the classic
+    // preempting barge-in is the only correct behaviour, and the pipeline's
+    // toggle is inert no matter how the UI has it set.
+    bool supports_background_listening() const noexcept override {
+        // noexcept: the queries below only read atomics + already-resolved plan
+        // fields, but they are not themselves marked noexcept, so contain them.
+        try {
+            return ping_pong_active() && center_streaming_live();
+        } catch (...) {
+            return false;
+        }
+    }
 
     // ---- Live streaming-mode toggle (UI thread writes, engine thread reads at
     //      UTTERANCE boundaries — an open utterance latches its mode, so a
@@ -305,24 +389,46 @@ public:
     // engine (BOS + system block via the checkpoint's chat template) and freeze
     // its length as the KV rewind floor. Returns the prefix token count.
     //
-    // PHASE 2 (Mode 1 only): prefills the DECODE slot alone, exactly as before.
-    // The Phase-3 seam is to run this per slot — each zone needs its own copy of
-    // the frozen prefix, since zones are physically unaddressable to each other
-    // and there is no cross-zone prefix sharing (that is the CoW paged cache's
-    // trick, deliberately not ours).
+    // EVERY slot gets its OWN copy of the frozen prefix. The zones are physically
+    // unaddressable to each other, so there is no cross-zone prefix sharing to
+    // exploit (that is the CoW paged cache's trick, deliberately not ours) — and
+    // the copy is cheap: a few dozen text tokens, prefilled once at startup.
+    // Doing it HERE, up front, is what makes swap_slots() free at run time: a slot
+    // handed the microphone mid-session is already primed and needs no re-prefill.
+    //
+    // This is also where ping-pong is ARMED: the second slot only becomes the
+    // listening lane once its prefix is actually resident (and the engine can host
+    // it at all — see ping_pong_available). If anything disqualifies the
+    // configuration, listen_slot_ stays 0 and the whole app runs Mode 1 exactly as
+    // the single-slot build did.
     uint32_t prefill_system_prompt(const std::string& system_prompt) {
-        SlotState& s = dec();
         const std::vector<int> ids = tok_->encode_chat_prelude(system_prompt);
-        int next = -1;
-        for (const int id : ids) {
-            if (engine_->forward_status(id, s.pos, /*temperature=*/0.0f, /*top_p=*/1.0f,
-                                        s.seq_id, &next) != blackwell::EngineStatus::Success)
-                break;
-            ++s.pos;
-        }
         const auto n = static_cast<uint32_t>(ids.size());
         set_system_prefix_tokens(n);   // KV rewind floor (barge-in never truncates it)
-        s.history_base_pos.store(s.pos, std::memory_order_relaxed);  // no history yet
+
+        const bool dual = ping_pong_available();
+        const int slots = dual ? kNumPingPongSlots : 1;
+        for (int i = 0; i < slots; ++i) {
+            SlotState& s = slots_[i];
+            int next = -1;
+            for (const int id : ids) {
+                if (engine_->forward_status(id, s.pos, /*temperature=*/0.0f, /*top_p=*/1.0f,
+                                            s.seq_id, &next) != blackwell::EngineStatus::Success)
+                    break;
+                ++s.pos;
+            }
+            s.history_base_pos.store(s.pos, std::memory_order_relaxed);  // no history yet
+        }
+        // Arm the ping-pong only after both prefixes are actually in the KV.
+        set_slot_roles(/*decode=*/0, /*listen=*/dual ? 1 : 0);
+
+        std::printf("[Ping-Pong] %s — system prefix %u token(s) x %d slot(s); "
+                    "decode=slot %d listen=slot %d\n",
+                    dual ? "ARMED (2 KV zones)"
+                         : "DISABLED (single zone; needs stateless mode, all layers "
+                           "resident, and a slab >= 2x the per-slot context)",
+                    n, slots, decode_slot_, listen_slot_);
+        std::fflush(stdout);
         return n;
     }
 
@@ -641,7 +747,12 @@ public:
                               !bounded ? "end-of-turn stateless flush (by design: audio + "
                                          "generated text leave no trace)"
                                        : "incomplete/empty turn discarded");
-            if (audio_pipeline_) audio_pipeline_->reset_history();
+            // Only the LISTENING slot owns the audio pipeline. Under ping-pong the
+            // slot being finalized has already handed the microphone over, so
+            // resetting here would wipe the state of an utterance that is being
+            // streamed into the OTHER zone right now. open_utterance_if_needed
+            // does the reset when a genuinely fresh utterance begins.
+            if (audio_pipeline_ && &s == &lis()) audio_pipeline_->reset_history();
             return;
         }
 
@@ -677,6 +788,16 @@ protected:
     // Every engine-facing primitive below takes an explicit SlotState& so the
     // slot is never implicit at a call site; these two resolve the ROLE to a
     // slot for the entry points (do_* hooks, public API) that start a flow.
+    // Bind the two roles to slots. The ONLY place the roles are assigned rather
+    // than exchanged: prefill_system_prompt calls it once, after each armed
+    // slot's frozen prefix is resident, and nothing else may — a role pointing at
+    // a slot whose zone has no system prefix would decode off the end of an empty
+    // zone. Equal indices mean "ping-pong off" (single-zone behaviour).
+    void set_slot_roles(int decode, int listen) noexcept {
+        decode_slot_ = decode;
+        listen_slot_ = listen;
+    }
+
     SlotState&       dec()       noexcept { return slots_[decode_slot_]; }
     const SlotState& dec() const noexcept { return slots_[decode_slot_]; }
     SlotState&       lis()       noexcept { return slots_[listen_slot_]; }
@@ -808,13 +929,32 @@ protected:
         // finally arrives is then a new sentence, not a barge-in.
         float silence_s = 0.0f;
         const bool cont = is_continuation(&silence_s);
-        if (s.utterance_open && center_slice_available()) {
+        if ((s.utterance_open || (ping_pong_active() && dec().pause_pending)) &&
+            center_slice_available()) {
             std::printf("[Barge-in Route] %s (silence %.2f s vs %.2f s continuation "
                         "window)\n",
                         cont ? "CONTINUATION — keep the utterance's center tokens"
                              : "FRESH UTTERANCE — full rewind, flush the stale audio",
                         silence_s, continuation_timeout_s());
             std::fflush(stdout);
+        }
+
+        // PING-PONG cross-slot continuation. The commit swap already handed this
+        // utterance to the decode lane, so the tokens to preserve are in dec(),
+        // not in the (fresh) listening slot. Hand the microphone back and resume
+        // there — the single-slot behaviour, reached across a swap.
+        // Only while the fresh slot has NOT opened an utterance of its own: once
+        // the interleave has started one, the microphone has genuinely moved on.
+        if (ping_pong_active() && cont && center_slice_available() &&
+            dec().pause_pending && !s.utterance_open) {
+            swap_slots();                  // the utterance's slot listens again
+            SlotState& u = lis();
+            resume_after_pause(u);
+            last_rewind_keep_.store(static_cast<uint32_t>(u.pos), std::memory_order_release);
+            std::printf("[Ping-Pong] SWAP BACK on barge-in: slot %d resumes LISTEN at "
+                        "pos=%d (0 KV bytes moved)\n", u.seq_id, u.pos);
+            std::fflush(stdout);
+            return blackwell::EngineStatus::Success;
         }
 
         // CenterSlice mid-utterance resume: a short-pause barge-in continues the
@@ -913,7 +1053,11 @@ protected:
             return blackwell::EngineStatus::Success;
         drain_stream_pcm(s, cmd.stream->ring);
         open_utterance_if_needed(s);
+        const int before = s.pos;
         run_pending_center_hops(s, /*flush_tail=*/false);
+        // Nothing is generating here (a decode owns the engine thread for its
+        // whole duration), so this lane alone is live: Mode 1, prefill side.
+        log_step_mode(select_mode(/*generating=*/false, /*audio_pending=*/s.pos > before));
         return blackwell::EngineStatus::Success;
     }
 
@@ -1305,6 +1449,15 @@ private:
                 break;
             }
             ++s.pos;
+
+            // ---- MODE 2: the listening lane, between decode tokens ------------
+            // Sequential by design (one engine thread): the generation keeps the
+            // GPU and yields only when a whole hop of audio has landed in the
+            // OTHER zone. This is what "listen while translating" means here —
+            // the user's next sentence is encoded into slot B's KV as they speak,
+            // instead of sitting in the ring until this decode finishes.
+            const bool prefilled = run_listen_lane(cmd);
+            log_step_mode(select_mode(/*generating=*/true, prefilled));
         }
         log_decode_stop(stop_reason, s.pos, out.emitted);
         return out;
@@ -1483,6 +1636,109 @@ private:
                live_center_.load(std::memory_order_acquire);
     }
 
+    // ---- ping-pong handoff + the interleaved listening lane -------------------
+
+    // Ready the slot that has just been handed the microphone. Its system prefix
+    // was prefilled at startup and is never touched, so there is nothing to
+    // rebuild: this only drops the residue of the turn it generated previously
+    // (pointer-only — the zone is position-addressed and overwritten in place)
+    // and clears its utterance accumulators.
+    //
+    // Deliberately does NOT reset audio_pipeline_: the outgoing slot's
+    // center-slice state must survive until fresh audio actually arrives, so a
+    // continuation barge-in can still resume the utterance that was just handed
+    // off. open_utterance_if_needed owns that reset.
+    void prepare_listening_slot() {
+        SlotState& n = lis();
+        const int base = n.history_base_pos.load(std::memory_order_relaxed);
+        if (n.pos > base) {
+            kv_cache_rollback(n, {base, n.verified_prompt_tokens},
+                              "ping-pong handoff (clearing the incoming listening slot)");
+        }
+        reset_utterance(n);
+        n.pause_pending = false;
+    }
+
+    // Would the listening lane do real GPU work right now? A pure arithmetic
+    // check on buffered samples: run_pending_center_hops is a no-op until a whole
+    // hop of audio has landed, and calling it anyway would still pay for a full
+    // utterance log-mel on the CPU. This is what keeps Mode 2 from stealing the
+    // decode lane's cadence — a hop needs hop_tokens x 160 ms of speech, i.e.
+    // tens of decode tokens' worth of wall time.
+    bool listen_lane_has_work(const SlotState& s) const {
+        if (!ping_pong_active() || dsp_ == nullptr || !center_streaming_live())
+            return false;
+        const auto& plan = engine_->get_impl()->m_runtime.audio_streaming;
+        const int W   = plan.window_tokens * blackwell::audio::kMelFramesPerSoftToken;
+        const int hop = plan.hop_tokens    * blackwell::audio::kMelFramesPerSoftToken;
+        const int need_frames = (s.streamed_mel_end == 0) ? W : s.streamed_mel_end + hop;
+        const auto need_samples =
+            static_cast<std::size_t>(need_frames) * dsp_->config().hop_length;
+        return s.utterance_pcm.size() >= need_samples;
+    }
+
+    // ONE step of the listening lane, run between decode tokens (Mode 2). Draining
+    // the ring here is safe and correct: the engine thread is its only consumer
+    // (SPSC), and audio moved into the slot is still discarded by a later
+    // speech-start rewind, which clears the accumulator too. Returns true if the
+    // lane actually prefilled — i.e. this step really was Mode 2.
+    bool run_listen_lane(const Command& cmd) {
+        if (!ping_pong_active()) return false;
+        SlotState& n = lis();
+        // A speech onset arrived while we were decoding (non-preempting barge-in).
+        // Everything this lane buffered BEFORE it is room tone accumulated during
+        // the translation, and feeding that to the model is how it learns to
+        // hallucinate over noise — so drop it and start the utterance at the
+        // onset. This is the ONLY place the epoch is consumed; missing several
+        // bumps between two checks is harmless (the reset is idempotent), which
+        // is why a monotone counter and not a queue.
+        const uint64_t reset = listen_reset_epoch();
+        if (reset != listen_reset_seen_) {
+            listen_reset_seen_ = reset;
+            discard_listening_utterance(n, "background-listening speech onset "
+                                           "(dropping pre-onset room tone)");
+        }
+        if (cmd.stream != nullptr) drain_stream_pcm(n, cmd.stream->ring);
+        if (!listen_lane_has_work(n)) return false;
+        open_utterance_if_needed(n);
+        run_pending_center_hops(n, /*flush_tail=*/false);
+        return true;
+    }
+
+    // Throw away the listening slot's in-flight utterance: its KV above the slot's
+    // own base, its accumulated PCM, and its open-turn latch. Touches ONLY that
+    // slot — the generating slot's zone is physically unreachable from here, which
+    // is exactly what makes this safe to do mid-decode.
+    void discard_listening_utterance(SlotState& n, const char* reason) {
+        const int base = n.history_base_pos.load(std::memory_order_relaxed);
+        if (n.pos > base) kv_cache_rollback(n, {base, n.verified_prompt_tokens}, reason);
+        reset_utterance(n);
+        n.pause_pending = false;
+    }
+
+    // Publish + log the 2-lane state machine's mode. EDGE-TRIGGERED: one line per
+    // transition, not per token — the decode loop already emits a [Decode] line
+    // per token, and it is the transitions that the state machine is judged on.
+    // The row counts are the step's lane widths: the decode lane is always
+    // exactly 1 text token, the prefill lane exactly one hop of audio soft-tokens.
+    void log_step_mode(StepMode m) {
+        last_step_mode_.store(static_cast<int>(m), std::memory_order_release);
+        if (m == last_logged_mode_) return;
+        last_logged_mode_ = m;
+
+        const bool decoding  = (m == StepMode::DecodeOnly || m == StepMode::Dual);
+        const bool prefilling = (m == StepMode::PrefillOnly || m == StepMode::Dual);
+        int hop_rows = 0;
+        if (prefilling && engine_ != nullptr)
+            hop_rows = engine_->get_impl()->m_runtime.audio_streaming.hop_tokens;
+
+        std::printf("[Step] %s | decode=slot %d (pos %d, %d text row) | "
+                    "listen=slot %d (pos %d, %d audio row%s)\n",
+                    step_mode_name(m), dec().seq_id, dec().pos, decoding ? 1 : 0,
+                    lis().seq_id, lis().pos, hop_rows, hop_rows == 1 ? "" : "s");
+        std::fflush(stdout);
+    }
+
     // Move every sample buffered in the ring into the slot's utterance accumulator.
     void drain_stream_pcm(SlotState& s, blackwell::bridge::AudioRingBuffer& ring) {
         const std::size_t avail = ring.available_samples();
@@ -1496,9 +1752,18 @@ private:
     // First audio of an utterance: prefill the user header (with the CURRENT
     // forced-language instruction) so the streamed soft-tokens land inside a
     // template-valid user turn. Idempotent per utterance.
+    //
+    // PIPELINE OWNERSHIP: audio_pipeline_ models exactly ONE utterance (its
+    // center-slice commit counter and injected history), and under ping-pong the
+    // utterance it models is whichever one is being STREAMED. Resetting it here,
+    // on the closed->open edge, is what makes that true — and, critically, it is
+    // the LATEST possible moment: a slot that has just handed its utterance off to
+    // the decode lane keeps its pipeline state until fresh audio actually arrives,
+    // so a continuation barge-in can still resume that utterance (see do_rewind).
     void open_utterance_if_needed(SlotState& s) {
         if (s.utterance_open) return;
         s.utterance_open = true;
+        if (audio_pipeline_) audio_pipeline_->reset_history();
         int next = -1;
         for (const int id : make_turn_frame().user_hdr) {
             if (s.pos >= max_context_) break;
@@ -1567,10 +1832,9 @@ private:
     // do_rewind sees the open utterance and preserves the audio context.
     blackwell::EngineStatus commit_center_decode(const Command& cmd) {
         // The utterance was streamed into the LISTENING slot, and this commit
-        // decodes the reply on top of it — the same slot, in place. (PHASE 3 SEAM:
-        // this is exactly where the ping-pong swap goes, so the freed slot can
-        // start listening while this one generates. swap_slots() is the whole
-        // operation; no KV moves, because the audio is already in the right zone.)
+        // decodes the reply on top of it — in place, in that same zone. `s` stays
+        // bound to that slot across the swap below (it is a reference to the slot
+        // OBJECT, not to a role), which is precisely why the swap costs nothing.
         SlotState& s = lis();
 
         const auto t_vad = std::chrono::steady_clock::now();   // VAD trigger -> TTFT clock
@@ -1615,6 +1879,21 @@ private:
                     s.seq_id, resident_kv, s.pos - resident_kv);
         std::fflush(stdout);
 
+        // ---- THE PING-PONG SWAP ------------------------------------------------
+        // The prompt is complete and this slot is about to generate, so hand the
+        // microphone to the other zone BEFORE the decode starts — that is what
+        // lets the listening lane run during the (multi-second) generation. Two
+        // ints are exchanged; not one byte of KV is copied, because `s`'s audio is
+        // already sitting in the zone it will be decoded from, and the incoming
+        // slot's system prefix was prefilled at startup.
+        if (ping_pong_active()) {
+            swap_slots();                 // `s` is now dec(); the other slot is lis()
+            prepare_listening_slot();     // fresh zone, ready for the next utterance
+            std::printf("[Ping-Pong] SWAP on commit: slot %d -> DECODE, slot %d -> LISTEN"
+                        " (0 KV bytes moved)\n", s.seq_id, lis().seq_id);
+            std::fflush(stdout);
+        }
+
         // Seed the per-token clock at the VAD trigger: the FIRST [Decode] line
         // then reports the true wall-clock TTFT, not ~0.
         const TurnDecode d = decode_assistant_turn(s, cmd, next, t_vad,
@@ -1625,12 +1904,27 @@ private:
             // is comes down to TIME, not to the fact that we were decoding: a
             // breath continues this utterance, a long gap means the user gave up
             // on whatever we were saying and started a new thought.
+            //
+            // Under ping-pong there is a second question: has the listening slot
+            // already started an utterance of its own? If the interleave opened
+            // one during this decode, the microphone has genuinely moved on and
+            // `s` cannot be resumed — its audio would be a stale prefix of speech
+            // that is now accumulating elsewhere.
             float silence_s = 0.0f;
-            if (is_continuation(&silence_s)) {
+            const bool handed_on = ping_pong_active() && lis().utterance_open;
+            if (is_continuation(&silence_s) && !handed_on) {
                 // Micro-pause resume: pointer-rollback the tentative edge +
                 // template + generated tokens and keep the utterance open — the
                 // next warm hop overwrites the edge region with fresh,
                 // context-complete center tokens.
+                if (ping_pong_active()) {
+                    // Hand the microphone BACK: the utterance continues in the
+                    // zone that already holds its center tokens. Index swap only.
+                    swap_slots();
+                    std::printf("[Ping-Pong] SWAP BACK on continuation: slot %d resumes "
+                                "LISTEN (its center tokens survive)\n", s.seq_id);
+                    std::fflush(stdout);
+                }
                 resume_after_pause(s);
                 clear_in_flight();
                 return finish(cmd, d.emitted);
@@ -1724,10 +2018,17 @@ protected:
     // over by exchanging two ints, never by moving a token of KV.
     std::array<SlotState, kNumPingPongSlots> slots_{};
     int decode_slot_ = 0;   // generating
-    int listen_slot_ = 0;   // listening — PHASE 2 runs Mode 1 only, so BOTH roles
-                            // sit on slot 0 and every path is the single-sequence
-                            // behaviour byte for byte. Phase 3 initialises this to
-                            // 1 and starts swapping.
+    int listen_slot_ = 0;   // listening — armed to 1 by prefill_system_prompt when
+                            // ping_pong_available(); stays 0 (every path collapses
+                            // to the original single-sequence behaviour) otherwise.
+
+    // The 2-lane state machine's last mode. The atomic is the UI readout; the
+    // plain member is the engine thread's edge detector for the [Step] log.
+    std::atomic<int> last_step_mode_{static_cast<int>(StepMode::Idle)};
+    StepMode last_logged_mode_ = StepMode::Idle;
+
+    // Last listen-reset epoch this thread acted on (engine thread only).
+    uint64_t listen_reset_seen_ = 0;
 
     std::atomic<uint32_t> last_rewind_keep_{0};
     std::atomic<std::size_t> turn_counter_{0};

@@ -77,8 +77,44 @@ void SpeechPipelineController::set_state(SpeechPipelineState next, uint64_t gen)
 
 // ---- barge-in: monotone gen bump + KV micro-rewind --------------------------
 void SpeechPipelineController::on_speech_start() noexcept {
+    // ONE load of the state drives both decisions below (the early-out and the
+    // policy branch): re-reading could straddle a transition and route the two
+    // halves of this event by different states.
+    const SpeechPipelineState prev = state_.load(std::memory_order_acquire);
     // Already warming this utterance -> nothing to interrupt.
-    if (state_.load(std::memory_order_acquire) == SPEECH_STATE_PREFILL_SPEAKING) return;
+    if (prev == SPEECH_STATE_PREFILL_SPEAKING) return;
+
+    // ---- NON-PREEMPTING BARGE-IN (opt-in; classic preemption is the default) --
+    // With background listening enabled AND an engine that actually has a second
+    // KV slot armed, speech arriving mid-translation does NOT kill the
+    // translation: the generating slot runs to its natural end (<|eot_id|> / the
+    // turn cap) while this speech streams into the OTHER slot through the Mode 2
+    // interleave. The swap then happens at the normal boundary — turn completion
+    // or the silence flush — never here.
+    //
+    // Concretely this means NOT doing the two things the classic path does:
+    //   * no epoch bump  -> the in-flight decode never sees cancelled() flip;
+    //   * no rewind_kv   -> a rewind is queued behind the decode, so by the time
+    //                       it ran it would drop the very speech announced here.
+    // What replaces the rewind is request_listen_reset(): the listening lane
+    // discards whatever it buffered BEFORE this moment (room tone accumulated
+    // during the translation) and starts the utterance at the speech onset. The
+    // engine thread acts on it between decode tokens, so it lands promptly.
+    const bool background =
+        background_listening_.load(std::memory_order_acquire) &&
+        prev == SPEECH_STATE_DECODE_TRANSLATING &&
+        control_->supports_background_listening();
+    if (background) {
+        const uint64_t gen = current_gen_id_.load(std::memory_order_acquire);
+        control_->request_listen_reset();
+        speculative_tokens_count_.store(0, std::memory_order_release);
+        silence_samples_.store(0, std::memory_order_relaxed);
+        samples_since_warm_.store(0, std::memory_order_relaxed);
+        // Straight to PREFILL_SPEAKING under the CURRENT epoch: this is not a new
+        // generation, it is a second lane opening alongside the live one.
+        set_state(SPEECH_STATE_PREFILL_SPEAKING, gen);
+        return;
+    }
 
     // 1. Fetch-and-add the epoch: any in-flight decode task tagged with an older
     //    gen is now stale (the engine drops it at its next checkpoint).
@@ -215,6 +251,14 @@ void SpeechPipelineController::set_manual_mode(bool enabled) noexcept {
     silence_samples_.store(0, std::memory_order_relaxed);
 }
 
+void SpeechPipelineController::set_background_listening(bool enabled) noexcept {
+    // Pure policy publish: read only at the next boundary event, so a flip can
+    // never tear an in-flight decision. Turning it OFF mid-translation does NOT
+    // retroactively preempt the live generation — the next speech onset simply
+    // takes the classic path again.
+    background_listening_.store(enabled, std::memory_order_release);
+}
+
 // ---- token adaptation -------------------------------------------------------
 TokenSink SpeechPipelineController::make_token_sink() noexcept {
     return TokenSink{&SpeechPipelineController::token_trampoline, this};
@@ -339,6 +383,13 @@ BRIDGE_API BridgeStatus speech_pipeline_set_manual_mode(SpeechPipelineHandle han
                                                         bool enabled) {
     if (handle == nullptr) return BRIDGE_ERR_INVALID_HANDLE;
     to_ctrl(handle)->set_manual_mode(enabled);
+    return BRIDGE_OK;
+}
+
+BRIDGE_API BridgeStatus speech_pipeline_set_background_listening(SpeechPipelineHandle handle,
+                                                                 bool enabled) {
+    if (handle == nullptr) return BRIDGE_ERR_INVALID_HANDLE;
+    to_ctrl(handle)->set_background_listening(enabled);
     return BRIDGE_OK;
 }
 

@@ -144,6 +144,18 @@ public:
                                               TokenSink sink,
                                               uint64_t gen) noexcept override;
 
+    // Background-listening reset epoch (see IEngineControl::request_listen_reset).
+    // Monotone, wait-free; the engine thread compares it against the value it last
+    // acted on, exactly like the barge-in epoch. The base bridge has no listening
+    // lane, so it only publishes — an engine assembly that HAS one consumes it.
+    void request_listen_reset() noexcept override {
+        listen_reset_epoch_.fetch_add(1, std::memory_order_acq_rel);
+        ring_notify();   // wake a parked engine thread so it acts promptly
+    }
+    uint64_t listen_reset_epoch() const noexcept {
+        return listen_reset_epoch_.load(std::memory_order_acquire);
+    }
+
     // ---- CONSUMER edge (the single engine-owning thread) ---------------------
 
     // Drain and execute every queued command that is not superseded. Non-blocking;
@@ -271,6 +283,11 @@ private:
     // Doorbell: a free-running counter the producer bumps + notifies on every
     // enqueue / cancel; wait_and_pump() blocks on it (0% CPU) and wakes on change.
     alignas(64) std::atomic<uint64_t> doorbell_{0};
+
+    // Monotone "the listening lane's buffer is stale" epoch. Its own cache line
+    // for the same reason as the barge-in epoch: bumped from the audio thread,
+    // polled from the engine thread's inner decode loop.
+    alignas(64) std::atomic<uint64_t> listen_reset_epoch_{0};
 
     std::atomic<bool> decoding_{false};   // single-in-flight guard (generation_in_flight)
     std::atomic<bool> stopping_{false};   // shutdown latch for wait_and_pump()

@@ -88,6 +88,28 @@ public:
     virtual blackwell::EngineStatus commit_and_decode(AudioStreamHandle stream,
                                                       TokenSink sink,
                                                       uint64_t gen) noexcept = 0;
+
+    // ---- Background listening (non-preempting barge-in) ---------------------
+    // Can the engine absorb speech into a SECOND sequence while the first is
+    // still decoding? True only for an engine whose ping-pong slots are armed
+    // (audio_translator's RealEngineControl with two KV zones). The pipeline
+    // consults this before choosing NOT to preempt an in-flight decode: without
+    // a second slot there is nowhere for the incoming speech to go, so the
+    // classic preempting barge-in is the only correct behaviour.
+    //
+    // Non-pure with a false default: every existing implementor (tests, mocks,
+    // the plain bridge) keeps the classic behaviour without being touched.
+    virtual bool supports_background_listening() const noexcept { return false; }
+
+    // "The user started speaking NOW — discard whatever the listening lane
+    // buffered before this moment." Issued INSTEAD of the KV rewind on the
+    // non-preempting path, where a rewind would be wrong twice over: it is
+    // queued behind the in-flight decode, and by the time it ran it would drop
+    // the very speech this event announces. Publishing an epoch instead lets the
+    // listening lane act on it between decode tokens.
+    //
+    // Wait-free, callable from the audio/VAD thread, never touches CUDA.
+    virtual void request_listen_reset() noexcept {}
 };
 
 }  // namespace blackwell::bridge

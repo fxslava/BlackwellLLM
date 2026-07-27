@@ -71,6 +71,14 @@ public:
 private:
     void draw_mode_section() {
         ImGui::TextUnformatted("Context mode");
+        // The two ping-pong slots keep INDEPENDENT dialogue histories, so under
+        // bounded memory alternating turns would each see only every other turn.
+        // Ping-pong therefore arms only in stateless mode (at startup, from the
+        // resolved config) — and once armed, the mode is locked rather than
+        // silently producing a half-remembered conversation. Relaunch with
+        // --context-mode bounded to run the voice-assistant mode instead.
+        const bool locked = control_->ping_pong_active();
+        if (locked) ImGui::BeginDisabled();
         bool changed = false;
         if (ImGui::RadioButton("Live Translator (stateless)", !mode_bounded_)) {
             mode_bounded_ = false;
@@ -79,6 +87,11 @@ private:
         if (ImGui::RadioButton("Voice Assistant (bounded memory)", mode_bounded_)) {
             mode_bounded_ = true;
             changed = true;
+        }
+        if (locked) {
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("locked: ping-pong is armed (slots keep separate "
+                                "histories); relaunch with --context-mode bounded");
         }
         if (changed) {
             control_->set_context_mode(mode_bounded_
@@ -120,6 +133,18 @@ private:
             ImGui::TextDisabled("last TTFT (VAD -> first token): %.0f ms", ttft);
         } else {
             ImGui::TextDisabled("last TTFT: n/a (no utterance yet)");
+        }
+
+        // Ping-pong readout: which slot holds which role right now, and the mode
+        // the 2-lane state machine last ran in. Slot roles swap on every commit,
+        // so this is the quickest way to see the handoff actually happening.
+        if (control_->ping_pong_active()) {
+            ImGui::TextDisabled("ping-pong: decode=slot %d  listen=slot %d  |  %s",
+                                control_->decode_slot(), control_->listen_slot(),
+                                RealEngineControl::step_mode_name(
+                                    control_->last_step_mode()));
+        } else {
+            ImGui::TextDisabled("ping-pong: off (single KV zone)");
         }
     }
 
@@ -184,6 +209,36 @@ private:
         }
         ImGui::TextDisabled("silence <= %.2f s continues the utterance; longer "
                             "preempts and starts a new one", continuation_s_);
+
+        draw_background_listening();
+    }
+
+    // The barge-in POLICY switch. Off (the default) is the classic behaviour the
+    // app has always had: speech mid-translation cancels the translation. On, the
+    // translation is allowed to finish while the new speech streams into the
+    // second KV slot — which only exists when ping-pong is armed, so the checkbox
+    // is disabled (and the flag inert) otherwise.
+    void draw_background_listening() {
+        ImGui::Separator();
+        ImGui::TextUnformatted("Barge-in policy");
+        const bool armed = control_->ping_pong_active();
+        if (!armed) ImGui::BeginDisabled();
+        if (ImGui::Checkbox("Allow background listening during decode "
+                            "(non-preempting ping-pong)", &background_listening_)) {
+            (void)speech_pipeline_set_background_listening(pipe_, background_listening_);
+        }
+        if (!armed) {
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("needs ping-pong armed (a second KV slot to listen "
+                                "into); speech always preempts the decode");
+        } else if (background_listening_) {
+            ImGui::TextDisabled("speech mid-translation opens a SECOND lane: the "
+                                "translation finishes, the new speech buffers in "
+                                "slot %d", control_->listen_slot());
+        } else {
+            ImGui::TextDisabled("classic: speech mid-translation cancels the "
+                                "translation immediately");
+        }
     }
 
     void draw_hotkey_section() {
@@ -237,6 +292,7 @@ private:
     bool task_translate_ = true;
     int  silence_ms_ = 800;
     float continuation_s_ = 0.5f;   // seeded from the control's atomic in the ctor
+    bool background_listening_ = false;  // OFF = classic preempting barge-in
     bool manual_only_ = false;
     int  hotkey_idx_ = 0;
     bool ptt_down_ = false;
