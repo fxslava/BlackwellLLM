@@ -42,8 +42,10 @@ logits_comparison.csv
 /build_staging/
 /deploy/Output/
 
-# Repomix full-codebase dump (regenerated on demand)
+# Repomix full-codebase dump (regenerated on demand). Both the custom output
+# name we pass and the tool's default, which lands in the repo root unasked.
 /blackwell_llm.xml
+/repomix-output.*
 
 # audio_sandbox microphone capture output
 audio_sandbox/recordings/
