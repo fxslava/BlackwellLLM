@@ -78,6 +78,13 @@ public:
     SpeechPipelineState state() const noexcept { return state_.load(std::memory_order_acquire); }
     uint64_t generation_id() const noexcept { return current_gen_id_.load(std::memory_order_acquire); }
 
+    // Silence boundaries the engine asked to DEFER (generation-aware VAD; see
+    // on_silence_timeout). Monotone; the observable that separates "the boundary
+    // never fired" from "it fired and was deliberately ignored". Any thread.
+    uint64_t deferred_commits() const noexcept {
+        return deferred_commits_.load(std::memory_order_acquire);
+    }
+
 private:
     SpeechPipelineController(const SpeechPipelineConfig& cfg, IEngineControl* control,
                              AudioStreamHandle stream) noexcept;
@@ -111,6 +118,7 @@ private:
     std::atomic<uint64_t> current_gen_id_{0};        // monotone; fetch-add on barge-in
     std::atomic<uint32_t> verified_prompt_tokens_{0};// safe KV rewind point
     std::atomic<uint32_t> speculative_tokens_count_{0};
+    std::atomic<uint64_t> deferred_commits_{0};      // silence boundaries deferred
 
     // ---- Callbacks (atomic pointers; lock-free reads from the engine thread) -
     std::atomic<SpeechTokenCallback> token_cb_{nullptr};

@@ -321,6 +321,15 @@ int main(int argc, char** argv) {
                     args.context_mode.c_str(), args.history_budget_tokens,
                     args.src_lang.c_str(), args.tgt_lang.c_str());
 
+        // Phase 6 ping-pong policy: acoustic carry-over across the swap, and the
+        // generation-aware deferral of a silence flush. Both are live UI knobs;
+        // these are their launch defaults.
+        control.set_swap_carry_ms(args.swap_carry_ms);
+        control.set_defer_swap_token_limit(args.defer_swap_tokens);
+        std::printf("[ping-pong] swap-carry=%d ms of PCM acoustic context | "
+                    "defer-swap=%d token(s)\n",
+                    control.swap_carry_ms(), control.defer_swap_token_limit());
+
         // ---- STEP 3b: audio head (Whisper encoder + Ultravox projector) --------
         // Load the audio frontend weights from --audio-head so the double-buffered
         // encode->project->prefill path is armed. Non-fatal: a missing/failed audio

@@ -41,6 +41,8 @@ public:
         task_transcribe_ = control_->task_transcribe();
         task_translate_ = control_->task_translate();
         continuation_s_ = control_->continuation_timeout_s();
+        swap_carry_ms_ = control_->swap_carry_ms();
+        defer_swap_ = control_->defer_swap_token_limit();
     }
 
     // UI thread, once per ImGui frame.
@@ -239,6 +241,49 @@ private:
             ImGui::TextDisabled("classic: speech mid-translation cancels the "
                                 "translation immediately");
         }
+        draw_ping_pong_policy();
+    }
+
+    // The two Phase 6 accommodations for natural speech. Both are pure atomics on
+    // the control (read by the engine thread at the swap and by the audio thread
+    // at a silence boundary), so a change costs nothing and applies immediately.
+    // Disabled wholesale without ping-pong: neither knob has any meaning when
+    // there is only one KV zone and therefore no swap.
+    void draw_ping_pong_policy() {
+        ImGui::Separator();
+        ImGui::TextUnformatted("Ping-pong swap policy");
+        const bool armed = control_->ping_pong_active();
+        if (!armed) ImGui::BeginDisabled();
+
+        ImGui::SetNextItemWidth(200.0f);
+        if (ImGui::SliderInt("Acoustic carry-over (ms)", &swap_carry_ms_, 0,
+                             RealEngineControl::kMaxSwapCarryMs)) {
+            control_->set_swap_carry_ms(swap_carry_ms_);
+        }
+        if (swap_carry_ms_ > 0) {
+            ImGui::TextDisabled("the slot taking the mic re-hears the last %d ms of the "
+                                "previous utterance (raw PCM, re-encoded with the new "
+                                "speech)", swap_carry_ms_);
+        } else {
+            ImGui::TextDisabled("off: each new listening slot starts acoustically cold");
+        }
+
+        ImGui::SetNextItemWidth(200.0f);
+        if (ImGui::SliderInt("Defer swap below (tokens)", &defer_swap_, 0, 200)) {
+            control_->set_defer_swap_token_limit(defer_swap_);
+        }
+        if (defer_swap_ > 0) {
+            ImGui::TextDisabled("a pause does not swap while the translation is under "
+                                "%d token(s) in; deferred so far: %llu", defer_swap_,
+                                static_cast<unsigned long long>(control_->deferred_swaps()));
+        } else {
+            ImGui::TextDisabled("off: every silence flush commits and swaps");
+        }
+
+        if (!armed) {
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("needs ping-pong armed (there is no swap to shape)");
+        }
     }
 
     void draw_hotkey_section() {
@@ -293,6 +338,8 @@ private:
     int  silence_ms_ = 800;
     float continuation_s_ = 0.5f;   // seeded from the control's atomic in the ctor
     bool background_listening_ = false;  // OFF = classic preempting barge-in
+    int  swap_carry_ms_ = 0;        // Phase 6a: seeded from the control in the ctor
+    int  defer_swap_ = 0;           // Phase 6b: seeded from the control in the ctor
     bool manual_only_ = false;
     int  hotkey_idx_ = 0;
     bool ptt_down_ = false;

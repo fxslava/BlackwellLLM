@@ -110,6 +110,24 @@ public:
     //
     // Wait-free, callable from the audio/VAD thread, never touches CUDA.
     virtual void request_listen_reset() noexcept {}
+
+    // ---- Generation-aware VAD (deferred swap) -------------------------------
+    // "The user paused — may I commit this utterance and start translating it?"
+    // Asked at every stable silence boundary, on the audio/VAD thread. Answering
+    // true makes the pipeline IGNORE that boundary: no commit is marshaled, the
+    // state stays PREFILL_SPEAKING (so the listening lane keeps accumulating and
+    // a resumption is a continuation rather than a fresh utterance), and the next
+    // stable boundary asks again.
+    //
+    // The engine, not the pipeline, owns this judgement because only it knows how
+    // far the in-flight generation has got — a pause is worth protecting a young
+    // turn from, but not a turn that is dragging on while the user waits.
+    //
+    // CONTRACT: wait-free, never touches CUDA, and must read only atomics (it
+    // runs concurrently with the engine thread, which owns all the slot state).
+    // Non-pure with a false default: every existing implementor keeps today's
+    // behaviour — every silence boundary commits — without being touched.
+    virtual bool defer_silence_commit() const noexcept { return false; }
 };
 
 }  // namespace blackwell::bridge

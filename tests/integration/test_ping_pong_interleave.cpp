@@ -53,6 +53,7 @@
 
 #include <cuda_runtime.h>
 
+#include "audio_test_wav.hpp"          // shared asset paths (the FREQ-MAJOR filterbank)
 #include "common.h"                    // CUDA_CHECK
 #include "blackwell/engine.h"
 #include "blackwell/tokenizer.h"
@@ -64,34 +65,17 @@
 namespace {
 
 using blackwell::EngineStatus;
-
-std::string env_or(const char* n, const std::string& f) {
-    const char* v = std::getenv(n);
-    return (v && *v) ? std::string(v) : f;
-}
-std::string awq_index_path() {
-    return env_or("BLACKWELL_AWQ_INDEX",
-                  "F:/AI/llama-3.1-8B-Instruct-AWQ-INT4/model.safetensors.index.json");
-}
-std::string model_dir_of(const std::string& index) {
-    const auto cut = index.find_last_of("/\\");
-    return cut == std::string::npos ? std::string(".") : index.substr(0, cut);
-}
-std::string audio_head_dir() {
-    return env_or("BLACKWELL_AUDIO_HEAD", "F:/AI/ultravox-v0_5-llama-3_1-8b");
-}
-std::string mel_filters_path() {
-    return env_or("BLACKWELL_ULTRAVOX_DUMPS",
-                  "D:/Projects/BlackwellLLM/tests/integration/golden_dumps/ultravox") +
-           "/mel_filters.bin";
-}
-bool file_exists(const std::string& p) { return std::ifstream(p).good(); }
+// Asset paths come from the shared header so no test picks the mel filterbank by
+// hand: the golden-dump copy is the TRANSPOSE of the layout WhisperDSP indexes,
+// with an identical byte count. These tests only assert structural properties on
+// synthetic tones, so the transpose never showed here — it silently degraded the
+// audio anyway, and WhisperDSP now rejects it outright.
+using namespace blackwell_test_audio;
 
 // Per-SLOT context. The slab is kNumPingPongSlots x this, which is what arms
 // ping-pong; kept small so the KV stays modest (FP32 KV is ~256 KB/token here).
 constexpr int kSlotCtx     = 512;
 constexpr int kDecodeSteps = 12;    // enough tokens for a hop to land mid-decode
-constexpr int kSampleRate  = 16000;
 // Arbitrary fixed id fed to the post-run KV probe (see probe_kv_logits). Any
 // valid id works; what matters is that both runs use the SAME one.
 constexpr int kProbeToken  = 1000;
@@ -126,6 +110,7 @@ public:
 
     int decode_pos() const { return dec().pos; }
     int listen_pos() const { return lis().pos; }
+    int listen_expected_audio_tokens() const { return expected_audio_tokens(lis()); }
     int listen_base() const {
         return lis().history_base_pos.load(std::memory_order_relaxed);
     }
@@ -203,16 +188,43 @@ protected:
     // epoch so the loop's own cancelled() check ends it on the next iteration.
     // Deterministic, and it exercises the real cancellation path.
     void log_decode_token(int token_id, double /*dt_ms*/) override {
+        if (ids_.empty()) on_first_decode_token();
         if (static_cast<int>(ids_.size()) < cap_) {
             ids_.push_back(token_id);
             if (static_cast<int>(ids_.size()) == cap_) cancel_generation(run_gen_ + 1);
         }
     }
 
+public:
+    // ---- commit-path probe (audio-loss test) --------------------------------
+    // Run the REAL commit: flush the tail, commit the withheld right edge, frame
+    // the turn, swap, decode. The decode is cut to one token by the same
+    // cancel-on-cap mechanism, and the audio accounting is snapshotted at the
+    // FIRST decode token — after the whole prefill, before finalize_turn resets
+    // the slot.
+    void commit_now(AudioStreamHandle stream, int decode_tokens) {
+        Command cmd{};
+        cmd.type   = CommandType::CommitDecode;
+        cmd.gen    = active_generation();
+        cmd.stream = stream;
+        cmd.sink   = blackwell::bridge::TokenSink{};
+        ids_.clear();
+        cap_ = decode_tokens;
+        run_gen_ = cmd.gen;
+        snap_audio_rows_ = -1;
+        (void)do_commit_decode(cmd);
+    }
+    // Audio soft-token rows resident in the committed slot when generation began.
+    int committed_audio_rows() const { return snap_audio_rows_; }
+
+protected:
+    void on_first_decode_token() { snap_audio_rows_ = dec().audio_rows; }
+
 private:
     std::vector<int> ids_;
     int cap_ = 0;
     uint64_t run_gen_ = 0;
+    int snap_audio_rows_ = -1;
 };
 
 }  // namespace
@@ -400,6 +412,84 @@ TEST(PingPongInterleave, ListeningLaneDoesNotDisturbTheGeneratingSlot) {
         << ", well beyond the engine's own noise floor of " << noise_floor
         << " measured on two identical audio-free runs. The two KV zones are NOT "
            "isolated.";
+}
+
+// =============================================================================
+// NO AUDIO CONTEXT LOST ON THE SWAP.
+//
+// The handover is only safe if the utterance is COMPLETE in the listening slot's
+// KV before the roles trade. Two things previously conspired against that: the
+// withheld right-edge tokens (K rows held back during speech) and the utterance
+// TAIL, whose partial soft-token the hop driver truncated away — up to 15 mel
+// frames, 150 ms, off the end of every utterance, at exactly the moment the slot
+// handed over.
+//
+// The PCM length here is chosen so the tail lands mid-token: 3450 ms at 16 kHz is
+// 55200 samples -> predict_num_frames = 345 mel frames, and 345 % 16 = 9. Under
+// the old truncation the utterance encoded as floor(345/16) = 21 soft-tokens;
+// correct is ceil = 22. One token is 160 ms of the phrase's ending.
+// =============================================================================
+TEST(PingPongInterleave, CommitFlushesEveryAudioSoftTokenBeforeTheSwap) {
+    const std::string index = awq_index_path();
+    const std::string head  = audio_head_dir();
+    const std::string mels  = mel_filters_path();
+    if (!file_exists(index))
+        GTEST_SKIP() << "AWQ backbone absent: " << index;
+    if (!file_exists(head + "/model.safetensors"))
+        GTEST_SKIP() << "audio head absent: " << head;
+    if (!file_exists(mels))
+        GTEST_SKIP() << "mel filterbank absent: " << mels;
+
+    blackwell::InferenceConfig req;
+    req.max_context_length =
+        static_cast<std::size_t>(kSlotCtx) * rt::kNumPingPongSlots;
+    req.audio_streaming.enable = true;
+    req.audio_streaming.mode = blackwell::AudioStreamingMode::CenterSlice;
+
+    BlackwellEngine engine(index, req);
+    std::unique_ptr<blackwell::ITokenizer> tok =
+        blackwell::TokenizerFactory::create(model_dir_of(index));
+    whisper::DspConfig dcfg;
+    whisper::WhisperDSP dsp(dcfg, mels);
+
+    InterleaveProbe control(&engine, tok.get(), kSlotCtx);
+    control.load_audio_head(head);
+    control.set_dsp(&dsp);
+    control.set_live_center_slice(true);
+    ASSERT_GT(control.prefill_system_prompt(kSystemPrompt), 0u);
+    ASSERT_TRUE(control.ping_pong_active());
+
+    std::unique_ptr<BridgeAudioStreamOpaque> stream;
+    try {
+        stream = std::make_unique<BridgeAudioStreamOpaque>(
+            static_cast<std::size_t>(kSampleRate) * 30);
+    } catch (const std::exception& e) {
+        GTEST_SKIP() << "pinned audio ring unavailable: " << e.what();
+    }
+
+    // 3450 ms -> 345 mel frames -> 345 % 16 == 9, i.e. a partial trailing token.
+    const std::vector<float> pcm = synthetic_speech(/*ms=*/3450);
+    ASSERT_EQ(pcm.size(), 55200u);
+    ASSERT_TRUE(stream->ring.push_samples(pcm.data(), pcm.size()));
+
+    const int listen_before = control.listen_slot();
+    control.commit_now(stream.get(), /*decode_tokens=*/1);
+
+    // The roles must have traded, and the slot that held the audio must now be
+    // the one generating.
+    EXPECT_NE(control.listen_slot(), listen_before) << "the commit did not swap";
+    EXPECT_EQ(control.decode_slot(), listen_before);
+
+    // 345 frames / 16 per soft-token, rounded UP: the tail token must be encoded,
+    // not dropped. 21 here means the old truncation is back.
+    constexpr int kExpectedTokens = 22;   // ceil(345 / 16)
+    EXPECT_EQ(control.committed_audio_rows(), kExpectedTokens)
+        << "the committed slot holds " << control.committed_audio_rows()
+        << " audio soft-token(s) but the utterance is worth " << kExpectedTokens
+        << ". Audio context was lost before the swap"
+        << (control.committed_audio_rows() == kExpectedTokens - 1
+                ? " -- exactly one token, i.e. the truncated tail."
+                : ".");
 }
 
 #endif  // BLACKWELL_HAVE_SPEECH_STACK

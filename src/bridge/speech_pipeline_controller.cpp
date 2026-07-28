@@ -139,6 +139,23 @@ void SpeechPipelineController::on_silence_timeout() noexcept {
     // Only meaningful while actively warming a spoken utterance.
     if (state_.load(std::memory_order_acquire) != SPEECH_STATE_PREFILL_SPEAKING) return;
 
+    // ---- GENERATION-AWARE DEFERRAL (IEngineControl::defer_silence_commit) -----
+    // A pause is not necessarily the end of a sentence, and committing on one
+    // mid-phrase costs more than the premature swap: the commit moves the state
+    // to DECODE_TRANSLATING, so when the speaker carries on, that onset is a
+    // barge-in — which on the background-listening path issues a listen reset and
+    // DISCARDS everything the listening lane had buffered. Staying in
+    // PREFILL_SPEAKING is what preserves it.
+    //
+    // Re-arm the silence clock so the retry costs a full hangover rather than
+    // firing again on the very next 10 ms block (the counter is otherwise only
+    // reset by speech, which is exactly what has not happened here).
+    if (control_->defer_silence_commit()) {
+        silence_samples_.store(0, std::memory_order_relaxed);
+        deferred_commits_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
     // Commit under the CURRENT epoch (this is not a new generation — it finalizes
     // the speech we have been warming).
     const uint64_t gen = current_gen_id_.load(std::memory_order_acquire);

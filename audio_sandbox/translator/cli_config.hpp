@@ -57,6 +57,13 @@ struct TranslatorArgs {
                                           //   pre-dropdown shipping behaviour was Russian)
     std::string context_mode = "stateless";  // --context-mode : stateless | bounded
     int         history_budget_tokens = 256; // --history-budget : bounded-mode text budget
+    int         swap_carry_ms = 640;         // --swap-carry-ms : milliseconds of the completed
+                                             //   utterance's RAW PCM prepended to the next
+                                             //   listening slot's buffer as acoustic context
+                                             //   (0 = cold start, pre-Phase-6)
+    int         defer_swap_tokens = 30;      // --defer-swap-tokens : a silence flush is ignored
+                                             //   while the generating slot has produced fewer
+                                             //   than this many tokens (0 = never defer)
     bool        have_model_dir = false;   // whether model_dir was resolved at all
     bool        have_audio_head = false;  // whether audio_head was resolved at all
 };
@@ -166,6 +173,14 @@ inline TranslatorArgs parse_cli(int argc, char** argv) {
             a.history_budget_tokens = std::stoi(next("--history-budget"));
             if (a.history_budget_tokens < 0)
                 throw std::runtime_error("--history-budget must be >= 0");
+        } else if (arg == "--swap-carry-ms") {
+            a.swap_carry_ms = std::stoi(next("--swap-carry-ms"));
+            if (a.swap_carry_ms < 0)
+                throw std::runtime_error("--swap-carry-ms must be >= 0 (0 = no carry-over)");
+        } else if (arg == "--defer-swap-tokens") {
+            a.defer_swap_tokens = std::stoi(next("--defer-swap-tokens"));
+            if (a.defer_swap_tokens < 0)
+                throw std::runtime_error("--defer-swap-tokens must be >= 0 (0 = never defer)");
         } else if (!arg.empty() && arg[0] != '-') {
             a.data_dir = arg;  // positional: data dir (mel_filters.bin)
         } else {

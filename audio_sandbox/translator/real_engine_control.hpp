@@ -41,6 +41,22 @@
 //     (decode_assistant_turn) carrying a repetition penalty (kRepetitionPenalty,
 //     applied in the sampler over this turn's rolling window) and a hard
 //     per-turn ceiling (kMaxGeneratedTokens) that force-closes the turn cleanly.
+//
+// TWO ACCOMMODATIONS FOR NATURAL SPEECH (Phase 6, both also from live testing)
+//   * ACOUSTIC CARRY-OVER ON THE SWAP (set_swap_carry_ms, default 640 ms). A slot
+//     handed the microphone starts acoustically cold, and the bidirectional
+//     encoder is weakest at a window's left edge — so the first word after a short
+//     pause was the one most often lost. The commit snapshots the last K ms of the
+//     completed utterance's RAW PCM and seeds the next utterance's buffer with it,
+//     so the encoder sees overlap and new speech as one continuous signal and
+//     builds the boundary rows with a correct receptive field. Deliberately NOT a
+//     soft-token splice: those rows are window-dependent (Conv1D + self-attention),
+//     so reusing them across utterances seams two acoustic contexts together.
+//   * DEFERRED SWAP (set_defer_swap_token_limit, default 30 tokens). A breath is
+//     not the end of a sentence. While the generating slot is still early in its
+//     turn, defer_silence_commit() tells the pipeline to IGNORE the silence flush:
+//     the listening slot keeps accumulating and the next stable boundary asks
+//     again. Past the limit the turn is dragging on and the swap goes through.
 // -----------------------------------------------------------------------------
 #include <algorithm>
 #include <array>
@@ -136,6 +152,16 @@ public:
         std::vector<float> utterance_pcm;       // accumulated PCM for this utterance
         int  streamed_mel_end = 0;              // mel frames already covered by hops
         bool utterance_open = false;            // user-turn header prefilled (mode latch)
+        // Audio soft-token rows actually injected into this zone for the current
+        // utterance. Exists to make audio loss OBSERVABLE: at the commit it must
+        // equal the utterance's whole-soft-token count (see log_commit_audio).
+        int  audio_rows = 0;
+        // Leading samples of utterance_pcm that are CARRIED acoustic context from
+        // the previous utterance (Phase 6a, see capture_swap_carry). They are
+        // ordinary utterance audio for every purpose — encoded, hopped, injected
+        // — and this only records how much of the front is context, so the commit
+        // readout can say what the slot actually heard for itself.
+        std::size_t carry_samples = 0;
 
         // --- GENERATING role: the retained dialogue history above the system floor ---
         std::deque<TurnRecord> turn_history;
@@ -261,8 +287,13 @@ public:
     bool supports_background_listening() const noexcept override {
         // noexcept: the queries below only read atomics + already-resolved plan
         // fields, but they are not themselves marked noexcept, so contain them.
+        // ping_pong_armed_ rather than ping_pong_active(): this runs on the
+        // AUDIO thread, and the role indices are engine-thread state that
+        // swap_slots() writes. The armed flag carries the same answer (a swap
+        // exchanges the roles, it can never merge them) as a proper atomic.
         try {
-            return ping_pong_active() && center_streaming_live();
+            return ping_pong_armed_.load(std::memory_order_acquire) &&
+                   center_streaming_live();
         } catch (...) {
             return false;
         }
@@ -375,6 +406,117 @@ public:
     }
     float continuation_timeout_s() const noexcept {
         return continuation_timeout_s_.load(std::memory_order_acquire);
+    }
+
+    // ---- Phase 6a: acoustic context overlap on the swap (UI-configurable) -----
+    // A slot handed the microphone starts acoustically COLD: its first encoder
+    // window begins at the user's first syllable, with no left context at all.
+    // The bidirectional Whisper encoder is at its weakest exactly there, so after
+    // a short pause the first word of the next phrase is the one most often lost
+    // — which reads as "the swap dropped something" even when every soft token of
+    // the previous utterance is accounted for.
+    //
+    // The fix carries the last K milliseconds of RAW PCM from the utterance that
+    // just committed and prepends it to the new listening slot's audio buffer, so
+    // the encoder sees overlap and new speech as ONE continuous signal.
+    //
+    // WHY PCM AND NOT SOFT TOKENS. A soft token is not a slice of audio; it is
+    // the encoder's representation of a slice GIVEN THE WINDOW IT WAS ENCODED IN.
+    // Conv1D receptive fields and full self-attention mean every row depends on
+    // its neighbours in that window, so re-injecting rows computed in the old
+    // utterance's window next to rows computed in the new one splices two
+    // different acoustic contexts together — a seam exactly where the model is
+    // being asked to recover the hardest word. Carrying the samples instead lets
+    // the encoder build the boundary rows itself, with the receptive field they
+    // are supposed to have. It costs one extra hop's worth of encoder work on
+    // K ms of audio and nothing else.
+    //
+    // 640 ms covers a word plus the pause. 0 disables the carry-over (the
+    // pre-Phase-6 cold start). Same UI-thread -> engine-thread handoff as the
+    // languages: one atomic, read at the commit, so a change applies from the
+    // next swap.
+    static constexpr int kDefaultSwapCarryMs = 640;
+    static constexpr int kMaxSwapCarryMs     = 2560;  // past this the "context"
+                                                      // is a second utterance,
+                                                      // not an edge
+    void set_swap_carry_ms(int ms) noexcept {
+        swap_carry_ms_.store(std::clamp(ms, 0, kMaxSwapCarryMs),
+                             std::memory_order_release);
+    }
+    int swap_carry_ms() const noexcept {
+        return swap_carry_ms_.load(std::memory_order_acquire);
+    }
+
+    // ---- Phase 6b: the deferred swap (generation-aware VAD) -------------------
+    // Natural speech pauses far more often than it ends. Every pause past the VAD
+    // hangover currently commits the listening slot and takes the swap, which cuts
+    // a sentence in half whenever the speaker merely drew breath — and worse, the
+    // resulting DECODE_TRANSLATING -> speech-resumes path issues a listen reset
+    // that DISCARDS what the listening slot had buffered.
+    //
+    // So: while the generating slot is still early in its turn, a silence flush is
+    // ignored and the listening slot keeps accumulating; the pipeline stays in
+    // PREFILL_SPEAKING and the next stable silence boundary asks again. Once the
+    // generating slot has produced defer_swap_token_limit tokens it is "dragging
+    // on" — the user has been waiting long enough that a swap is the responsive
+    // thing to do — and the commit goes through.
+    //
+    // The limit is in TOKENS, not seconds, because it is the generation's progress
+    // we are willing to protect, and token rate varies with the model/backend far
+    // more than the acceptable wait does. 0 disables the deferral (pre-Phase-6
+    // behaviour: every silence flush commits).
+    static constexpr int kDefaultDeferSwapTokenLimit = 30;
+    void set_defer_swap_token_limit(int n) noexcept {
+        defer_swap_token_limit_.store(n < 0 ? 0 : n, std::memory_order_release);
+    }
+    int defer_swap_token_limit() const noexcept {
+        return defer_swap_token_limit_.load(std::memory_order_acquire);
+    }
+    // How many silence flushes have been deferred this session (panel readout /
+    // test observable). Any thread.
+    uint64_t deferred_swaps() const noexcept {
+        return deferred_swaps_.load(std::memory_order_acquire);
+    }
+
+    // ---- IEngineControl: generation-aware VAD ---------------------------------
+    // THE DEFERRAL DECISION, asked by SpeechPipelineController::on_silence_timeout
+    // on the AUDIO/VAD thread — which is why it may only read atomics, never the
+    // engine-thread-owned slot state. Answer yes only when all four hold:
+    //   * ping-pong is armed AND the center-slice front-end is live — without a
+    //     second lane there is nowhere for the deferred audio to keep going, so
+    //     deferring would just stall the utterance;
+    //   * a generation really is in flight (the bridge's own in-flight latch);
+    //   * it has produced fewer than the limit — past it, the turn is dragging on
+    //     and the user's new speech wins;
+    //   * the listening lane still has room. Deferring grows the listening
+    //     utterance without bound, and the encoder cannot address past its 30 s
+    //     positional ceiling: at that point the audio would be lost by deferring,
+    //     which is the very thing this is for.
+    bool defer_silence_commit() const noexcept override {
+        // noexcept containment, same reason as supports_background_listening.
+        try {
+            if (!ping_pong_armed_.load(std::memory_order_acquire)) return false;
+            if (!center_streaming_live()) return false;
+            if (!generation_in_flight()) return false;
+            const int limit = defer_swap_token_limit();
+            if (limit <= 0) return false;
+            const int produced = live_decode_tokens_.load(std::memory_order_acquire);
+            if (produced >= limit) return false;
+            if (listen_buffered_samples_.load(std::memory_order_acquire) >=
+                kMaxDeferredListenSamples)
+                return false;
+            deferred_swaps_.fetch_add(1, std::memory_order_relaxed);
+            std::printf("[Deferred Swap] silence flush ignored: the generating slot "
+                        "has produced %d/%d token(s) — the listening slot keeps "
+                        "accumulating (deferrals: %llu)\n",
+                        produced, limit,
+                        static_cast<unsigned long long>(
+                            deferred_swaps_.load(std::memory_order_relaxed)));
+            std::fflush(stdout);
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 
     // The retained-history base (system prefix + retained turns) of the slot that
@@ -796,6 +938,10 @@ protected:
     void set_slot_roles(int decode, int listen) noexcept {
         decode_slot_ = decode;
         listen_slot_ = listen;
+        // Publish the armed state for the AUDIO-thread capability queries
+        // (supports_background_listening / defer_silence_commit). Set once, here;
+        // swap_slots() exchanges the roles and so cannot change it.
+        ping_pong_armed_.store(decode != listen, std::memory_order_release);
     }
 
     SlotState&       dec()       noexcept { return slots_[decode_slot_]; }
@@ -1002,6 +1148,7 @@ protected:
         if (audio_pipeline_) audio_pipeline_->reset_history();
         s.pause_pending = false;
         reset_utterance(s);
+        drop_swap_carry();   // stale acoustics: see drop_swap_carry
 
         // HARD AUDIO FLUSH: a fresh utterance starts from THIS moment's audio.
         // Everything still buffered in the ring is pre-speech-start material —
@@ -1182,7 +1329,8 @@ protected:
                   && core->step_mlp_projections(l) == S::Success
                   && core->step_mlp_out(l) == S::Success;
             }
-            if (ok) ok = core->step_final_ops() == blackwell::EngineStatus::Success;
+            // NO step_final_ops(): see inject_embedding_rows. An audio soft-token
+            // exists to populate the KV; nothing ever samples from it.
             if (!ok) break;
         }
 
@@ -1219,8 +1367,19 @@ protected:
                   && core->step_mlp_projections(l) == S::Success
                   && core->step_mlp_out(l) == S::Success;
             }
-            if (ok) ok = core->step_final_ops() == S::Success;
+            // NO step_final_ops(). An audio soft-token exists ONLY to populate the
+            // KV — nothing ever samples from it (the turn's first decode token is
+            // sampled by the gen-cue forward that follows the audio block). Running
+            // it would add a final RMSNorm plus the lm_head GEMV per row, and the
+            // lm_head is the single largest weight read in the model: [vocab,
+            // hidden] = 128256 x 4096 half == ~1.05 GB streamed from VRAM, PER ROW.
+            // This is the same saving run_token's want_logits=false prefill path
+            // already takes for prompt tokens; the audio sweep just never had it.
+            //
+            // Side effect worth knowing: d_logits is consequently NOT clobbered by
+            // an audio row any more (see the Mode 2 isolation test's note).
             if (!ok) return S::CudaRuntimeError;
+            ++s.audio_rows;   // audio-loss accounting (see log_commit_audio)
         }
         return blackwell::EngineStatus::Success;
     }
@@ -1380,6 +1539,75 @@ protected:
     // Historical signature (listening slot) — see prefill_audio_center_hop.
     void resume_after_pause() { resume_after_pause(lis()); }
 
+    // ---- Phase 6a: the acoustic swap carry-over (RAW PCM) --------------------
+
+    // Snapshot the last swap_carry_ms() of the committed utterance's PCM, so the
+    // slot about to take the microphone can start with real acoustic left context
+    // instead of cold. Call at the commit, while `s` still holds the utterance
+    // and BEFORE the swap.
+    //
+    // Samples, not soft tokens: see set_swap_carry_ms for why the encoder must
+    // build the boundary rows itself. That also makes this trivially safe — a
+    // host-side copy of a few thousand floats, no stream, no event, no device
+    // buffer lifetime to reason about.
+    void capture_swap_carry(const SlotState& s) {
+        carry_pcm_.clear();
+        // Only across a genuine handover. In single-slot mode the panel's knob is
+        // disabled, so carrying anyway would be a feature running behind a
+        // greyed-out control — and the same slot's next utterance is a different
+        // situation from a zone that has never heard this speaker's phrase.
+        if (!ping_pong_active() || dsp_ == nullptr) return;
+        const int ms = swap_carry_ms();
+        if (ms <= 0 || s.utterance_pcm.empty()) return;
+
+        const std::size_t want =
+            static_cast<std::size_t>(ms) *
+            static_cast<std::size_t>(dsp_->config().sample_rate) / 1000u;
+        const std::size_t take = std::min(want, s.utterance_pcm.size());
+        carry_pcm_.assign(s.utterance_pcm.end() - static_cast<std::ptrdiff_t>(take),
+                          s.utterance_pcm.end());
+
+        std::printf("[Swap Carry] slot %d: captured the last %.0f ms of PCM (%zu "
+                    "samples) as acoustic context for the next utterance\n",
+                    s.seq_id,
+                    static_cast<double>(take) * 1000.0 / dsp_->config().sample_rate,
+                    take);
+        std::fflush(stdout);
+    }
+
+    // Seed a FRESH utterance's accumulator with the carried samples, so the very
+    // first encoder window spans [carried context | new speech] and the boundary
+    // rows are built with the receptive field they are supposed to have. Called
+    // when the listening slot's buffer is empty and its first real samples are
+    // about to land; consumed exactly once.
+    //
+    // The carried samples are ordinary utterance PCM from here on — they are
+    // encoded, hopped and injected exactly like the rest, which is the whole
+    // point. `carry_samples` only records how much of the front is context, for
+    // the accounting readout.
+    void seed_swap_carry(SlotState& s) {
+        if (carry_pcm_.empty() || !s.utterance_pcm.empty()) return;
+        s.utterance_pcm = carry_pcm_;
+        s.carry_samples = carry_pcm_.size();
+        carry_pcm_.clear();
+        publish_listen_buffered(s.utterance_pcm.size());
+        std::printf("[Swap Carry] slot %d: seeded the new utterance with %.0f ms of "
+                    "carried audio (the encoder sees one continuous signal)\n",
+                    s.seq_id,
+                    dsp_ != nullptr
+                        ? static_cast<double>(s.carry_samples) * 1000.0 /
+                              dsp_->config().sample_rate
+                        : 0.0);
+        std::fflush(stdout);
+    }
+
+    // Drop an unconsumed carry. The fresh-utterance full rewind exists precisely
+    // to flush audio that is no longer part of what the user is saying, and after
+    // a gap longer than the continuation window that includes the carried tail:
+    // prepending seconds-old acoustics to a new thought is worse than starting
+    // cold, which is the one thing the carry-over is meant to avoid.
+    void drop_swap_carry() noexcept { carry_pcm_.clear(); }
+
 private:
     // Emit the final callback (clean supersede or cap/fault both report OK to the
     // stream) and return Success — a barge-in is not an error.
@@ -1438,6 +1666,10 @@ protected:
         int next = first_token;
         const char* stop_reason = "max length hit (context budget)";
         reset_repetition_window();
+        // Publish this turn's progress for the generation-aware VAD: the audio
+        // thread reads it (and only it) to decide whether a silence flush may
+        // preempt this turn. Reset per turn — the limit is per generation.
+        live_decode_tokens_.store(0, std::memory_order_release);
         auto t_tok = t_start;
         while (s.pos < max_context_) {
             if (cancelled(cmd.gen)) {                              // wait-free barge-in
@@ -1465,6 +1697,7 @@ protected:
                 out.reply += piece;
             }
             ++out.emitted;
+            live_decode_tokens_.store(out.emitted, std::memory_order_release);
             push_repetition_token(next);   // this turn's rolling penalty window
             if (decode_step(s, next, s.pos, temperature, top_p, &next) !=
                 blackwell::EngineStatus::Success) {
@@ -1774,10 +2007,25 @@ private:
     void drain_stream_pcm(SlotState& s, blackwell::bridge::AudioRingBuffer& ring) {
         const std::size_t avail = ring.available_samples();
         if (avail == 0) return;
+        // THE CARRY-OVER SEAM: the listening slot's first samples of a fresh
+        // utterance land on top of the previous utterance's tail, not on an empty
+        // buffer. Here and not at open_utterance_if_needed because this is the
+        // one place a slot's audio actually begins — it covers the post-swap
+        // start and the post-listen-reset restart identically.
+        if (&s == &lis()) seed_swap_carry(s);
         const std::size_t old = s.utterance_pcm.size();
         s.utterance_pcm.resize(old + avail);
         const std::size_t got = ring.read_samples(s.utterance_pcm.data() + old, avail);
         s.utterance_pcm.resize(old + got);
+        if (&s == &lis()) publish_listen_buffered(s.utterance_pcm.size());
+    }
+
+    // Republish the listening lane's buffered depth for the audio thread. The
+    // accumulator itself is a std::vector the engine thread resizes, so the VAD
+    // thread may not touch it — this atomic is the only view it gets, and the
+    // only reason it needs one is the deferral's saturation guard.
+    void publish_listen_buffered(std::size_t samples) noexcept {
+        listen_buffered_samples_.store(samples, std::memory_order_release);
     }
 
     // First audio of an utterance: prefill the user header (with the CURRENT
@@ -1813,13 +2061,49 @@ private:
     void run_pending_center_hops(SlotState& s, bool flush_tail) {
         if (s.utterance_pcm.empty()) return;
         const auto& plan = engine_->get_impl()->m_runtime.audio_streaming;
-        const int W   = plan.window_tokens * blackwell::audio::kMelFramesPerSoftToken;
-        const int hop = plan.hop_tokens    * blackwell::audio::kMelFramesPerSoftToken;
+        const int kTok = blackwell::audio::kMelFramesPerSoftToken;
+        const int W   = plan.window_tokens * kTok;
+        const int hop = plan.hop_tokens    * kTok;
         const int nmb = dsp_->config().n_mels;
 
-        const whisper::LogMel mel = dsp_->process(s.utterance_pcm);
+        // ---- THE UTTERANCE TAIL (audio-loss fix) -------------------------------
+        // The encoder consumes exactly kTok mel frames per soft-token, so a PARTIAL
+        // trailing token cannot be encoded as-is. During speech that is harmless:
+        // the remainder is not ready yet and the next hop picks it up.
+        //
+        // At the COMMIT it is not harmless. Truncating there (`total -= total %
+        // kTok`, unconditionally, as this did) silently dropped up to kTok-1 = 15
+        // mel frames — 150 ms — off the END of EVERY utterance. That is precisely
+        // the audio that completes the phrase, and it went missing at the same
+        // moment the slot handed over, which is what made it look like the swap was
+        // losing window context. Pad the PCM with silence to a whole soft-token
+        // instead, so the tail is ENCODED rather than discarded.
+        //
+        // Pad the PCM, NOT the mel: the DSP then produces genuine silence frames
+        // (log-mel floor, carried through the utterance's own (max-8) compression)
+        // rather than a fabricated mel constant the encoder has never seen. Same
+        // approach stage_logmel uses to reach 30 s on the whole-utterance path.
+        const std::vector<float>* pcm = &s.utterance_pcm;
+        std::vector<float> padded;
+        if (flush_tail) {
+            const int frames = dsp_->predict_num_frames(s.utterance_pcm.size());
+            const int want   = ((frames + kTok - 1) / kTok) * kTok;
+            if (want > frames) {
+                padded = s.utterance_pcm;
+                // predict_num_frames(N) == N / hop_length exactly, so this many
+                // samples yields exactly `want` frames.
+                padded.resize(static_cast<std::size_t>(want) * dsp_->config().hop_length,
+                              0.0f);
+                pcm = &padded;
+            }
+        }
+
+        const whisper::LogMel mel = dsp_->process(*pcm);
         int total = std::min(mel.n_frames, kMaxUtteranceMelFrames);
-        total -= total % blackwell::audio::kMelFramesPerSoftToken;   // whole soft-tokens
+        // Whole soft-tokens. On the flush path the padding above already made this
+        // exact; it still trims the 30 s ceiling case, where the encoder's
+        // positional range — not the tail — is the binding limit.
+        total -= total % kTok;
 
         const std::size_t cap = static_cast<std::size_t>(nmb) * W;
         if (d_window_stage_.count() < cap) d_window_stage_.allocate(cap);
@@ -1854,7 +2138,49 @@ private:
         s.utterance_pcm.clear();
         s.streamed_mel_end = 0;
         s.utterance_open = false;
+        s.audio_rows = 0;
+        s.carry_samples = 0;
+        if (&s == &lis()) publish_listen_buffered(0);
     }
+
+protected:
+    // Soft-tokens this slot's buffered PCM SHOULD yield once the tail is padded to
+    // a whole token — i.e. what must be resident in its KV by the time the slot
+    // hands over. Capped by the encoder's 30 s positional ceiling. Protected: the
+    // Tier-2 audio-loss test asserts against exactly this number.
+    int expected_audio_tokens(const SlotState& s) const {
+        if (dsp_ == nullptr || s.utterance_pcm.empty()) return 0;
+        const int kTok = blackwell::audio::kMelFramesPerSoftToken;
+        const int frames = std::min(dsp_->predict_num_frames(s.utterance_pcm.size()),
+                                    kMaxUtteranceMelFrames);
+        return (frames + kTok - 1) / kTok;
+    }
+
+    // THE AUDIO-LOSS CHECK, at the one moment it matters: the utterance is closed
+    // and the slot is about to hand the microphone over. If `injected` ever falls
+    // short of `expected`, that difference IS lost audio context — printed
+    // unconditionally and loudly, never swallowed, for exactly the same reason
+    // every KV drop prints its reason.
+    void log_commit_audio(const SlotState& s) const {
+        const int expected = expected_audio_tokens(s);
+        const bool complete = s.audio_rows >= expected;
+        // The carried PCM is part of the buffer and part of the expectation — it
+        // is encoded with everything else — so it does not net out of the loss
+        // check the way a spliced soft token would have. It is reported only so
+        // the line says how much of the buffer this slot heard for itself.
+        const double sr = dsp_ != nullptr
+                              ? static_cast<double>(dsp_->config().sample_rate)
+                              : 16000.0;
+        std::printf("[Commit Audio] Slot %d: %.2f s buffered (%.2f s carried context) "
+                    "-> %d soft-token(s) expected, %d injected%s\n",
+                    s.seq_id, static_cast<double>(s.utterance_pcm.size()) / sr,
+                    static_cast<double>(s.carry_samples) / sr,
+                    expected, s.audio_rows,
+                    complete ? "" : "   <<< AUDIO CONTEXT LOST");
+        std::fflush(stdout);
+    }
+
+private:
 
     // The CenterSlice commit: flush the mel tail, complete the phrase with the
     // right-edge commit, close the turn frame, decode. On a barge-in with the
@@ -1876,8 +2202,19 @@ private:
             return finish(cmd, 0);
         }
         open_utterance_if_needed(s);
+        // ORDER IS LOAD-BEARING, and it is the whole of the "no audio lost on
+        // swap" contract: flush every whole soft-token of the buffered PCM (the
+        // tail is padded up to a token, not truncated), THEN commit the withheld
+        // right edge, THEN verify the accounting — all while this slot is still
+        // the listening slot, and all strictly before the swap below.
         run_pending_center_hops(s, /*flush_tail=*/true);
         commit_audio_right_edge(s);              // pause checkpoint + K edge rows
+        log_commit_audio(s);                     // expected vs injected soft-tokens
+        // The utterance is now COMPLETE in this slot's KV, so its persisted window
+        // holds the true end of the phrase: snapshot the tail as acoustic context
+        // for whichever slot takes the microphone below. Strictly after the two
+        // flushes above and strictly before the swap.
+        capture_swap_carry(s);
 
         const TurnFrame frame = make_turn_frame();
         int next = -1;
@@ -2016,8 +2353,12 @@ private:
         return finish(cmd, d.emitted);
     }
 
+protected:
     // PCM (any length) -> padded/trimmed 30 s -> WhisperDSP log-mel -> [n_mels,3000]
     // (mel-major, zero-pad time) -> device buffer d_mel_. Returns the device pointer.
+    // Protected for the same reason the slot state is: the Tier-2 transcription
+    // baseline drives PCM -> text through the REAL whole-utterance path rather
+    // than reimplementing the staging.
     const float* stage_logmel(const std::vector<float>& pcm_in) {
         constexpr int kConvFrames = 3000;              // Whisper large-v3-turbo 30 s
         const int nmb = dsp_->config().n_mels;
@@ -2078,6 +2419,27 @@ protected:
     // 0.5 s and not the old 2.0 s constant).
     std::atomic<float> continuation_timeout_s_{0.5f};
 
+    // ---- Phase 6 policy knobs + the audio-thread-visible facts they read -----
+    std::atomic<int> swap_carry_ms_{kDefaultSwapCarryMs};
+    std::atomic<int> defer_swap_token_limit_{kDefaultDeferSwapTokenLimit};
+    // Is a second KV zone armed? Published ONCE by set_slot_roles so the audio
+    // thread never reads the engine thread's role indices (see
+    // supports_background_listening).
+    std::atomic<bool> ping_pong_armed_{false};
+    // Tokens the CURRENT generation has emitted so far (engine thread writes per
+    // token, audio thread reads at a silence boundary) and how many samples the
+    // listening lane is holding. Both exist solely so defer_silence_commit() can
+    // decide from atomics alone.
+    std::atomic<int> live_decode_tokens_{0};
+    std::atomic<std::size_t> listen_buffered_samples_{0};
+    // Deferral counter. mutable: defer_silence_commit() is a const capability
+    // query by IEngineControl's contract, but counting what it decided is
+    // observability, not state the caller can see through the interface.
+    mutable std::atomic<uint64_t> deferred_swaps_{0};
+    // The listening lane's saturation point: past the encoder's 30 s positional
+    // ceiling, deferring would itself destroy audio (see defer_silence_commit).
+    static constexpr std::size_t kMaxDeferredListenSamples = 16000u * 30u;
+
     // Audio frontend (owned; loaded lazily via load_audio_head). Both are driven
     // only from the engine-owning thread; the pipeline runs on its own stream.
     std::unique_ptr<blackwell::audio::AudioEmbeddingPipeline> audio_pipeline_;
@@ -2090,6 +2452,11 @@ protected:
     std::vector<float>          mel_stage_;
     blackwell::DeviceBuffer<float> d_mel_;
     blackwell::DeviceBuffer<float> d_window_stage_;   // contiguous sliding-window slice
+    // The swap carry-over: the tail of the committed utterance's PCM, waiting to
+    // seed the next utterance's buffer. Host-side and tiny (640 ms == 10240
+    // floats); it is raw audio precisely so the encoder — not a splice — builds
+    // the boundary's soft tokens (see capture_swap_carry).
+    std::vector<float> carry_pcm_;
 
     // Barge-in routing clock (engine thread only): when the user last stopped
     // speaking, stamped at the VAD commit. See is_continuation().
