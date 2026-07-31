@@ -56,3 +56,4 @@ matching code:
 - [TIERED_KV_AND_AOT.md](TIERED_KV_AND_AOT.md) — Phase 2: VRAM⇄RAM⇄NVMe paging, AOT context compiler.
 - [TRANSLATION_AGENT.md](TRANSLATION_AGENT.md) — the translation-agent product design.
 - [REACT_1STEP_ASSESSMENT.md](REACT_1STEP_ASSESSMENT.md) — strict 1-step ReAct assessment.
+- [QWEN2_AUDIO_AUDIT.md](QWEN2_AUDIO_AUDIT.md) — research/audit only (no code): Llama-3/Whisper → Qwen2-Audio gap analysis, model-agnosticism prerequisites.
