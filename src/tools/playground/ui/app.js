@@ -108,6 +108,15 @@ async function forkFrom(msgIndex){
 
 /* ---------- XML syntax highlighting ---------- */
 function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+// Inverse of the escaping marked applies to codespan content (it escapes & < > " '
+// with escape(text, true)). Only ever used to hand ALREADY-ESCAPED text back to the
+// highlighters below, which re-escape everything they do not turn into a tag span --
+// so the round trip is lossless and the result is still safe HTML. &amp; must be
+// decoded LAST, otherwise "&amp;lt;" would collapse into a live "<".
+function unesc(s){
+  return String(s).replace(/&lt;/g,"<").replace(/&gt;/g,">")
+                  .replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&amp;/g,"&");
+}
 function hlTag(tag){
   const m = tag.match(/^<\/?([\w-]+)/);
   const name = m ? m[1] : "";
@@ -201,8 +210,13 @@ if (window.marked && typeof marked.use === "function") {
       },
       // Inline `code` -> known-ReAct-tag highlighter (tool names, tags typed
       // inline). Known-only so inline code like `<stdio.h>` stays literal.
+      // The text marked hands us here is ALREADY escaped -- a bare string in this
+      // build, token.text in newer ones -- unlike `code` above, whose text is raw
+      // (that asymmetry is what marked's third `escaped` argument is about). So
+      // unesc() FIRST: highlightKnownTags escapes everything it does not colour,
+      // and escaping twice would render `<stdio.h>` as literal "&lt;stdio.h&gt;".
       codespan(token){
-        return '<code>' + highlightKnownTags(tokenText(token)) + '</code>';
+        return '<code>' + highlightKnownTags(unesc(tokenText(token))) + '</code>';
       },
       // Raw HTML the model emitted -- e.g. our XML tags. Escape + highlight so the
       // tags are VISIBLE and coloured rather than injected as (invisible) live DOM.
