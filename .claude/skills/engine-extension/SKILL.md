@@ -147,6 +147,24 @@ section 5), keep new batched kernels numerically equal to the GEMV run per row
 (the `*MatchesSingleTokenLoop` / `BatchedAgreesWithGemvRowByRow` parity tests),
 and add a batched INT4 kernel when that path next needs the throughput.
 
+**Compressed KV (TurboQuant) — ✅ landed (2026-10), as a worked example of the three
+extension patterns.** `docs/TURBOQUANT_KV.md`. Worth reading before adding any new cache
+format, because it shows where each pattern actually bit: **capability gating** —
+`ModelCapabilities::supports_compressed_kv` is a *topology* gate (dedicated gated attention
+path + an addressable `head_dim`), while the per-code-width kernel limit is checked against
+the REQUESTED bits in `build_and_validate_runtime`; splitting it that way is what let the
+refusals name a fix instead of a fact. **Tiered configuration** — five tier-2 knobs
+(`compress_kv`, `kv_key_bits`, `kv_value_bits`, `kv_exact_sink`, `kv_exact_recent`) resolve
+to `RuntimeConfig::{compressed_kv, tq_*}` with `std::optional` twins in `RuntimeOverrides`;
+one override (`tq_recent_tokens = 0`) is deliberately the ONLY way to express a plan tier 2
+refuses, which is how a measured cliff becomes a checked invariant rather than a comment.
+**Declaration order** — the code/scale/window planes are declared AFTER the fp32
+`d_full_k_cache`/`d_full_v_cache` they replace, because the two are alternatives sized from
+the same geometry and exactly one is ever allocated. Note where it did NOT follow the plan:
+the integration point is `Impl::step_full_attention`, not `IKVCacheManager`, because Qwen3.5's
+head_dim-256 layers never reach that interface — when a seam does not cover the path you are
+extending, say so in the doc rather than bending the path to the seam.
+
 **Remaining debt this skill tracks:**
 - **Error-handling migration is COMPLETE for all production code (Roadmap #2 done,
   2026-07):** `memory_pool`, `paging/`, `ssm/` all converted `CUDA_CHECK` →

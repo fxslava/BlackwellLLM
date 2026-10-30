@@ -114,6 +114,18 @@ overlay's `LiveTranslationTracker` selects this path for hybrids that fork; the
 `Qwen35Hybrid.VirtualRewindMatchesFreshDecode` test pins the restored state to
 bit-parity with a fresh decode.
 
+### Compressed KV — a third store, outside `IKVCacheManager`
+
+Qwen3.5's gated `head_dim`-256 layers never reach `IKVCacheManager`: they own a dedicated
+fp32 cache in `Impl` because the shared kernels cap at 128 and `q_proj` emits a per-head
+`[query|gate]` pair. `InferenceConfig::compress_kv` replaces **that** cache (not the two
+modes above) with TurboQuant code planes — FWHT rotation, Lloyd-Max levels, round-to-nearest
+— at 4 bits for keys and 2 for values, 10.2x smaller than the fp32 store. The planes are
+allocated *instead of* `d_full_k_cache`/`d_full_v_cache`, single-sequence, and unknown to the
+page pool, the prefix cache and the pager; branching and `max_batch_size > 1` are refused by
+the validator rather than aliasing one history. Format, measured quality and the full list of
+what it does not do: [`TURBOQUANT_KV.md`](TURBOQUANT_KV.md).
+
 ### Why tests map to modes
 
 Integration suites pick the mode that exercises what they assert:

@@ -35,6 +35,12 @@ struct ModelCapabilities {
     bool is_hybrid              = false;  // mixes Full and Linear attention layers
     int  num_full_attention_layers   = 0;
     int  num_linear_attention_layers = 0;
+    // TurboQuant compressed KV (docs/TURBOQUANT_KV.md) can serve this model's
+    // attention layers. Coarse topology gate only -- it says the dedicated gated
+    // full-attention path is in use and its head_dim is one the code planes can
+    // address; the per-width kernel limits are checked by
+    // build_and_validate_runtime against the requested bit widths.
+    bool supports_compressed_kv = false;
 };
 
 namespace blackwell {

@@ -21,6 +21,9 @@ set(SOURCES
     ssm_kernels.cu
     sym_int4_linear.cu
     swiglu.cu
+    turboquant_attention.cu
+    turboquant_cache.cu
+    turboquant_project.cu
 )
 
 # Создаем статическую библиотеку с ядрами

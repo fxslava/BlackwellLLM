@@ -45,6 +45,23 @@ ModelConfig hybrid_model() {
     return m;
 }
 
+// Gated full-attention WITHOUT any linear-attention layers: lets the
+// compressed-KV gates be tested in isolation from the SSM vetoes, which would
+// otherwise fire first on a hybrid model.
+ModelConfig gated_dense_model(size_t head_dim = 256) {
+    ModelConfig m = dense_model(head_dim);
+    m.attn_output_gate = true;
+    return m;
+}
+
+// A request for the shipping compressed plan.
+InferenceConfig compressed_request(size_t ctx = 2048) {
+    InferenceConfig req;
+    req.max_context_length = ctx;
+    req.compress_kv = true;
+    return req;
+}
+
 } // namespace
 
 // Capability derivation mirrors the topology.
@@ -589,4 +606,144 @@ TEST(ConfigLoaderGlm4, NonGlmCheckpointKeepsHalfSplitFullRotary) {
     EXPECT_FALSE(c.mlp_fused_gate_up);
     EXPECT_FALSE(c.has_sandwich_norms);
     EXPECT_TRUE(c.has_qkv_bias);                   // qwen2 hardcodes it
+}
+
+// ============================================================================
+// Compressed KV (TurboQuant; docs/TURBOQUANT_KV.md)
+// ============================================================================
+
+// Off unless asked for: every pre-existing plan keeps its fp32 cache.
+TEST(RuntimeConfig, CompressedKvIsOffByDefault) {
+    const auto m = hybrid_model();
+    InferenceConfig req;
+    req.max_context_length = 2048;
+    const auto rt = build_and_validate_runtime(m, derive_capabilities(m), req);
+    EXPECT_FALSE(rt.compressed_kv);
+}
+
+// The capability flag is a topology gate: the dedicated gated full-attention
+// path with a head_dim the code planes can address.
+TEST(RuntimeConfig, CompressedKvCapabilityFollowsTheAttentionPath) {
+    EXPECT_TRUE(derive_capabilities(hybrid_model()).supports_compressed_kv);
+    EXPECT_TRUE(derive_capabilities(gated_dense_model()).supports_compressed_kv);
+    EXPECT_FALSE(derive_capabilities(dense_model()).supports_compressed_kv);
+    // Not a power of two -> a row is not a whole number of packed words.
+    EXPECT_FALSE(derive_capabilities(gated_dense_model(/*head_dim=*/192)).supports_compressed_kv);
+}
+
+TEST(RuntimeConfig, CompressedKvResolvesTheShippingPlan) {
+    const auto m = hybrid_model();
+    const auto rt = build_and_validate_runtime(m, derive_capabilities(m), compressed_request());
+    EXPECT_TRUE(rt.compressed_kv);
+    EXPECT_EQ(rt.tq_key_bits, 4);        // keys carry logit dither -> wider
+    EXPECT_EQ(rt.tq_value_bits, 2);      // values are averaged -> narrower
+    EXPECT_EQ(rt.tq_sink_tokens, 4);
+    EXPECT_EQ(rt.tq_recent_tokens, 128);
+    // The sign seed is cache FORMAT; the plan pins it rather than leaving it to
+    // a kernel default.
+    EXPECT_EQ(rt.tq_sign_seed, 0x5EEDu);
+}
+
+// A model that attends through the shared KV manager has no compressed strategy
+// registered, and saying so beats silently ignoring a 10x VRAM request.
+TEST(RuntimeConfig, CompressedKvRejectsTheSharedKvPath) {
+    const auto m = dense_model();
+    EXPECT_THROW(build_and_validate_runtime(m, derive_capabilities(m), compressed_request()),
+                 std::runtime_error);
+}
+
+TEST(RuntimeConfig, CompressedKvRejectsUnsupportedCodeWidths) {
+    const auto m = hybrid_model();
+    const auto caps = derive_capabilities(m);
+    for (int bits : {0, 1, 3, 5, 8}) {
+        InferenceConfig req = compressed_request();
+        req.kv_key_bits = bits;
+        EXPECT_THROW(build_and_validate_runtime(m, caps, req), std::invalid_argument)
+            << "key bits " << bits;
+        InferenceConfig req_v = compressed_request();
+        req_v.kv_value_bits = bits;
+        EXPECT_THROW(build_and_validate_runtime(m, caps, req_v), std::invalid_argument)
+            << "value bits " << bits;
+    }
+}
+
+// head_dim * bits must fit 32 packed words -- the decode kernel reads one per
+// lane. 512 coordinates are servable at 2 bits and not at 4.
+TEST(RuntimeConfig, CompressedKvRejectsRowsWiderThanOneWordPerLane) {
+    const auto m = gated_dense_model(/*head_dim=*/512);
+    const auto caps = derive_capabilities(m);
+    ASSERT_TRUE(caps.supports_compressed_kv);
+
+    InferenceConfig wide = compressed_request();
+    wide.kv_key_bits = 4;
+    EXPECT_THROW(build_and_validate_runtime(m, caps, wide), std::runtime_error);
+
+    InferenceConfig narrow = compressed_request();
+    narrow.kv_key_bits = 2;
+    narrow.kv_value_bits = 2;
+    EXPECT_NO_THROW(build_and_validate_runtime(m, caps, narrow));
+}
+
+// The measured finding as a checked invariant: a windowless plan is refused in
+// tier 2 and allowed only when the caller reaches past it to say so.
+TEST(RuntimeConfig, CompressedKvRefusesAWindowlessPlanUnlessOverridden) {
+    const auto m = hybrid_model();
+    const auto caps = derive_capabilities(m);
+
+    InferenceConfig req = compressed_request();
+    req.kv_exact_recent = 0;
+    EXPECT_THROW(build_and_validate_runtime(m, caps, req), std::runtime_error);
+
+    RuntimeOverrides ov;
+    ov.tq_recent_tokens = 0;
+    const auto rt = build_and_validate_runtime(m, caps, req, ov);
+    EXPECT_TRUE(rt.compressed_kv);
+    EXPECT_EQ(rt.tq_recent_tokens, 0);
+}
+
+// A window that covers the whole context would compress nothing.
+TEST(RuntimeConfig, CompressedKvRejectsAWindowLargerThanTheContext) {
+    const auto m = hybrid_model();
+    EXPECT_THROW(
+        build_and_validate_runtime(m, derive_capabilities(m), compressed_request(/*ctx=*/64)),
+        std::invalid_argument);
+}
+
+// The compressed planes carry no Copy-on-Write machinery, so branching and
+// batch width are refused up front rather than aliasing one history later.
+TEST(RuntimeConfig, CompressedKvIsSingleSequence) {
+    const auto m = gated_dense_model();   // no SSM layers, so the SSM vetoes stay out
+    const auto caps = derive_capabilities(m);
+
+    InferenceConfig fork_req = compressed_request();
+    fork_req.require_branching = true;
+    EXPECT_THROW(build_and_validate_runtime(m, caps, fork_req), std::runtime_error);
+
+    InferenceConfig batch_req = compressed_request();
+    batch_req.max_batch_size = 4;
+    EXPECT_THROW(build_and_validate_runtime(m, caps, batch_req), std::runtime_error);
+}
+
+// Overrides are the low-level seam: they win over tier 2 without restating it.
+TEST(RuntimeConfig, CompressedKvOverridesWinOverTheRequest) {
+    const auto m = hybrid_model();
+    const auto caps = derive_capabilities(m);
+    InferenceConfig req;                  // compress_kv NOT set in tier 2
+    req.max_context_length = 2048;
+
+    RuntimeOverrides ov;
+    ov.compress_kv = true;
+    ov.tq_key_bits = 2;
+    ov.tq_value_bits = 4;
+    ov.tq_sink_tokens = 8;
+    ov.tq_recent_tokens = 64;
+    ov.tq_sign_seed = 0xABCDu;
+
+    const auto rt = build_and_validate_runtime(m, caps, req, ov);
+    EXPECT_TRUE(rt.compressed_kv);
+    EXPECT_EQ(rt.tq_key_bits, 2);
+    EXPECT_EQ(rt.tq_value_bits, 4);
+    EXPECT_EQ(rt.tq_sink_tokens, 8);
+    EXPECT_EQ(rt.tq_recent_tokens, 64);
+    EXPECT_EQ(rt.tq_sign_seed, 0xABCDu);
 }

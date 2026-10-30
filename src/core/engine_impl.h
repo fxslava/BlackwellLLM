@@ -136,6 +136,29 @@ struct BlackwellEngine::Impl {
     // [seq][full-layer][pos][kv]; forking a hybrid model D2D-copies one such slice.
     size_t m_full_kv_seq_stride = 0;
 
+    // TurboQuant compressed KV for those same layers (allocated INSTEAD of the
+    // fp32 slabs above when m_runtime.compressed_kv; docs/TURBOQUANT_KV.md).
+    // Declared after them because the two are alternatives sized from the same
+    // geometry, and the decode path picks between them on m_runtime.compressed_kv
+    // -- never both. Plane layout per full-attn layer:
+    //   d_tq_k_codes : uint32[kv_heads][max_seq_len][head_dim*key_bits/32]
+    //   d_tq_k_scale : float [kv_heads][max_seq_len]
+    //   d_tq_exact_k : float [kv_heads][sink+recent][head_dim], projected basis
+    // d_tq_signs is the +/-1 rotation vector as a bitmask and is part of the
+    // cache FORMAT, so it is uploaded once here and never regenerated; d_tq_Qp
+    // holds the projected query and d_tq_scratch the decode kernel's split-K
+    // partials (both pure per-step scratch, sized once -- the decode path
+    // allocates nothing).
+    blackwell::DeviceBuffer<uint32_t> d_tq_k_codes, d_tq_v_codes;
+    blackwell::DeviceBuffer<float>    d_tq_k_scale, d_tq_v_scale;
+    blackwell::DeviceBuffer<float>    d_tq_exact_k, d_tq_exact_v;
+    blackwell::DeviceBuffer<uint32_t> d_tq_signs;
+    blackwell::DeviceBuffer<float>    d_tq_Qp, d_tq_scratch;
+    size_t m_tq_k_code_layer_stride = 0;   // uint32 words per layer, K plane
+    size_t m_tq_v_code_layer_stride = 0;
+    size_t m_tq_scale_layer_stride  = 0;   // floats per layer, each scale plane
+    size_t m_tq_exact_layer_stride  = 0;   // floats per layer, each exact plane
+
     Impl(const std::string& index_path, const blackwell::InferenceConfig& request,
          const blackwell::RuntimeOverrides& overrides);
     // Device buffers release themselves (DeviceBuffer RAII); the out-of-line
@@ -207,6 +230,15 @@ struct BlackwellEngine::Impl {
     // q_norm/k_norm, partial RoPE). Uses the dedicated full-attn KV cache; seq_id
     // selects this sequence's per-branch slice of that cache.
     blackwell::EngineStatus step_full_attention(int layer_idx, int pos, int seq_id = 0);
+    // TurboQuant drop-in for the launch_kv_append + launch_full_attention_decode
+    // pair inside step_full_attention{,_chunk}: encodes this token's K/V into the
+    // compressed planes of full-attention layer `full_ord`
+    // (== m_full_layer_index[layer_idx]) and attends over them, writing the
+    // context to d_o_row in the ORIGINAL basis so the sigmoid gate and o_proj
+    // that follow are unchanged. Only valid when m_runtime.compressed_kv.
+    void tq_full_attention_step(int full_ord, int pos, const float* d_k_row,
+                                const float* d_v_row, const float* d_q_row,
+                                float* d_o_row);
 
     // Hybrid True Batched Prefill. run_chunk delegates here when the model is
     // SSM/gated (ssm_state or attn_output_gate); it widens the residual stream to

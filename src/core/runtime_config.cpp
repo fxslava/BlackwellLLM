@@ -40,6 +40,17 @@ ModelCapabilities derive_capabilities(const ModelConfig& model) {
     // requires the paged cache. Left false here (topology says only whether the
     // model COULD branch, i.e. has no recurrent SSM state -- see the builder).
     caps.supports_cow_branching      = false;
+
+    // TurboQuant compressed KV: today only the dedicated gated full-attention
+    // path (Qwen3.5) writes its own KV cache, and the code planes address a row
+    // as whole uint32 words, so head_dim must be a power of two and a multiple
+    // of 32. The upper bound here is the WIDEST any code width can serve (512,
+    // reachable at 2 bits only); which widths that head_dim actually admits is
+    // re-checked against the REQUESTED bits in build_and_validate_runtime. This
+    // flag is the topology gate, not the kernel limit.
+    const size_t d = model.head_dim;
+    const bool dim_ok = d >= 32 && d <= 512 && (d & (d - 1)) == 0;
+    caps.supports_compressed_kv = model.attn_output_gate && dim_ok;
     return caps;
 }
 
@@ -139,6 +150,87 @@ RuntimeConfig build_and_validate_runtime(const ModelConfig& model,
             " (paged-flash kernel limit), but the model's head_dim is " +
             std::to_string(model.head_dim) +
             ". Use KVCacheMode::Continuous for this model.");
+
+    // --- compressed KV (TurboQuant; docs/TURBOQUANT_KV.md) ---------------------
+    // Everything here is an INIT-tier refusal with an actionable message: a
+    // silently-ignored compress_kv request would look like a 10x VRAM win that
+    // never happened, and a plane written under the wrong geometry is noise, not
+    // a degraded cache.
+    {
+        const bool want = overrides.compress_kv.value_or(request.compress_kv);
+        if (want) {
+            if (!rt.uses_dedicated_full_attention)
+                throw std::runtime_error(
+                    "InferenceConfig: compress_kv=true is implemented only for the dedicated "
+                    "gated full-attention path (Qwen3.5-style, attn_output_gate=true), which "
+                    "owns its own KV cache. This checkpoint attends through the shared "
+                    "IKVCacheManager, and no compressed strategy is registered there yet. "
+                    "Run with compress_kv=false.");
+            if (!caps.supports_compressed_kv)
+                throw std::runtime_error(
+                    "RuntimeConfig: compress_kv=true needs a head_dim that is a power of two "
+                    "in [32, 512] (the code planes address a row as whole uint32 words; 512 "
+                    "is servable at 2-bit codes only), but the model's head_dim is " +
+                    std::to_string(model.head_dim) + ".");
+            if (rt.max_sequences > 1 || request.require_branching)
+                throw std::runtime_error(
+                    "InferenceConfig: compress_kv=true is single-sequence -- the code and scale "
+                    "planes carry no Copy-on-Write machinery, so a fork would alias one "
+                    "history. Request max_batch_size=1 without require_branching, or run with "
+                    "compress_kv=false.");
+
+            const int key_bits   = overrides.tq_key_bits.value_or(request.kv_key_bits);
+            const int value_bits = overrides.tq_value_bits.value_or(request.kv_value_bits);
+            const auto check_bits = [&model](const char* what, int bits) {
+                if (bits != 2 && bits != 4)
+                    throw std::invalid_argument(
+                        "InferenceConfig: " + std::string(what) + " must be 4 or 2 -- the two "
+                        "byte-aligned code widths the TurboQuant kernels implement (a 3-bit "
+                        "field would straddle byte boundaries) -- got " + std::to_string(bits));
+                if (static_cast<int>(model.head_dim) * bits > KernelLimits::kTurboQuantDimBitsMax)
+                    throw std::runtime_error(
+                        "RuntimeConfig: " + std::string(what) + "=" + std::to_string(bits) +
+                        " at head_dim " + std::to_string(model.head_dim) + " needs " +
+                        std::to_string(static_cast<int>(model.head_dim) * bits / 32) +
+                        " packed words per row, but the decode kernel reads one word per lane "
+                        "(at most 32). Lower the width or use the uncompressed cache.");
+            };
+            check_bits("kv_key_bits", key_bits);
+            check_bits("kv_value_bits", value_bits);
+
+            const int sink   = overrides.tq_sink_tokens.value_or(request.kv_exact_sink);
+            const int recent = overrides.tq_recent_tokens.value_or(request.kv_exact_recent);
+            if (sink < 0 || recent < 0)
+                throw std::invalid_argument(
+                    "InferenceConfig: kv_exact_sink / kv_exact_recent must be >= 0");
+            // The one place the measured finding becomes a checked invariant: a
+            // plan with no exact recent window is a cliff, not a trade-off (see
+            // TurboQuantKv.ExactWindowCarriesRecentlyFocusedAttention -- cosine
+            // 1.00 with the window against 0.94 without, on attention peaked
+            // where a streaming decoder actually puts it). Refuse it unless the
+            // caller reaches past tier 2 to say so deliberately.
+            if (recent == 0 && !overrides.tq_recent_tokens)
+                throw std::runtime_error(
+                    "InferenceConfig: kv_exact_recent=0 asks for a purely low-bit KV cache. "
+                    "Attention that concentrates on recent tokens then reads them from codes, "
+                    "which measurably costs the context vector's direction. Keep a window "
+                    "(128 is the default), or pass RuntimeOverrides::tq_recent_tokens=0 to opt "
+                    "out on purpose.");
+            if (static_cast<size_t>(sink + recent) > rt.max_seq_len)
+                throw std::invalid_argument(
+                    "InferenceConfig: the exact KV window (kv_exact_sink " + std::to_string(sink) +
+                    " + kv_exact_recent " + std::to_string(recent) + ") exceeds "
+                    "max_context_length (" + std::to_string(rt.max_seq_len) +
+                    "); nothing would ever be compressed.");
+
+            rt.tq_key_bits      = key_bits;
+            rt.tq_value_bits    = value_bits;
+            rt.tq_sink_tokens   = sink;
+            rt.tq_recent_tokens = recent;
+            rt.tq_sign_seed     = overrides.tq_sign_seed.value_or(rt.tq_sign_seed);
+        }
+        rt.compressed_kv = want;
+    }
 
     // --- weight residency -----------------------------------------------------
     rt.num_gpu_layers = resolve_num_gpu_layers(overrides.num_gpu_layers);

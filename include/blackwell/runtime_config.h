@@ -2,6 +2,7 @@
 #include "blackwell/config.h"   // ModelConfig (tier 1)
 #include "blackwell/engine.h"   // BlackwellEngine::KVCacheMode, ModelCapabilities
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -62,6 +63,11 @@ struct KernelLimits {
     // phase 2 of the split-K decode kernel reduces the slices inside one warp.
     // A static_assert in kv_cache/continuous_kv_manager.cpp keeps the two equal.
     static constexpr int kAttentionSplitKMax = 16;
+    // Mirrors the TurboQuant decode kernel's one-packed-word-per-lane contract
+    // (src/kernels/turboquant_attention.cuh): a row of codes must fit in 32
+    // uint32 words, i.e. head_dim * code_bits <= 1024. At 4 bits that caps
+    // head_dim at 256 -- exactly Qwen3.5's gated full-attention geometry.
+    static constexpr int kTurboQuantDimBitsMax = 1024;
 };
 
 // ── Tier 2: high-level streaming request (audio sliding-window + reconciliation) ─
@@ -117,6 +123,29 @@ struct InferenceConfig {
     //       reference; set this when bisecting a numerical regression
     //   2..kAttentionSplitKMax = a hard ceiling on the split factor
     int attention_split_k_max = 0;
+
+    // --- compressed KV (TurboQuant; docs/TURBOQUANT_KV.md) --------------------
+    // Quantize the full-attention KV cache with FWHT -> Lloyd-Max -> RTN. Off by
+    // default, so every existing plan keeps its byte-identical fp32 cache.
+    // Implemented for the dedicated gated full-attention path (Qwen3.5) only --
+    // the validator says so rather than silently ignoring the request.
+    bool compress_kv = false;
+
+    // Code width per projected coordinate, 4 or 2. Keys default to 4 and values
+    // to 2 because the two errors act differently: a key's error enters the
+    // softmax as logit dither of sqrt(distortion) RELATIVE TO the logit spread
+    // (9.7% at 4 bits, 34% at 2 -- enough to reorder a peaked softmax), while a
+    // value's error is averaged down by however many tokens carry attention
+    // weight. docs/TURBOQUANT_KV.md §5 has the measured table.
+    int kv_key_bits   = 4;
+    int kv_value_bits = 2;
+
+    // Tokens kept UNQUANTIZED in the projected basis: the first `kv_exact_sink`
+    // and the most recent `kv_exact_recent`. Costs a fixed per-layer buffer, not
+    // a per-token one. kv_exact_recent = 0 is REFUSED here (it needs an explicit
+    // RuntimeOverrides opt-out) -- see the validator for why.
+    int kv_exact_sink   = 4;
+    int kv_exact_recent = 128;
 
     // Default sampling knobs. Per-call forward() arguments still override these.
     float temperature = 0.6f;
@@ -192,6 +221,20 @@ struct RuntimeConfig {
     // from the context length (attn::select_split_k), not from the plan.
     int attention_split_k_max = KernelLimits::kAttentionSplitKMax;
 
+    // --- compressed KV (TurboQuant; docs/TURBOQUANT_KV.md) --------------------
+    // Resolved and validated: compressed_kv implies the dedicated full-attention
+    // path, a power-of-two head_dim the kernels can serve at the chosen widths,
+    // and an exact window that fits the context. The sign seed is part of the
+    // CACHE FORMAT -- a code plane written under one sign vector is noise under
+    // another -- so it is pinned in the plan rather than left to a kernel
+    // default, and it must enter any cache-identity hash.
+    bool     compressed_kv    = false;
+    int      tq_key_bits      = 4;
+    int      tq_value_bits    = 2;
+    int      tq_sink_tokens   = 4;
+    int      tq_recent_tokens = 128;
+    uint32_t tq_sign_seed     = 0x5EEDu;
+
     // --- tiered KV prefix-cache substrate (Paged mode only; docs/TIERED_KV_AND_AOT.md §5.1) ---
     // One page = paging::PAGE_SIZE (16) tokens of KV across all layers.
     //
@@ -232,6 +275,17 @@ struct RuntimeOverrides {
     // Decode-attention split-K ceiling; 1 disables split-K (see the
     // InferenceConfig field for the full semantics). 0 = auto, like tier 2.
     std::optional<int>    attention_split_k_max;
+
+    // Compressed KV (see the InferenceConfig fields for semantics). tq_recent_tokens
+    // doubles as the explicit opt-out for a plan with NO exact window: passing 0
+    // here is a deliberate choice the validator honours, while 0 in tier 2 is
+    // treated as a mistake and refused.
+    std::optional<bool>     compress_kv;
+    std::optional<int>      tq_key_bits;
+    std::optional<int>      tq_value_bits;
+    std::optional<int>      tq_sink_tokens;
+    std::optional<int>      tq_recent_tokens;
+    std::optional<uint32_t> tq_sign_seed;
 
     // Tiered KV prefix-cache sizing (see the RuntimeConfig fields for semantics).
     std::optional<int>         kv_vram_cache_pages;

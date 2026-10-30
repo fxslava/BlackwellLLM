@@ -14,7 +14,7 @@ workloads: a background app that wakes on a hotkey, translates, and goes back to
 
 | Subsystem | Location | CUDA? | What it is |
 |---|---|---|---|
-| `blackwell_kernels` | `src/kernels/` | yes | Hand-written kernels: attention, paged-flash, AWQ/FP8/INT4/BF16 GEMV, RoPE, SSM, sampling. One `.cu` + `.cuh` pair per kernel, explicit source list in CMake. |
+| `blackwell_kernels` | `src/kernels/` | yes | Hand-written kernels: attention, paged-flash, AWQ/FP8/INT4/BF16 GEMV, RoPE, SSM, sampling, TurboQuant compressed KV (FWHT rotation + 4/2-bit codec + decode over codes). One `.cu` + `.cuh` pair per kernel, explicit source list in CMake. |
 | `blackwell_core` | `src/core/` | yes | The engine: `engine.cpp` (facade + Impl), `memory_pool` (VRAMArena, offloading, hibernation), `kv_cache/` (Continuous vs Paged strategies), `paging/` (header-only tiered KV + prefix cache + radix tree), `ssm/`, `tokenizer/`, `safetensors`, `weight_loader`, `config`. Built two-tier: `blackwell_core_obj` (OBJECT lib, white-box surface for tests/tools) + `blackwell_core` (SHARED DLL whose only exports are the COM factories in `engine_com.cpp`). Shared `common.h` (CUDA_CHECK/CudaVector) stays one level up in `src/`. |
 | Public API | `include/blackwell/` | no | `iblackwell_engine.h` — the COM-style DLL boundary (pure-virtual interfaces + C factories + HRESULT), the ONLY header for out-of-tree consumers. The C++ headers (`engine.h`, `config.h`, `runtime_config.h`, `tokenizer.h`, `chat_template.h`, `weight_loader.h`) serve the white-box tier. |
 | `blackwell_vad` | `src/vad/` | **no** | Silero neural voice-activity detection (`silero_vad.hpp/.cpp`) over the ONNXRuntime **CPU** provider. PIMPL'd: this is the only TU in the repo that sees `<onnxruntime_cxx_api.h>`. Plugs into the pipeline through the bridge's `SpeechVadScoreFn` seam — deliberately NOT linked into `blackwell_bridge`, so the C-ABI control plane stays free of a 15 MB runtime its other consumers never use. Option-gated (`USE_SILERO_VAD`, default ON). |
@@ -23,7 +23,7 @@ workloads: a background app that wakes on a hotkey, translates, and goes back to
 | Tests | `tests/` | mixed | Labeled CTest suites — see Quickstart. `tests/common/` holds shared fixtures (CPU references, CUDA fixtures). |
 | Build modules | `cmake/` | — | `Dependencies.cmake` (pinned FetchContent: gtest, nlohmann_json), `DirectStorage.cmake` (`blackwell::dstorage` INTERFACE target + `blackwell_copy_dstorage_dlls()` helper), `OnnxRuntime.cmake` (`blackwell::onnxruntime` + `blackwell_copy_onnxruntime_dlls()` / `blackwell_copy_vad_model()`; hash-pinned ORT CPU zip + `silero_vad.onnx` → gitignored `models/`). |
 | Design docs | `docs/` | — | Read these before touching the corresponding subsystem (list below). |
-| Python scripts | `scripts/` | — | PyTorch golden-dump generators + CLI chat reference. Checkpoint roots resolve via `BLACKWELL_MODELS_DIR` (default `F:/AI`). |
+| Python scripts | `scripts/` | — | PyTorch golden-dump generators, CLI chat reference, `turboquant_design_codebook.py` (the Lloyd-Max tables, with a `--check` mode that verifies the shipped header). Checkpoint roots resolve via `BLACKWELL_MODELS_DIR` (default `F:/AI`). |
 | Benchmarks | `benchmarks/` | — | End-to-end quality harness: `run_longbench_harness.py` drives `blackwell_llm --serve` over a pipe on a LongBench subset, `metrics.py` is the dependency-free scorer (official LongBench F1 / classification / code edit-sim). Results and the measured prefill cost model: `docs/LONGBENCH_E8W5_BASELINE.md`. Task data caches to gitignored `benchmarks/data/`. |
 
 ## The single-threaded engine doctrine (the most important rule)
@@ -125,6 +125,10 @@ reference dumps the integration suite compares against: skill `golden-dumps`.
   commit pointer, and RoPE-aware KV head eviction.
 - `docs/LOCAL_ROUTER.md` — the strict local arbiter in front of the paid Cloud API: the
   EOS commit rule, `TerminationReason`, and why the network client has no cancellation.
+- `docs/TURBOQUANT_KV.md` — the 4/2-bit compressed KV cache (FWHT → Lloyd-Max → RTN) on
+  Qwen3.5's gated full-attention layers: the format, the two decode gains (why keys are
+  debiased and values are not), the measured quality table, the config tiers, and the list of
+  what is deliberately NOT done (paging, CoW, hibernation, RoPE-aware eviction).
 - `docs/E8W5_FORMAT_SPEC.md` + `docs/E8W5_BLACKWELLLLM_INTEGRATION.md` — the 5-bit
   companded-E8 lattice weight format (dual bit-plane, 64-entry per-tensor codebook,
   G=128 scales) and its engine wiring: `QuantStrategy::E8W5_LATTICE`,

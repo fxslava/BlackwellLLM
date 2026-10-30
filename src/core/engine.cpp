@@ -9,6 +9,10 @@
 #include "kernels/rope.cuh"
 #include "kernels/attention.cuh"
 #include "kernels/full_attention.cuh"
+#include "kernels/turboquant_attention.cuh"
+#include "kernels/turboquant_cache.cuh"
+#include "kernels/turboquant_codec.cuh"
+#include "kernels/turboquant_project.cuh"
 #include "kernels/swiglu.cuh"
 #include "kernels/sampling.cuh"
 #include "kernels/ssm_kernels.cuh"
@@ -181,7 +185,14 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
     // (SsmStatePool::fork_sequence) and the dedicated gated full-attention KV
     // cache, so the old "dense only" restriction is lifted. Continuous mode still
     // has no fork. derive_capabilities() filled the rest.
-    m_caps.supports_cow_branching = kv_mgr->supports_branching();
+    // Compressed KV is the one exception: those planes are single-sequence (no
+    // per-branch stride, no CoW), so a fork would hand the child an EMPTY
+    // full-attention history -- silently wrong rather than loudly refused. The
+    // validator already rejects require_branching/max_batch_size>1 alongside
+    // compress_kv; this closes the remaining door, where a kv_mode override alone
+    // makes the cache branching-capable.
+    m_caps.supports_cow_branching =
+        kv_mgr->supports_branching() && !m_runtime.compressed_kv;
 
     // Concurrent-branch capacity for the physically-snapshotted hybrid state
     // stores (the SSM recurrent/conv pool + the gated full-attention cache).
@@ -305,12 +316,68 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
         // the full-attn chunk sweep gates one token at a time.
         d_QG.allocate(m_token_capacity * m_config.num_attention_heads * m_config.head_dim * 2);
         d_gate.allocate(m_config.num_attention_heads * m_config.head_dim);
-        d_full_k_cache.allocate(total);
-        d_full_v_cache.allocate(total);
-        // The KV cache is read at positions beyond what has been written yet
-        // (masked lanes) -- it must start zeroed, unlike the per-step scratch.
-        d_full_k_cache.zero();
-        d_full_v_cache.zero();
+
+        if (m_runtime.compressed_kv) {
+            // TurboQuant planes INSTEAD of the fp32 slabs (docs/TURBOQUANT_KV.md).
+            // Allocated from the validated plan, once, so the decode path never
+            // allocates: codes + one fp32 scale per row + the exact window, all
+            // laid out [full-layer][kv_head][pos][...] like the cache they
+            // replace. Nothing is zeroed, unlike the fp32 cache above: the decode
+            // kernel's token loop stops at `pos`, so it never reads a slot that
+            // launch_tq_kv_append has not written.
+            using blackwell::tq::CodecMode;
+            const auto k_mode = static_cast<CodecMode>(m_runtime.tq_key_bits);
+            const auto v_mode = static_cast<CodecMode>(m_runtime.tq_value_bits);
+            const int kvh = static_cast<int>(m_config.num_key_value_heads);
+            const int dh  = static_cast<int>(m_config.head_dim);
+            const int msl = static_cast<int>(arena.get_max_seq_len());
+            const size_t layers = static_cast<size_t>(m_caps.num_full_attention_layers);
+
+            m_tq_k_code_layer_stride = blackwell::tq::code_plane_words(kvh, msl, dh, k_mode);
+            m_tq_v_code_layer_stride = blackwell::tq::code_plane_words(kvh, msl, dh, v_mode);
+            m_tq_scale_layer_stride  = blackwell::tq::scale_plane_floats(kvh, msl);
+            m_tq_exact_layer_stride  = blackwell::tq::exact_plane_floats(
+                kvh, dh, m_runtime.tq_sink_tokens, m_runtime.tq_recent_tokens);
+
+            d_tq_k_codes.allocate(layers * m_tq_k_code_layer_stride);
+            d_tq_v_codes.allocate(layers * m_tq_v_code_layer_stride);
+            d_tq_k_scale.allocate(layers * m_tq_scale_layer_stride);
+            d_tq_v_scale.allocate(layers * m_tq_scale_layer_stride);
+            if (m_tq_exact_layer_stride > 0) {
+                d_tq_exact_k.allocate(layers * m_tq_exact_layer_stride);
+                d_tq_exact_v.allocate(layers * m_tq_exact_layer_stride);
+            }
+
+            // The sign vector is cache FORMAT, not scratch: generated once from
+            // the plan's pinned seed and never regenerated.
+            std::vector<uint32_t> signs(blackwell::tq::sign_mask_words(dh));
+            blackwell::tq::fill_sign_bits(signs.data(), dh, m_runtime.tq_sign_seed);
+            d_tq_signs.allocate(signs.size());
+            CUDA_CHECK_THROW(cudaMemcpy(d_tq_signs, signs.data(),
+                                        signs.size() * sizeof(uint32_t),
+                                        cudaMemcpyHostToDevice));
+
+            d_tq_Qp.allocate(static_cast<size_t>(m_config.num_attention_heads) * dh);
+            d_tq_scratch.allocate(blackwell::tq::decode_scratch_floats(
+                m_config.num_attention_heads, m_config.head_dim,
+                blackwell::KernelLimits::kAttentionSplitKMax));
+
+            const double fp32_bytes = 2.0 * kvh * dh * sizeof(float);
+            const double tq_bytes = blackwell::tq::bytes_per_token(kvh, dh, k_mode, v_mode);
+            std::cout << "[blackwell_core] TurboQuant KV: K" << m_runtime.tq_key_bits
+                      << "/V" << m_runtime.tq_value_bits << ", exact window "
+                      << m_runtime.tq_sink_tokens << "+" << m_runtime.tq_recent_tokens
+                      << " tokens, " << tq_bytes << " B/token/layer vs " << fp32_bytes
+                      << " fp32 (" << (fp32_bytes / tq_bytes) << "x) across " << layers
+                      << " full-attention layer(s)\n";
+        } else {
+            d_full_k_cache.allocate(total);
+            d_full_v_cache.allocate(total);
+            // The KV cache is read at positions beyond what has been written yet
+            // (masked lanes) -- it must start zeroed, unlike the per-step scratch.
+            d_full_k_cache.zero();
+            d_full_v_cache.zero();
+        }
     }
 }
 
@@ -527,6 +594,55 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention(int layer_idx, int pos
     return EngineStatus::Success;
 }
 
+// ----------------------------------------------------------------------------
+// TurboQuant compressed full-attention for ONE token of one layer.
+// docs/TURBOQUANT_KV.md. Three launches replace the fp32 pair:
+//   append  : FWHT -> RMS -> RTN -> scatter into this layer's code planes, and
+//             refresh the exact sink/recent window
+//   project : rotate the query into the same basis (scores are exact there,
+//             because the rotation is orthogonal)
+//   decode  : online-softmax attention over the codes, with the inverse rotation
+//             folded into its reduce epilogue
+// Everything reads ctor-sized buffers; nothing here allocates. The split factor
+// comes from the same context-length ladder the uncompressed decode path uses,
+// capped by the plan.
+// ----------------------------------------------------------------------------
+void BlackwellEngine::Impl::tq_full_attention_step(int full_ord, int pos,
+                                                   const float* d_k_row,
+                                                   const float* d_v_row,
+                                                   const float* d_q_row,
+                                                   float* d_o_row) {
+    using blackwell::tq::CodecMode;
+    const auto k_codec = blackwell::tq::codec_of(static_cast<CodecMode>(m_runtime.tq_key_bits));
+    const auto v_codec = blackwell::tq::codec_of(static_cast<CodecMode>(m_runtime.tq_value_bits));
+
+    const int Hq  = (int)m_config.num_attention_heads;
+    const int Hkv = (int)m_config.num_key_value_heads;
+    const int Dh  = (int)m_config.head_dim;
+    const int msl = (int)arena.get_max_seq_len();
+    const int sink = m_runtime.tq_sink_tokens;
+    const int recent = m_runtime.tq_recent_tokens;
+    const size_t fo = (size_t)full_ord;
+
+    uint32_t* k_codes = d_tq_k_codes + fo * m_tq_k_code_layer_stride;
+    uint32_t* v_codes = d_tq_v_codes + fo * m_tq_v_code_layer_stride;
+    float* k_scale = d_tq_k_scale + fo * m_tq_scale_layer_stride;
+    float* v_scale = d_tq_v_scale + fo * m_tq_scale_layer_stride;
+    float* ex_k = m_tq_exact_layer_stride
+                  ? static_cast<float*>(d_tq_exact_k) + fo * m_tq_exact_layer_stride : nullptr;
+    float* ex_v = m_tq_exact_layer_stride
+                  ? static_cast<float*>(d_tq_exact_v) + fo * m_tq_exact_layer_stride : nullptr;
+
+    launch_tq_kv_append(d_k_row, d_v_row, k_codes, v_codes, k_scale, v_scale, ex_k, ex_v,
+                        pos, /*num_tokens=*/1, Hkv, Dh, msl, sink, recent,
+                        k_codec, v_codec, d_tq_signs);
+    launch_tq_project(d_q_row, d_tq_Qp, 1, Hq, Dh, d_tq_signs);
+    launch_tq_full_attention_decode(
+        d_tq_Qp, k_codes, v_codes, k_scale, v_scale, ex_k, ex_v, d_o_row, d_tq_scratch,
+        blackwell::attn::select_split_k(pos + 1, m_runtime.attention_split_k_max),
+        pos, Hq, Hkv, Dh, msl, sink, recent, k_codec, v_codec, d_tq_signs);
+}
+
 // ============================================================================
 // STAGE 2c: Qwen3.5 hybrid gated FULL-attention layer (head_dim 256). Periodic
 // softmax-attention layers of the hybrid stack. The generic step_attention_* path
@@ -576,13 +692,19 @@ EngineStatus BlackwellEngine::Impl::step_full_attention(int layer_idx, int pos, 
     // independent full-attention histories (the dedicated cache is NOT the paged
     // pool, so fork() snapshots it separately; see Impl::fork).
     const int fo = m_full_layer_index[layer_idx];
-    const size_t seq_off = (size_t)seq_id * m_full_kv_seq_stride;
-    float* d_k_cache = d_full_k_cache + seq_off + (size_t)fo * m_full_kv_layer_stride;
-    float* d_v_cache = d_full_v_cache + seq_off + (size_t)fo * m_full_kv_layer_stride;
-    const int msl = (int)arena.get_max_seq_len();
-    launch_kv_append(d_K, d_V, d_k_cache, d_v_cache, pos, Hkv, Dh, msl);
-    launch_full_attention_decode(d_Q, d_k_cache, d_v_cache, d_Attn_out, pos,
-                                 Hq, Hkv, Dh, msl);
+    if (m_runtime.compressed_kv) {
+        // Compressed planes are single-sequence (the validator rejects branching
+        // with compress_kv), so there is no per-branch offset to apply here.
+        tq_full_attention_step(fo, pos, d_K, d_V, d_Q, d_Attn_out);
+    } else {
+        const size_t seq_off = (size_t)seq_id * m_full_kv_seq_stride;
+        float* d_k_cache = d_full_k_cache + seq_off + (size_t)fo * m_full_kv_layer_stride;
+        float* d_v_cache = d_full_v_cache + seq_off + (size_t)fo * m_full_kv_layer_stride;
+        const int msl = (int)arena.get_max_seq_len();
+        launch_kv_append(d_K, d_V, d_k_cache, d_v_cache, pos, Hkv, Dh, msl);
+        launch_full_attention_decode(d_Q, d_k_cache, d_v_cache, d_Attn_out, pos,
+                                     Hq, Hkv, Dh, msl);
+    }
 
     // 7. gate the context: attn_out *= sigmoid(gate), then o_proj into residual.
     launch_gate_sigmoid_mul(d_Attn_out, d_gate, (int)q_dim);
@@ -715,7 +837,8 @@ static void require_branching(const ModelCapabilities& caps, const char* op) {
             std::string("BlackwellEngine::") + op + ": the loaded model does not support "
             "CoW branching (Continuous KV mode — construct with KVCacheMode::Paged for "
             "branching; hybrid SSM models fork via physical state snapshot, but still "
-            "require Paged mode).");
+            "require Paged mode; and compressed KV (compress_kv) is single-sequence "
+            "whatever the mode — its code planes have no per-branch slice).");
 }
 
 // Clone every per-sequence state store parent owns into child. This is the single
@@ -1252,11 +1375,17 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
     dispatcher.forward(sa + "k_proj", d_X_norm, d_K,  kv_dim,    hidden, nullptr, N);
     dispatcher.forward(sa + "v_proj", d_X_norm, d_V,  kv_dim,    hidden, nullptr, N);
 
-    // Per-branch slice of the dedicated gated full-attention KV cache.
+    // Per-branch slice of the dedicated gated full-attention KV cache. Under
+    // compressed KV these stay null: the planes are single-sequence and the
+    // per-token loop below routes through tq_full_attention_step instead.
     const int fo = m_full_layer_index[layer_idx];
     const size_t seq_off = (size_t)seq_id * m_full_kv_seq_stride;
-    float* d_k_cache = d_full_k_cache + seq_off + (size_t)fo * m_full_kv_layer_stride;
-    float* d_v_cache = d_full_v_cache + seq_off + (size_t)fo * m_full_kv_layer_stride;
+    float* d_k_cache = m_runtime.compressed_kv ? nullptr
+                     : static_cast<float*>(d_full_k_cache) + seq_off
+                       + (size_t)fo * m_full_kv_layer_stride;
+    float* d_v_cache = m_runtime.compressed_kv ? nullptr
+                     : static_cast<float*>(d_full_v_cache) + seq_off
+                       + (size_t)fo * m_full_kv_layer_stride;
     const int msl = (int)arena.get_max_seq_len();
 
     // 3. per token: the position-serial stages, each identical to the decode step.
@@ -1275,8 +1404,16 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
                               Hkv, Dh, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
         launch_rope_partial_inplace(qr, pos, Hq,  Dh, rot, m_config.rope_theta, rope_scaling_from(m_config));
         launch_rope_partial_inplace(kr, pos, Hkv, Dh, rot, m_config.rope_theta, rope_scaling_from(m_config));
-        launch_kv_append(kr, vr, d_k_cache, d_v_cache, pos, Hkv, Dh, msl);
-        launch_full_attention_decode(qr, d_k_cache, d_v_cache, ar, pos, Hq, Hkv, Dh, msl);
+        // The chunk sweep is position-serial anyway (RoPE, append and attention
+        // all depend on `pos`), so the compressed path substitutes the same pair
+        // one token at a time -- which also keeps each append's exact-window ring
+        // write unaliased.
+        if (m_runtime.compressed_kv) {
+            tq_full_attention_step(fo, pos, kr, vr, qr, ar);
+        } else {
+            launch_kv_append(kr, vr, d_k_cache, d_v_cache, pos, Hkv, Dh, msl);
+            launch_full_attention_decode(qr, d_k_cache, d_v_cache, ar, pos, Hq, Hkv, Dh, msl);
+        }
         launch_gate_sigmoid_mul(ar, d_gate, (int)q_dim);
     }
 

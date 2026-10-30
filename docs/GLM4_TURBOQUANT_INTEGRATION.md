@@ -1,7 +1,14 @@
 # GLM-4-9B + TurboQuant/QJL compressed KV — reconnaissance & integration blueprint
 
 Status: **Phase 1 complete and verified end-to-end against the real checkpoint
-(2026-09-24).** Phases 2–6 (TurboQuant itself) are still a plan. Produced from an audit of
+(2026-09-24). Phase 2 (the TurboQuant primitives) and a retargeted Phase 3 landed 2026-10 —
+see [`TURBOQUANT_KV.md`](TURBOQUANT_KV.md), which supersedes §2.4–§3 below for anything
+shipped.** The retarget: the engine integration went to **Qwen3.5's dedicated gated
+full-attention path**, not to a new `IKVCacheManager` strategy, because Qwen3.5's
+full-attention layers do not go through `IKVCacheManager` at all. §3.3's `TurboQuantKVManager`
+is therefore still unbuilt — it is what a head_dim-128 model (GLM-4 included) would need, and
+every primitive it calls for now exists. Phases 4–6 (the quality harness, the fused/paged
+kernel, the codec sweep) remain a plan. Produced from an audit of
 `D:\Projects\BlackwellLLM`, `D:\Projects\qjl-lab` and
 `D:\Projects\vllm-ascend\csrc\attention\turboquant`.
 
@@ -824,7 +831,15 @@ order; Phase 3 needs both.
    re-phasing the wrong channel couples inside the rotary block; both are covered by new
    `KvEvictValidation` cases that build the cache through the interleaved append path.
 
-**Phase 2 — TurboQuant primitives (no engine wiring)**
+**Phase 2 — TurboQuant primitives (no engine wiring)** — **landed 2026-10** as
+`src/kernels/turboquant_{codec.cuh,project,cache,attention}` + `tests/common/turboquant_reference.h`
++ three `validation` suites. Deviations from the plan below, all deliberate and documented in
+[`TURBOQUANT_KV.md`](TURBOQUANT_KV.md): the codec ships 4-bit AND 2-bit Lloyd-Max widths (K4/V2
+is the shipping plan) instead of the Ascend tables; expansion `m > 1` is not implemented; the
+per-row scale is fp32, not fp16; the two-pass port was skipped in favour of a single fused
+online-softmax decode with the Ascend-style context split and the exact window folded into its
+token loop; and the inverse rotation lives in that kernel's reduce epilogue rather than a
+separate `launch_tq_unproject` call.
 
 7. `turboquant_codec.cuh` (traits, LUT, `codec_of`) + `turboquant_reference.h` +
    `test_turboquant_codec.cpp`. **Gate: the encoder is bit-exact vs the reference and hits
@@ -835,7 +850,17 @@ order; Phase 3 needs both.
     `test_turboquant_attention.cpp` against the fp64 and bitplane references.
     **Gate: `5e-3` Frobenius vs the CPU operator at every `n` in the twin's parameter set.**
 
-**Phase 3 — engine integration (Continuous, single sequence)**
+**Phase 3 — engine integration (Continuous, single sequence)** — **retargeted and landed
+2026-10** for Qwen3.5: tier-2 `compress_kv` / `kv_key_bits` / `kv_value_bits` /
+`kv_exact_sink` / `kv_exact_recent` → tier-3 `compressed_kv` / `tq_*` (+ `RuntimeOverrides`
+twins + `ModelCapabilities::supports_compressed_kv`), every refusal below implemented
+including the `recent == 0` one, the planes allocated as `Impl` `DeviceBuffer`s *instead of*
+the fp32 full-attention cache, and `Impl::tq_full_attention_step` substituted into both
+`step_full_attention` and the chunk sweep. Steps 11–13 as written (a `TurboQuantKVManager`
+behind `IKVCacheManager`, a `KVCacheMode::TurboQuant` enumerator, the
+`allocate_dynamic_pool` guard) are NOT what landed and stay open for a head_dim-128 model.
+Step 14's equivalence test exists as `tests/integration/test_qwen35_turboquant.cpp` and
+**skips — the checkpoint is not on the build machine.**
 
 11. `KVCacheMode::TurboQuant` + the tier-2/tier-3 knobs + the validator branch (including the
     `recent == 0` refusal) + `derive_capabilities`.
