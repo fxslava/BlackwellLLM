@@ -11,23 +11,42 @@
 // So this test runs the same token sequence twice -- once with the fp32 cache,
 // once with compress_kv -- and compares the two logit streams position by
 // position. No golden dumps are needed: the uncompressed run IS the reference,
-// which is also what makes the comparison immune to the known M-RoPE gap in
-// this path (both runs share it). The two engines are built SEQUENTIALLY, never
-// together: a 9B checkpoint twice over does not fit a 12 GB card.
+// so whatever this path does to positional encoding, both runs do identically
+// and it cancels (the load-time M-RoPE warning is multimodal-only anyway --
+// Qwen35Hybrid.MultiStepDecodeParity holds 0.9999 against the HF reference for
+// text). The two engines are built SEQUENTIALLY, never together: a 9B
+// checkpoint twice over does not fit a 12 GB card.
 //
 // External requirement (the test SKIPs without it):
-//   - checkpoint index, default F:/AI/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json
+//   - checkpoint index, default F:/AI/models/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json
 //     (override: env BLACKWELL_QWEN35_INDEX)
-// Token ids come from the multi-step dump when present, otherwise from a
-// deterministic synthetic ramp -- the comparison is self-referential, so the
-// token content only has to be valid, not meaningful.
+// Tokens come from the checkpoint's OWN tokenizer over a paragraph of ordinary
+// English, so the decode runs on in-distribution hidden states; a synthetic id
+// ramp is the fallback if the tokenizer cannot be built, and the test says which
+// it used. This matters for the argmax statistic: out-of-distribution states give
+// a flatter logit distribution, where top-1 and top-2 sit close enough together
+// that bf16 rounding alone reorders them.
 //
-// THRESHOLDS. The floors below are deliberately loose and are there to catch a
-// WIRING failure (a wrong plane offset, an unwritten window, codes read from the
-// previous layer -> cosine near zero or NaN), not to certify quality. The real
-// quality numbers for this configuration are measured in
-// tests/validation/test_turboquant_kv.cpp against exact attention. Tighten these
-// from the first measured run on a real checkpoint, and record it here.
+// TWO WINDOW SETTINGS are measured against the same reference:
+//   recent = 32  -- a STRESS setting: 156 of 192 keys come from codes.
+//   recent = 128 -- the SHIPPING default: 60 of 192 do.
+//
+// MEASURED 2026-10-31, Qwen3.5-9B-AWQ-4bit, x64-Release, 192 positions, real
+// tokens (the floors below sit under these with margin):
+//   recent = 32  : mean cosine 0.993326, min 0.9315 (pos 133), argmax 190/192
+//   recent = 128 : mean cosine 0.999886, min 0.9966 (pos 160), argmax 191/192
+// The MIN is a single worst position, and at recent=32 it is the predictable one:
+// where attention peaks onto a token that has left the window, the output follows
+// essentially one 2-bit-decoded value row (validation measures 0.95 for exactly
+// that case). The shipping window keeps those peaks exact, which is the whole
+// reason it is the default. The mean over positions is the stable statistic and
+// is asserted alongside it. Argmax barely moves either way -- one position in 192
+// at the default -- so the decoded TEXT is all but identical.
+//
+// For contrast, the same stress setting on a synthetic id ramp gave min cosine
+// 0.99688 but argmax only 172/192: out-of-distribution states flatten the logits,
+// so the top-2 sit close enough that bf16 rounding reorders them. Real tokens are
+// worth the tokenizer dependency.
 // ============================================================================
 #include <gtest/gtest.h>
 
@@ -47,6 +66,7 @@
 #include "blackwell/config.h"
 #include "blackwell/engine.h"
 #include "blackwell/runtime_config.h"
+#include "blackwell/tokenizer.h"
 #include "engine_impl.h"
 #include "kernels/turboquant_cache.cuh"
 
@@ -64,7 +84,13 @@ bool file_exists(const std::string& path) {
 
 std::string model_index_path() {
     return env_or("BLACKWELL_QWEN35_INDEX",
-                  "F:/AI/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json");
+                  "F:/AI/models/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json");
+}
+
+std::string model_dir() {
+    const std::string index = model_index_path();
+    const size_t slash = index.find_last_of("/\\");
+    return slash == std::string::npos ? std::string(".") : index.substr(0, slash);
 }
 
 std::string dumps_dir() {
@@ -82,20 +108,47 @@ double cosine(const std::vector<float>& a, const std::vector<float>& b) {
     return dot / std::sqrt(std::fmax(na * nb, 1e-300));
 }
 
-// Real token ids when the multi-step dump is around, otherwise a deterministic
-// ramp. Long enough that tokens actually fall OUT of the exact window: with
-// sink 4 and recent 32, position 191 reads 156 of its 192 keys from codes.
-std::vector<int> decode_tokens(int want) {
-    const std::string path = dumps_dir() + "/multistep_tokens.bin";
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (f.good()) {
-        const std::streamsize bytes = f.tellg();
-        f.seekg(0);
-        std::vector<int32_t> raw(static_cast<size_t>(bytes) / sizeof(int32_t));
-        f.read(reinterpret_cast<char*>(raw.data()), bytes);
-        if (static_cast<int>(raw.size()) >= want)
-            return std::vector<int>(raw.begin(), raw.begin() + want);
+// Ordinary prose, repeated until it covers the requested length. Content is
+// irrelevant to the comparison (which is self-referential); what matters is that
+// the ids are real BPE merges over real text, so the decode walks hidden states
+// the model was trained on.
+const char* kSampleText =
+    "The compressed key-value cache stores each attention vector as a rotated, "
+    "scaled and rounded sequence of codes. A Hadamard transform spreads the "
+    "energy of the vector across all of its coordinates, which makes every "
+    "coordinate behave like a sample from a normal distribution. The quantizer "
+    "is then designed once, offline, for that distribution, and the same table "
+    "serves every head of every layer. Decoding reverses the scale and looks up "
+    "one level per code; the rotation is undone once, at the end of attention. ";
+
+std::string sample_text(size_t min_chars) {
+    std::string text;
+    while (text.size() < min_chars) text += kSampleText;
+    return text;
+}
+
+// `want` token ids, and what they are. Long enough that tokens actually fall OUT
+// of the exact window: with sink 4 and recent 32, position 191 reads 156 of its
+// 192 keys from codes.
+std::vector<int> decode_tokens(int want, std::string* source, size_t vocab_size) {
+    try {
+        const std::unique_ptr<blackwell::ITokenizer> tok =
+            blackwell::TokenizerFactory::create(model_dir());
+        // ~6 chars per token is a safe over-estimate for English BPE.
+        std::vector<int> ids = tok->encode(sample_text(static_cast<size_t>(want) * 6),
+                                           /*add_special_tokens=*/false);
+        bool in_range = ids.size() >= static_cast<size_t>(want);
+        for (int i = 0; in_range && i < want; ++i)
+            in_range = ids[static_cast<size_t>(i)] >= 0
+                       && static_cast<size_t>(ids[static_cast<size_t>(i)]) < vocab_size;
+        if (in_range) {
+            *source = "tokenizer over sample prose";
+            return std::vector<int>(ids.begin(), ids.begin() + want);
+        }
+    } catch (const std::exception&) {
+        // Fall through to the ramp; the test reports which source it used.
     }
+    *source = "synthetic id ramp (tokenizer unavailable)";
     std::vector<int> t(static_cast<size_t>(want));
     for (int i = 0; i < want; ++i) t[static_cast<size_t>(i)] = 1000 + (i * 7) % 4096;
     return t;
@@ -151,41 +204,66 @@ TEST(Qwen35TurboQuant, CompressedKvMatchesUncompressedDecode) {
         GTEST_SKIP() << "checkpoint absent: " << model_index_path();
 
     constexpr int kSteps = 192;
-    const std::vector<int> tokens = decode_tokens(kSteps);
+    std::string token_source;
+    const std::vector<int> tokens = decode_tokens(kSteps, &token_source, 248320u);
+    std::cout << "[qwen3.5-turboquant] tokens: " << token_source << "\n";
 
     // Reference: the fp32 cache this path has always used.
     std::string skip;
     const auto plain = run_sweep(tokens, blackwell::RuntimeOverrides{}, &skip);
     if (plain.empty()) GTEST_SKIP() << skip;
 
-    // Compressed: K4/V2 with a deliberately SHORT exact window, so most of the
-    // context is actually read from codes at these sequence lengths. The default
-    // 128-token window would leave only 60 compressed keys at pos 191.
-    blackwell::RuntimeOverrides tq;
-    tq.compress_kv = true;
-    tq.tq_recent_tokens = 32;
-    const auto compressed = run_sweep(tokens, tq, &skip);
-    if (compressed.empty()) GTEST_SKIP() << skip;
+    // recent = 32 is the stress setting (156 of 192 keys read from codes);
+    // recent = 128 is the shipping default (60 of 192).
+    struct Case {
+        int recent;
+        double min_floor;    // worst single position
+        double mean_floor;   // the stable statistic
+        int argmax_floor;
+        const char* label;
+    };
+    const Case cases[] = {
+        {32,  0.90, 0.99,  180, "recent=32 (stress)"},
+        {128, 0.99, 0.998, 185, "recent=128 (shipping default)"},
+    };
 
-    ASSERT_EQ(plain.size(), compressed.size());
+    for (const Case& cs : cases) {
+        SCOPED_TRACE(cs.label);
+        blackwell::RuntimeOverrides tq;
+        tq.compress_kv = true;
+        tq.tq_recent_tokens = cs.recent;
+        const auto compressed = run_sweep(tokens, tq, &skip);
+        if (compressed.empty()) GTEST_SKIP() << skip;
+        ASSERT_EQ(plain.size(), compressed.size());
 
-    double min_cos = 1.0;
-    int argmax_matches = 0, finite_rows = 0;
-    for (size_t i = 0; i < plain.size(); ++i) {
-        const double cos = cosine(plain[i], compressed[i]);
-        if (std::isfinite(cos)) ++finite_rows;
-        min_cos = std::min(min_cos, cos);
-        if (argmax(plain[i]) == argmax(compressed[i])) ++argmax_matches;
+        double min_cos = 1.0, sum_cos = 0.0;
+        int argmax_matches = 0, finite_rows = 0, worst_pos = -1;
+        for (size_t i = 0; i < plain.size(); ++i) {
+            const double cos = cosine(plain[i], compressed[i]);
+            if (std::isfinite(cos)) ++finite_rows;
+            if (cos < min_cos) { min_cos = cos; worst_pos = static_cast<int>(i); }
+            sum_cos += cos;
+            if (argmax(plain[i]) == argmax(compressed[i])) ++argmax_matches;
+        }
+        const int n = static_cast<int>(plain.size());
+        const double mean_cos = sum_cos / n;
+        std::cout << "[qwen3.5-turboquant] " << cs.label << ": " << n
+                  << " positions, mean cosine " << mean_cos << ", min " << min_cos
+                  << " (at pos " << worst_pos << "), argmax matches "
+                  << argmax_matches << "/" << n << "\n";
+
+        EXPECT_EQ(finite_rows, n) << "non-finite logits mean the compressed planes "
+                                     "were read before they were written";
+        // The mean is the regression detector; the min only has to stay off the
+        // floor, since one position whose attention peaks outside the window
+        // legitimately costs the 2-bit value plane's own fidelity.
+        EXPECT_GT(mean_cos, cs.mean_floor);
+        EXPECT_GT(min_cos, cs.min_floor)
+            << "a cosine collapse means the compressed path is not reading the cache it wrote";
+        // Argmax is the weaker check: a near-tied top-2 flips on bf16 rounding
+        // alone, so a handful of disagreements is expected and a collapse is not.
+        EXPECT_GE(argmax_matches, cs.argmax_floor);
     }
-    const int n = static_cast<int>(plain.size());
-    std::cout << "[qwen3.5-turboquant] " << n << " positions: min cosine " << min_cos
-              << ", argmax matches " << argmax_matches << "/" << n << "\n";
-
-    EXPECT_EQ(finite_rows, n) << "non-finite logits mean the compressed planes "
-                                 "were read before they were written";
-    EXPECT_GT(min_cos, 0.90) << "a cosine collapse at any position means the "
-                                "compressed path is not reading the cache it wrote";
-    EXPECT_GE(argmax_matches, n * 7 / 10);
 }
 
 }  // namespace

@@ -1,5 +1,5 @@
 """Golden-dump generator for the Qwen3.5 hybrid checkpoint
-(F:/AI/Qwen3.5-9B-AWQ-4bit, arch ``Qwen3_5ForConditionalGeneration``).
+(F:/AI/models/Qwen3.5-9B-AWQ-4bit, arch ``Qwen3_5ForConditionalGeneration``).
 
 Produces the raw little-endian FP32 reference tensors consumed by
 ``tests/integration/test_qwen3_5_hybrid_integration.cpp`` (single-token DECODE
@@ -53,7 +53,7 @@ Usage
 -----
     python scripts/generate_qwen35_dumps.py
     python scripts/generate_qwen35_dumps.py --token-id 0 --device cuda
-    python scripts/generate_qwen35_dumps.py --model-dir F:/AI/Qwen3.5-9B-AWQ-4bit \
+    python scripts/generate_qwen35_dumps.py --model-dir F:/AI/models/Qwen3.5-9B-AWQ-4bit \
         --out-dir tests/integration/golden_dumps/qwen3.5_hybrid
 """
 
@@ -68,7 +68,7 @@ import torch
 # repo root (parent of scripts/), NOT the CWD, so the dumps always land where
 # the C++ integration test reads them.
 DEFAULT_MODEL_DIR = os.path.join(
-    os.environ.get("BLACKWELL_MODELS_DIR", "F:/AI"), "Qwen3.5-9B-AWQ-4bit")
+    os.environ.get("BLACKWELL_MODELS_DIR", "F:/AI/models"), "Qwen3.5-9B-AWQ-4bit")
 DEFAULT_OUT_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "tests", "integration", "golden_dumps", "qwen3.5_hybrid",

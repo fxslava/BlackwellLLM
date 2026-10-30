@@ -1,7 +1,9 @@
 # TurboQuant compressed KV — format spec and engine integration
 
-Status: **kernels, codec and engine wiring landed (2026-10); verified end-to-end against CPU
-references, NOT yet against a Qwen3.5 checkpoint** (none on the build machine — see §8).
+Status: **landed and verified end to end (2026-10-31)** — against CPU/fp64 references in the
+`validation` suite, and on the real `Qwen3.5-9B-AWQ-4bit` checkpoint, where the shipping
+configuration tracks the uncompressed fp32 cache at mean logit cosine **0.999886** over 192
+decode positions with **191/192** top-1 tokens identical (§5.1).
 
 A 4-bit/2-bit KV cache for the Qwen3.5 hybrid's gated full-attention layers. The pipeline is
 **FWHT → Lloyd-Max → RTN**: rotate each K/V row by a fixed random-sign Hadamard transform,
@@ -182,6 +184,29 @@ against 0.9386 without a window (`TurboQuantKv.ExactWindowCarriesRecentlyFocused
 That is why `build_and_validate_runtime` **refuses** `kv_exact_recent = 0` unless the caller
 reaches past tier 2 to `RuntimeOverrides::tq_recent_tokens = 0` deliberately.
 
+### 5.1 On real weights
+
+`Qwen3.5-9B-AWQ-4bit`, x64-Release, 192 decode positions over real tokenizer output, each
+compressed run compared against the **uncompressed fp32 run of the same sequence**
+(`Qwen35TurboQuant.CompressedKvMatchesUncompressedDecode`):
+
+| exact window | keys read from codes | mean cosine | worst position | top-1 identical |
+|---|---|---|---|---|
+| `recent = 32` (stress) | 156 of 192 | 0.993326 | 0.931495 | 190/192 |
+| `recent = 128` (**default**) | 60 of 192 | **0.999886** | **0.996572** | **191/192** |
+
+The worst position at `recent = 32` is the §5 mechanism caught in the wild: where attention
+peaks onto a token that has already left the window, the output follows essentially one
+2-bit-decoded value row, and the synthetic measurement for that case (0.95) bounds it. The
+shipping window keeps those peaks exact, which is precisely why it is the default. Note what
+barely moves either way: the decoded **text**. One top-1 token in 192 differs at the default.
+
+Token source matters for the argmax statistic and the test says which it used. The same stress
+setting driven by a synthetic id ramp instead of real tokens reported a *better* min cosine
+(0.99688) but a *worse* 172/192 argmax — out-of-distribution hidden states flatten the logit
+distribution, so the top-2 sit close enough that bf16 rounding alone reorders them. That is a
+property of the probe, not of the cache.
+
 ## 6. Engine integration
 
 ### Where it sits
@@ -272,13 +297,13 @@ warp-uniform, so the window needs no separate pass. Output is truncated to bf16,
 
 ## 8. What is NOT done
 
-1. **No verification against a real checkpoint.** `F:/AI/Qwen3.5-9B-AWQ-4bit` is not on this
-   machine, so the engine wiring has never run on real weights.
-   `tests/integration/test_qwen35_turboquant.cpp` is written and skips: it decodes the same
-   token sequence with and without compression and compares the two logit streams
-   position-by-position (self-referential, no golden dumps needed). Its floors are deliberately
-   loose — they catch a wiring failure, not a quality regression. **Run it first, then tighten
-   them from the measurement and record the numbers here.**
+1. **~~No verification against a real checkpoint.~~** Done 2026-10-31 (§5.1): the checkpoint
+   lives at `F:/AI/models/Qwen3.5-9B-AWQ-4bit` (the defaults were pointing one directory too
+   high) and `tests/integration/test_qwen35_turboquant.cpp` now runs, with floors set from the
+   measurement rather than guessed. What it does NOT cover: a long context (it runs 192
+   positions in a 512-token plan, so the sink/recent window dominates at the default setting),
+   prompt prefill through `step_full_attention_chunk` (the sweep is pure single-token decode),
+   and any quality judgement against generated text rather than logits.
 2. **Expansion `m > 1` is absent** (§1). The bits-vs-accuracy dial between 2 and 4 bits is the
    V width, not an expansion.
 3. **No paging, no CoW, no serialisation.** The planes are single-sequence device memory. They
@@ -298,10 +323,17 @@ warp-uniform, so the window needs no separate pass. Output is truncated to bf16,
    start.
 7. **The `IKVCacheManager` strategy** the GLM-4 blueprint specified (`TurboQuantKVManager`) is
    not built. It is what a head_dim-128 model would need, and all its primitives now exist.
-8. **Qwen3.5's own RoPE gap is unrelated but still open**: that path applies vanilla 1D
-   `rotate_half` where the config asks for interleaved M-RoPE, so positions >= 1 are not
-   faithful to the reference regardless of compression (warned at config load). The integration
-   test above is immune to it only because both of its runs share it.
+8. **Qwen3.5's M-RoPE gap is narrower than it looks.** The config asks for interleaved M-RoPE
+   (`mrope_interleaved: true`, `mrope_section: [11, 11, 10]`, `partial_rotary_factor 0.25` →
+   `rotary_dim 64`) and the engine applies vanilla 1D `rotate_half`, which it warns about at
+   load. For **text-only** input those are the same operator: M-RoPE gives all three sections
+   the same position id, so every frequency pair gets `pos * theta^(-2j/d)` whichever axis it
+   belongs to, and which axis that is stops mattering. Measurement agrees —
+   `Qwen35Hybrid.MultiStepDecodeParity` holds min cosine 0.999924 with 16/16 argmax against the
+   HF reference. The gap is real only once image or video tokens give the axes *different*
+   position ids. (An earlier revision of this file claimed positions >= 1 were unfaithful for
+   all input; that was wrong, and it came from reading the inline comment at `engine.cpp`
+   instead of the dumps.)
 
 ## 9. Tests
 
@@ -311,11 +343,11 @@ warp-uniform, so the window needs no separate pass. Output is truncated to bf16,
 | `validation` | `tests/validation/test_turboquant_projection.cpp` | GPU — FWHT vs dense fp64, exact inverse, inner-product preservation, incoherence |
 | `validation` | `tests/validation/test_turboquant_kv.cpp` | GPU — the store is the format (bit-exact codes), batched == per-token append, decode vs the fp64 operator, split-K equivalence, per-layer planes do not alias, the quality table above |
 | `validation` | `tests/validation/test_runtime_config.cpp` | nothing — every validator refusal in §6 |
-| `integration` | `tests/integration/test_qwen35_turboquant.cpp` | the Qwen3.5 checkpoint (skips without it) |
+| `integration` | `tests/integration/test_qwen35_turboquant.cpp` | the Qwen3.5 checkpoint at `F:/AI/models/Qwen3.5-9B-AWQ-4bit`, or `BLACKWELL_QWEN35_INDEX` (skips without it) |
 | — | `scripts/turboquant_design_codebook.py --check` | the shipped tables still match a fresh design |
 
 ```bat
 ctest --preset validation                 :: or -release for anything timed
-ctest --preset integration                :: skips the Qwen3.5 case without the checkpoint
+ctest --preset integration-release        :: ~95 s for the TurboQuant case (two 8.4 GB loads)
 python scripts/turboquant_design_codebook.py --check
 ```

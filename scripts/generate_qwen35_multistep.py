@@ -25,7 +25,7 @@ import torch
 # repo root (parent of scripts/), NOT the CWD -- same convention as the
 # single-step generator, and the SAME golden_dumps dir.
 DEFAULT_MODEL_DIR = os.path.join(
-    os.environ.get("BLACKWELL_MODELS_DIR", "F:/AI"), "Qwen3.5-9B-AWQ-4bit")
+    os.environ.get("BLACKWELL_MODELS_DIR", "F:/AI/models"), "Qwen3.5-9B-AWQ-4bit")
 DEFAULT_OUT_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "tests", "integration", "golden_dumps", "qwen3.5_hybrid",

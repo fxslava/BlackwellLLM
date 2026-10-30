@@ -12,7 +12,7 @@
 // just drop the dumps in the directory below and the parity test goes green.
 //
 // External requirements (the parity test SKIPs if either is missing):
-//   - checkpoint index, default F:/AI/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json
+//   - checkpoint index, default F:/AI/models/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json
 //     (override: env BLACKWELL_QWEN35_INDEX)
 //   - golden dumps dir, default <repo>/tests/integration/golden_dumps/qwen3.5_hybrid
 //     (override: env BLACKWELL_QWEN35_DUMPS_DIR)
@@ -58,7 +58,7 @@ std::string env_or(const char* name, const std::string& fallback) {
 }
 std::string model_index_path() {
     return env_or("BLACKWELL_QWEN35_INDEX",
-                  "F:/AI/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json");
+                  "F:/AI/models/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json");
 }
 std::string dumps_dir() {
     return env_or("BLACKWELL_QWEN35_DUMPS_DIR",
