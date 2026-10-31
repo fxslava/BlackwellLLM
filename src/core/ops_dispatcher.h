@@ -33,10 +33,10 @@ public:
     //                    [num_tokens, out_features]
     // num_tokens       - number of activation rows. 1 (default) keeps the exact,
     //                    latency-critical batch=1 GEMV paths. > 1 (batched prefill /
-    //                    true batch mode) routes the unquantized BF16 path to the
-    //                    Tensor-Core batched GEMM; quantized paths fall back to a
-    //                    per-row GEMV sweep (bit-identical to batch=1) since no
-    //                    batched quantized kernel exists yet.
+    //                    true batch mode) routes BF16, AWQ, FP8 and symmetric
+    //                    int4 to their Tensor-Core batched GEMMs; E8W5 alone
+    //                    falls back to a per-row GEMV sweep (bit-identical to
+    //                    batch=1), because its pack cannot feed an MMA fragment.
     void forward(const std::string& base_name,
                  const float* d_in,
                  float* d_out,

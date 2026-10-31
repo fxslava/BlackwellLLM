@@ -39,8 +39,8 @@ LinearDispatcher::~LinearDispatcher() {
 //     memory + wmma pipeline setup). num_tokens == 1 is this path's fast case.
 //   num_tokens >= batched_gemm_threshold -> the Tensor-Core batched GEMM (BF16
 //     / AWQ int4 / FP8 E4M3), whose throughput wins once the chunk is wide.
-// COMPRESSED_TENSORS_INT4 has no batched kernel yet and always sweeps. The
-// batch=1 GEMV kernels themselves are UNCHANGED regardless of the route.
+// E8W5_LATTICE has no batched kernel and always sweeps (structural; see below).
+// The batch=1 GEMV kernels themselves are UNCHANGED regardless of the route.
 // ============================================================================
 void LinearDispatcher::forward(const std::string& base_name,
                                const float* d_in,
@@ -104,14 +104,36 @@ void LinearDispatcher::forward(const std::string& base_name,
         return;
     }
 
-    case QuantStrategy::COMPRESSED_TENSORS_INT4:
+    case QuantStrategy::COMPRESSED_TENSORS_INT4: {
+        // Symmetric int4 pack-quantized: dequantize each weight tile ONCE into
+        // shared memory and contract it against the whole token tile on Tensor
+        // Cores, instead of re-reading every weight byte once per token. The
+        // N-major pack means the B tile is staged along K per output row rather
+        // than AWQ's K-major way round; see sym_int4_linear.cuh.
+        const auto* packed = static_cast<const int32_t*>(
+            m_arena.get_weight_ptr(base_name + ".weight_packed"));
+        const auto* scales = static_cast<const __nv_bfloat16*>(
+            m_arena.get_weight_ptr(base_name + ".weight_scale"));
+        if (residual)
+            launch_batched_sym_int4_gemm_residual(
+                packed, scales, d_in, d_residual_accum, static_cast<int>(out_features),
+                static_cast<int>(in_features), m_config.quant_group_size,
+                static_cast<int>(num_tokens));
+        else
+            launch_batched_sym_int4_gemm(
+                packed, scales, d_in, d_out, static_cast<int>(out_features),
+                static_cast<int>(in_features), m_config.quant_group_size,
+                static_cast<int>(num_tokens));
+        return;
+    }
+
     case QuantStrategy::E8W5_LATTICE:
     default:
-        // No batched symmetric-int4 or E8W5 kernel yet — sweep the rows even above the
-        // crossover. For E8W5 the obstruction is structural, not just unwritten: an MMA
-        // fragment hands one lane 4 k-values per k16 tile while an E8 block needs all 8 of
-        // its coordinates in one lane to recover u_7's parity bit, so a batched kernel needs
-        // the MMA-permuted pack (spec section 9.2) that the converter does not yet emit.
+        // No batched E8W5 kernel — sweep the rows even above the crossover. Here the
+        // obstruction is structural, not just unwritten: an MMA fragment hands one lane
+        // 4 k-values per k16 tile while an E8 block needs all 8 of its coordinates in one
+        // lane to recover u_7's parity bit, so a batched kernel needs the MMA-permuted
+        // pack (spec section 9.2) that the converter does not yet emit.
         sweep_rows(base_name, d_in, d_out, out_features, in_features,
                    d_residual_accum, num_tokens);
         return;

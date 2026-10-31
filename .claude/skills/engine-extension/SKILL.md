@@ -140,14 +140,15 @@ gained a `num_tokens` param and routes on `RuntimeConfig::batched_gemm_threshold
 low-latency per-row GEMV sweep, at/above it the batched Tensor-Core GEMM. All
 three weight formats have batched GEMM kernels now (`batched_bf16_gemm`,
 `launch_batched_awq_gemm`, `launch_batched_fp8_gemm`, all TF32-accumulate);
-only `COMPRESSED_TENSORS_INT4` still sweeps — and after the warp-per-row GEMV fix
-(`docs/PERF_QWEN35_HYBRID.md`, 2026-10-31) a batched int4 GEMM is the single
-largest remaining prefill win on Qwen3.5-9B, worth ~3-4x on top of it: the int4
-projections are still 84.8% of prefill because each weight is read once per
-token per tile. `launch_batched_awq_gemm` is the structure to copy and symmetric
-int4 is strictly simpler (no zero-point, no nibble permutation); unlike E8W5
-there is NO structural obstruction. The batch=1 GEMV kernels are
-UNCHANGED. When extending: gate batching by capability (`requires_ssm_subsystem`
+`COMPRESSED_TENSORS_INT4` joined them in 2026-10 (`launch_batched_sym_int4_gemm`,
+TF32 like the rest), so **E8W5 is now the only format that still sweeps** — and
+there the obstruction is structural, not unwritten (see the comment in
+`ops_dispatcher.cpp`). Worked example of adding one, including the two things
+that are NOT obvious from the AWQ kernel: `docs/PERF_QWEN35_HYBRID.md` (P4).
+Briefly — BLOCK_M must cover a whole prefill tile or the weight is still re-read
+per M-tile, and the N-major `[M][K/8]` pack stages the B tile along K per output
+row, the opposite way round from AWQ's K-major `[K][M/8]`. The batch=1 GEMV
+kernels are UNCHANGED. When extending: gate batching by capability (`requires_ssm_subsystem`
 rejects `max_batch_size > 1` and never batches — recurrent state has no rewind,
 section 5), keep new batched kernels numerically equal to the GEMV run per row
 (the `*MatchesSingleTokenLoop` / `BatchedAgreesWithGemvRowByRow` parity tests),

@@ -1,23 +1,30 @@
 # Where Qwen3.5-9B's inference time goes
 
 Per-phase attribution of prefill and decode for `F:/AI/models/Qwen3.5-9B-AWQ-4bit` on this
-engine, and a ranked set of optimization candidates. **Candidate P1 has landed**
-(2026-10-31); P2–P6 are open and ranked in §6.
+engine, and a ranked set of optimization candidates. **Candidates P1 and P4 have landed**
+(2026-10-31); P2, P3, P5 and P6 are open and ranked in §6.
 
-**Headline.** 97.6% of prefill and 93.2% of decode was one kernel:
+**Headline.** Two independent defects, both in how this format's weights reach the
+Tensor Cores. First, 97.6% of prefill and 93.2% of decode was one kernel:
 `sym_int4_gemv_kernel` (`src/kernels/sym_int4_linear.cu`). It assigned **one thread per
 output row**, so a projection launched 1024–12288 threads on a 48-SM GPU and each thread
 serialized 512–1536 dependent word loads. Every other weight format in the repo (bf16, AWQ,
 E8W5) uses one *warp* per row. Changing that mapping — one `.cu` file, no format change, no
 new dependency — measured **6.4x on prefill and 5.5x on decode end to end**, and is ~10x
 *more* numerically accurate than what it replaced. Nothing else on the list is within an
-order of magnitude of it.
+order of magnitude of it. Second, with that fixed, prefill was still re-reading every
+weight byte once per token: a batched Tensor-Core GEMM that dequantizes each weight tile
+once per 64-token chunk took prefill a further **3.9x**, to 4.92 ms/token.
 
-| Qwen3.5-9B, ctx 2048, RTX 5070 | before | after | |
-|---|---|---|---|
-| prefill | 123.6 ms/token | **19.2 ms/token** | 6.4x |
-| decode | 128.6 ms/token | **23.3 ms/token** | 5.5x |
-| decode vs. its 9.5 ms roofline | 13.5x off | **2.5x off** | |
+| Qwen3.5-9B, ctx 2048, RTX 5070 | start | after P1 | after P1+P4 | total |
+|---|---|---|---|---|
+| prefill | 123.6 ms/token | 19.2 | **4.92 ms/token** | **25.1x** |
+| decode | 128.6 ms/token | 23.3 | **21.6 ms/token** | **6.0x** |
+| decode vs. its 9.5 ms roofline | 13.5x off | 2.5x off | **2.3x off** | |
+
+P4 is a prefill-only change (decode runs at `num_tokens == 1`, below the batched-GEMM
+crossover, on the untouched GEMV); the small decode movement between the two columns is
+run-to-run drift, not an effect of P4.
 
 The linear-attention (Gated DeltaNet) layers, which the investigation was pointed at first
 because they are 24 of the 32, are **2.0% of prefill**. They only become interesting after
@@ -138,11 +145,36 @@ launch counts; only the GEMV mapping changed. This is the table the §6 ranking 
 | `pf fa.o_proj` | 74.1 | 0.37 | 1.9% |
 | INT4 projections, subtotal | 3395.7 | 17.13 | 84.8% |
 
-The int4 projections are still 84.8% of prefill — which is why **P4 (batched Tensor-Core int4
-GEMM) is the largest remaining prefill candidate**, now that each weight is no longer being
-read 64x per tile *slowly* but still 64x per tile. The absolute cost of the SSM and
-attention work did not move (1.42 vs 1.35, 1.08 vs 1.08, 0.55 vs 0.53 ms/token — the small
-differences are run-to-run); only their share did.
+The int4 projections were still 84.8% of prefill at this point — each weight no longer read
+64x per tile *slowly*, but still 64x per tile. That is what P4 then removed. The absolute
+cost of the SSM and attention work did not move (1.42 vs 1.35, 1.08 vs 1.08, 0.55 vs 0.53
+ms/token — the small differences are run-to-run); only their share did.
+
+### The same prefill after P4 landed
+
+966.1 ms accounted over the same 198-token prompt = **4.88 ms/token** (engine-reported
+`prefill_ms` 973.8 mean of 3 runs = 4.92 ms/token). Same regions, same launch counts.
+
+| phase | total ms | ms/token | share |
+|---|---|---|---|
+| `pf la.delta_rule` | 247.4 | 1.25 | **25.6%** |
+| `pf la.token_loop` | 193.6 | 0.98 | **20.0%** |
+| `pf mlp.gate_up` | 144.9 | 0.73 | 15.0% |
+| `pf mlp.swiglu_down` | 125.0 | 0.63 | 12.9% |
+| `pf fa.token_loop` | 102.0 | 0.52 | **10.6%** |
+| `pf la.in_proj_qkv_z` | 74.0 | 0.37 | 7.7% |
+| `pf la.out_proj` | 32.0 | 0.16 | 3.3% |
+| `pf fa.qkv_proj` | 31.2 | 0.16 | 3.2% |
+| `pf fa.o_proj` | 10.4 | 0.05 | 1.1% |
+| INT4 projections, subtotal | 292.5 | 1.48 | 30.3% |
+| norms + param casts | 4.6 | 0.02 | 0.5% |
+
+**The attribution has inverted.** The INT4 projections are down from 97.6% to 30.3%, and the
+Gated DeltaNet recurrence — 1.1% of prefill when this investigation started, and the thing
+it was originally pointed at — is now the single largest phase at 25.6%. The two per-token
+sweep loops together are another 30.6%. Those are P3 and P6, and they are now where prefill
+time actually is. Note that none of these three got slower: `la.delta_rule` is 1.25 ms/token
+against 1.35 at the start. Only the denominator changed.
 
 ## 4. Measured attribution — decode
 
@@ -284,7 +316,9 @@ decode over at least ~16 tokens on this machine.
 ## 6. Ranked candidates
 
 Expected wins are stated against the baseline unless noted. "Measured" means a number in
-this document; "reasoned" means it follows from one.
+this document; "reasoned" means it follows from one. P1 and P4 have landed; **after them the
+open candidates re-rank to P3 (25.6% of prefill), P6 (30.6%), P2, P5** — the shares in each
+entry below are against the post-P4 profile in §3.
 
 ### P1 — Warp-per-row mapping for the INT4 GEMV · **LANDED 2026-10-31** · measured 6.4x prefill / 5.5x decode
 
@@ -324,7 +358,7 @@ instruction issue on the nibble unpack (shift/and/sub/`I2F` per element).
   `x` path". **Do this before writing any more variants** — four were written blind and none
   helped.
 
-### P3 — De-duplicate `q·kᵀ` in the chunked delta-rule kernel · reasoned, large on that kernel; **now 7.0% of prefill, was 1.1% before P1** · cost: 1–2 days
+### P3 — De-duplicate `q·kᵀ` in the chunked delta-rule kernel · **now the TOP open candidate: 25.6% of prefill** (was 1.1% before P1) · cost: 1–2 days
 
 `gated_delta_chunked_prefill_kernel` (`src/kernels/ssm_kernels.cu`) recomputes the inner
 product `q_t·k_s` from **global memory** inside its output loop, once for every value channel
@@ -354,28 +388,42 @@ more blocks once the loads are fixed.
   `pf la.delta_rule` with the Gram tile. Parity gate is `Qwen35Hybrid.LinearLayer0Parity`
   (recurrent-state cosine, currently 0.99999) and `BatchedPrefillMatchesSequential`.
 
-### P4 — Batched Tensor-Core INT4 GEMM for prefill · reasoned; **the largest remaining prefill win, ~3–4x** · cost: 1–2 weeks
+### P4 — Batched Tensor-Core INT4 GEMM for prefill · **LANDED 2026-10-31** · measured 3.9x further on prefill
 
-This was the brief's lead and it is still worth doing, but it is **fourth**, not first, and
-for a different reason than supposed. At batch=1 it does nothing; at prefill tile 64 it would
-read each weight once per tile instead of 64 times, taking the weight term from ~3.90
-GB/token toward ~0.06 GB/token. Prefill's int4 projections are now ~13.2 ms/token out of
-18.8 (§3, re-measured after P1), so the ceiling on this candidate is roughly a further
-**3–4x on prefill**. It does nothing for decode.
+`launch_batched_sym_int4_gemm` in `src/kernels/sym_int4_linear.cu`, routed by
+`LinearDispatcher::forward` at/above `RuntimeConfig::batched_gemm_threshold` (default 16),
+so decode at `num_tokens == 1` still takes the untouched GEMV. Prefill
+19.2 → **4.92 ms/token**; the kernel alone is **7.9x** over the (already 6.4x faster) GEMV
+sweep on the Qwen3.5 shapes, 2.8x–11.6x depending on projection width.
 
-`WEIGHT_ONLY_PACKED` already has `launch_batched_awq_gemm` with the shared-memory
-unpack+dequant+`wmma` structure to copy, and symmetric int4 is strictly simpler than AWQ
-(no zero-point, no `{0,2,4,6,1,3,5,7}` nibble permutation). Unlike E8W5 there is **no
-structural obstruction**: the comment in `ops_dispatcher.cpp` explaining why E8W5 cannot be
-batched (an E8 block needs all 8 coordinates in one lane for `u_7`'s parity bit) does not
-apply to a plain nibble pack. The dispatcher already routes on
-`RuntimeConfig::batched_gemm_threshold`, so this is additive: a new `case` arm, nothing to
-rewire.
+Blocking, and why: BLOCK_M = 64 covers a whole prefill tile, so each weight byte is
+dequantized **once per chunk** instead of once per token — that is the entire win.
+BLOCK_N = 64 then sets how often the activation tile is re-read: A traffic is
+(N/BLOCK_N)·M·K, so a 12288x4096 projection re-reads its 1 MB activation tile 192 times
+(~192 MB, L2-resident) against 28 MB of weight from DRAM. The two are within ~2x, which is
+the balance point; a narrower BLOCK_N would make the activation re-reads dominate.
 
-- To confirm: nothing to measure first — the win is arithmetic (bytes re-read per tile).
-  P1 has landed, so this is now the top open prefill candidate.
+Unlike AWQ this format packs **N-major** (`weight_packed[M][K/8]`: one int32 is 8 consecutive
+*inputs* of one output row), so the B tile is staged by walking each output row's words along
+K. AWQ's K-major mapping, where one word carries 8 *outputs*, has no analogue — this is the
+one structural difference from `awq_gemm_batched_kernel`; the wmma half is the same. Section
+1.2 of `docs/E8W5_BLACKWELLLLM_INTEGRATION.md` records the same split for the GEMV shapes.
 
-### P5 — Flash-decode the 256-wide gated attention · reasoned; **now ~5% of decode at ctx 2048**, was 1.1% before P1 · cost: 3–5 days
+**Precision.** The dequantized weight is *exact* in TF32: a nibble is an integer in [-8,7]
+(≤4 mantissa bits) times a BF16 scale (8 bits), needing at most 11, and TF32 holds 11. The
+activation is not — FP32→TF32 costs ~2^-12 per element, measured 2.1e-04 relative Frobenius
+against FP64 where the GEMV itself is 1.1e-07. A hi/lo activation split
+(`kSplitActivations`, one line) was built and measured: it cuts the error to 3.7e-05 but
+costs 1.6x throughput, and the end-to-end gate barely notices either way —
+`BatchedPrefillMatchesSequential`'s inter-path `max|dlogit|` goes from 0.458% to 0.507% of
+the logit range. So the default is off, and the switch is left in place with both numbers
+recorded next to it.
+
+Open on this candidate: the kernel runs at ~15% of TF32 peak and ~6% of DRAM peak, so it is
+bound by its staging path, not the Tensor Cores — there is a lot left here, but prefill time
+has moved elsewhere (see the post-P4 table in §3), so P3 and P6 come first.
+
+### P5 — Flash-decode the 256-wide gated attention · reasoned; **now 5.6% of decode at ctx 2048**, was 1.1% before P1 · cost: 3–5 days
 
 `full_attention_decode_kernel` (`src/kernels/full_attention.cu`) is one block per query head
 — 16 blocks on 48 SMs — with a block-wide reduction and **three `__syncthreads()` per
@@ -389,12 +437,12 @@ linearly in context, so it matters at ctx 32k and not at ctx 2k — **the rankin
 ctx ~2048 and would change at long context.** Measuring it at ctx 16k/32k before committing
 is the obvious next step and was not done here.
 
-### P6 — Collapse the per-token launch storms in chunked prefill · reasoned; **now ~8% of prefill**, was ~1.3% before P1 · cost: 2–4 days
+### P6 — Collapse the per-token launch storms in chunked prefill · **now 30.6% of prefill across the two loops** (was ~1.3% before P1) · cost: 2–4 days
 
 `step_linear_attention_chunk` runs a per-token loop issuing ~8 kernels + 4 `cudaMemcpyAsync`
 D2D per token (18,432 launches per 64-token chunk across 24 layers);
-`step_full_attention_chunk` issues ~7 per token. Measured: `pf la.token_loop` 1.08 ms/token
-and `pf fa.token_loop` 0.53 ms/token, on data as small as 32–4096 floats — these are
+`step_full_attention_chunk` issues ~7 per token. Measured: `pf la.token_loop` 0.98 ms/token
+and `pf fa.token_loop` 0.52 ms/token, on data as small as 32–4096 floats — these are
 launch-bound, not compute-bound. The conv1d ring and the RoPE/append/attend chain are
 genuinely position-serial, but the `in_proj_a`/`in_proj_b` GEMVs and the `split_norm` are
 not, and the four D2D copies are pure scatter that a batched kernel writing token-major
@@ -406,7 +454,7 @@ directly would remove.
 
 ### Not pursued
 
-- **`lm_head` in bf16 (2.03 GB/token, now ~14% of decode, was 3.6% before P1).** It already
+- **`lm_head` in bf16 (2.03 GB/token, now 15.8% of decode, was 3.6% before P1).** It already
   runs at the measured streaming ceiling, so the only win is reading fewer bytes —
   quantizing it, or a top-k/sampled softmax. That is a quality decision, not a performance
   bug, and out of scope here.
@@ -419,7 +467,9 @@ directly would remove.
 
 | path | what |
 |---|---|
-| `src/kernels/sym_int4_linear.cu` | **P1.** One warp per output row, templated on whether `group_size` is word-aligned. No thread-per-row path remains. |
+| `src/kernels/sym_int4_linear.cu` | **P1 + P4.** One warp per output row for the GEMV (templated on whether `group_size` is word-aligned; no thread-per-row path remains), plus `sym_int4_gemm_batched_kernel`, the TF32 batched GEMM with the `kSplitActivations` precision switch. |
+| `src/core/ops_dispatcher.cpp` / `.h` | `COMPRESSED_TENSORS_INT4` routes to the batched GEMM at/above `batched_gemm_threshold`; E8W5 is now the only format that still sweeps. |
+| `tests/validation/test_sym_int4_linear.cpp` | **new, 8 tests.** This format had no CTest coverage at all before (its only test was in `tests/standalone/`, which CTest does not run): GEMV and batched GEMM vs an FP64 reference on the real shapes, every group size including one that splits an int32 word, ragged token/output/reduction edges, `BatchedAgreesWithGemvRowByRow`, and the residual-accumulate contract. |
 | `tests/integration/test_qwen3_5_hybrid_integration.cpp` | `BatchedPrefillMatchesSequential`: exact-argmax assertion replaced by cosine + normalized `max|dlogit|` + reciprocal top-5 membership, and it now prints the top-2 margin. |
 | `src/core/phase_profiler.h` | Header-only CUDA-event phase profiler, `BLACKWELL_PROFILE=1`. Contracts in the header: flat non-overlapping regions, no sync until report, single-threaded, zero cost when off. |
 | `src/core/engine.cpp` | `PROF_SCOPE` regions in `step_linear_attention`, `step_full_attention`, the three `step_mlp_*`, `step_final_ops`, `step_linear_attention_chunk`, `step_full_attention_chunk` and `run_chunk_hybrid`'s MLP; one `report()` call each in `prefill_status` and `forward_status`. |
@@ -427,7 +477,8 @@ directly would remove.
 | `research/perf/accuracy_int4_gemv.cu` | Relative RMS error vs an FP64 reference on random data. |
 | `research/perf/build.bat`, `build_release.bat` | `vcvars64` + CUDA-include wrappers (standalone nvcc / Release preset). |
 | `research/perf/make_serve_input.py` | Writes a `--serve` stdin script, so the engine can be driven with no Python in the profiled process tree. |
-| `research/perf/profile_*.txt` | Raw captured profiles. `profile_legacy_paged.txt` is the pre-P1 baseline every "before" number here comes from; `profile_landed_16.txt` is the post-P1 run. |
+| `research/perf/bench_batched_int4.cu` | Batched GEMM vs the GEMV sweep and an FP64 reference. `#include`s the production kernel, so there is no second copy of it. Built with `build_inc.bat` (adds `-I src`). |
+| `research/perf/profile_*.txt` | Raw captured profiles. `profile_legacy_paged.txt` is the pre-P1 baseline every "before" number comes from; `profile_landed_16.txt` is post-P1; `profile_p4_16.txt` is post-P4. |
 
 Reproduce the phase attribution:
 
@@ -466,3 +517,13 @@ cd research/perf && cmd /c "build.bat bench_int4_gemv" && ./bench_int4_gemv.exe
   `full_attention_decode_kernel`'s serial-over-context loop dominates.
 - **P2's actual limiter.** Four variants narrowed it by elimination; identifying it needs the
   `ncu --set full` pass named in P2. Do not write a fifth variant before that profile.
+- **The batched GEMM's own ceiling.** It runs at ~15% of TF32 peak and ~6% of DRAM peak, so
+  it is staging-bound and there is plenty left — but prefill time has moved to P3/P6, so
+  measuring those first is the right order.
+- **Unrelated snag worth fixing:** `cmake/Dependencies.cmake` fetches miniaudio with
+  `GIT_TAG master` + `GIT_SHALLOW TRUE`. Upstream `master` has moved, so any CMake
+  re-configure now fails in miniaudio's git-update step ("could not apply 9634bed") until
+  `-DFETCHCONTENT_FULLY_DISCONNECTED=ON` is set on the build tree. Every other dependency
+  here is pinned to a tag or SHA, as CLAUDE.md says they are; this one is not. Pinning it to
+  `0.11.25` (what is checked out) would fix it, and is deliberately NOT done here because it
+  is a shared dependency unrelated to this work.

@@ -43,7 +43,7 @@ matching the engine's dominant convention; AWQ is the outlier.
 **1.3 Dispatch is a single strategy switch.** `ModelConfig::quant_strategy` selects the
 backend in `forward_row` (batch=1) and `forward` (batched). `forward()` routes
 `num_tokens < batched_gemm_threshold` (default 16) to a per-row GEMV sweep and above it to a
-Tensor-Core GEMM; `COMPRESSED_TENSORS_INT4` has no batched kernel and always sweeps.
+Tensor-Core GEMM; `COMPRESSED_TENSORS_INT4` gained one in 2026-10 (`launch_batched_sym_int4_gemm`); E8W5 alone still sweeps.
 
 *Consequence:* adding a format is one enum value plus two switch cases, and there is
 precedent for shipping a GEMV-only strategy.
@@ -295,8 +295,10 @@ kernel sums, i.e. ~2.6 s of the run. End-to-end tok/s was not isolated from load
 
 ## 5. Batched / prefill path: why it sweeps rows
 
-`num_tokens >= batched_gemm_threshold` falls through to the per-row GEMV sweep, sharing
-`COMPRESSED_TENSORS_INT4`'s precedent. For E8W5 the obstruction is **structural, not merely
+`num_tokens >= batched_gemm_threshold` falls through to the per-row GEMV sweep. E8W5 is now
+the only format that does: `COMPRESSED_TENSORS_INT4` was the other one and gained a batched
+Tensor-Core GEMM in 2026-10 (`docs/PERF_QWEN35_HYBRID.md` §P4), so the precedent this section
+once leaned on is gone. For E8W5 the obstruction is **structural, not merely
 unwritten**: an `mma.sync.aligned.m16n8k16` B-fragment hands one lane four k values per k16
 tile, while an E8 block needs all eight of its coordinates in one lane to recover u_7's parity
 bit. A batched kernel therefore requires the MMA-permuted pack of spec §9.2 — which is measured
