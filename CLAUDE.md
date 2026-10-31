@@ -130,11 +130,11 @@ reference dumps the integration suite compares against: skill `golden-dumps`.
   debiased and values are not), the measured quality table, the config tiers, and the list of
   what is deliberately NOT done (paging, CoW, hibernation, RoPE-aware eviction).
 - `docs/PERF_QWEN35_HYBRID.md` — per-phase attribution of Qwen3.5-9B's prefill and decode
-  (what `BLACKWELL_PROFILE=1` reports, and the measured roofline), the two INT4 fixes that
-  took prefill **25.1x** and decode **6.0x** (warp-per-row GEMV, then a batched Tensor-Core
-  GEMM), and the ranked register of what is left — after them the Gated DeltaNet recurrence
-  and the chunk loops' per-token launches are the top candidates, not the GEMMs. Read before
-  any performance work on this engine.
+  (what `BLACKWELL_PROFILE=1` reports, and the measured roofline), the three fixes that took
+  prefill **31.2x** and decode **~5.9x** (warp-per-row INT4 GEMV, a batched Tensor-Core INT4
+  GEMM, then de-duplicating the delta-rule kernel's Gram matrices), and the ranked register
+  of what is left — the chunk loops' per-token launch storms are now the top candidate at
+  37.8% of prefill, not any GEMM. Read before any performance work on this engine.
 - `docs/E8W5_FORMAT_SPEC.md` + `docs/E8W5_BLACKWELLLLM_INTEGRATION.md` — the 5-bit
   companded-E8 lattice weight format (dual bit-plane, 64-entry per-tensor codebook,
   G=128 scales) and its engine wiring: `QuantStrategy::E8W5_LATTICE`,

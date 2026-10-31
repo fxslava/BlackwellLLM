@@ -1,3 +1,6 @@
 serve_*.txt
 *.exp
 *.lib
+before.bin
+after.bin
+*.bin

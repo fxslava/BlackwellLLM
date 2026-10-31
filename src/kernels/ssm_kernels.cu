@@ -182,7 +182,20 @@ __global__ void gated_delta_chunked_prefill_kernel(const float* __restrict__ k,
 
     __shared__ float s_ld[kDeltaChunk];       // per-token log-decay ℓ (then cumsum)
     __shared__ float s_beta[kDeltaChunk];
+    __shared__ float s_b[kDeltaChunk];        // exp(ℓ_t)
+    __shared__ float s_dC[kDeltaChunk];       // exp(ℓ_{cur−1} − ℓ_s), the chunk-end decay
     __shared__ float s_M[kDeltaChunk * kDeltaChunk];   // (I + Ã), unit lower-tri
+    __shared__ float s_QK[kDeltaChunk * kDeltaChunk];  // exp(ℓ_t−ℓ_s)(q_t·k_s), lower-tri
+
+    // Every one of these tiles exists because the quantity is a function of
+    // (t, s) ALONE, while the stages that consume it are indexed by (t, s, d) or
+    // (i, d, s) over the Dv=128 value channels. Recomputing them there -- which
+    // is what this kernel did until 2026-10 -- repeats each q_t·k_s dot, and its
+    // 2*Dk global loads, 128 times. The outputs stage alone dropped from ~35.1M
+    // to ~1.8M MAC per head per chunk, and the state carry from 1.05M __expf
+    // calls to 64. Profiles: docs/PERF_QWEN35_HYBRID.md (candidate P3).
+    // Shared cost is 33 KB/block, free here: the launch is one block per value
+    // head (32 of them), so a block never shares an SM regardless.
 
     // Persistent per-head state lives in h_out (seeded from h_prev, carried, and
     // finally IS the chunk-C state). Seed once (h_prev==h_out => self-copy).
@@ -208,19 +221,32 @@ __global__ void gated_delta_chunked_prefill_kernel(const float* __restrict__ k,
         }
         __syncthreads();
 
-        // -- unit lower-tri system Ã[t,s] = β_t exp(ℓ_t−ℓ_s)(k_t·k_s) for s<t.
+        // -- the per-token decays, hoisted out of the (t,d) and (i,d,s) loops below.
+        for (int t = tx; t < cur; t += NT) {
+            s_b[t]  = __expf(s_ld[t]);
+            s_dC[t] = __expf(s_ld[cur - 1] - s_ld[t]);   // ℓ is a cumsum of ≤0, so ≤ 1
+        }
+
+        // -- the two Gram tiles, built together so each k_s row is read once for
+        //    both: Ã[t,s] = β_t exp(ℓ_t−ℓ_s)(k_t·k_s) (unit lower-triangular, the
+        //    forward-substitution system) and QK[t,s] = exp(ℓ_t−ℓ_s)(q_t·k_s)
+        //    (the outputs stage's cross term, decay already folded in).
         for (int p = tx; p < cur * cur; p += NT) {
             const int t = p / cur, s = p % cur;
-            float m;
-            if (s > t)       m = 0.f;
-            else if (s == t) m = 1.f;
-            else {
-                float dot = 0.f;
-                for (int i = 0; i < Dk; ++i)
-                    dot += k[gd_idxKD(base + t, h, i, H, Dk)] * k[gd_idxKD(base + s, h, i, H, Dk)];
-                m = s_beta[t] * __expf(s_ld[t] - s_ld[s]) * dot;
+            if (s > t) {
+                s_M[t * C + s]  = 0.f;
+                s_QK[t * C + s] = 0.f;
+                continue;
             }
-            s_M[t * C + s] = m;
+            float kk = 0.f, qk = 0.f;
+            for (int i = 0; i < Dk; ++i) {
+                const float ks = k[gd_idxKD(base + s, h, i, H, Dk)];
+                kk += k[gd_idxKD(base + t, h, i, H, Dk)] * ks;
+                qk += q[gd_idxKD(base + t, h, i, H, Dk)] * ks;
+            }
+            const float decay = __expf(s_ld[t] - s_ld[s]);
+            s_QK[t * C + s] = decay * qk;
+            s_M [t * C + s] = (s == t) ? 1.0f : s_beta[t] * decay * kk;
         }
         __syncthreads();
 
@@ -231,7 +257,7 @@ __global__ void gated_delta_chunked_prefill_kernel(const float* __restrict__ k,
             for (int i = 0; i < Dk; ++i)
                 kS += k[gd_idxKD(base + t, h, i, H, Dk)] * S[gd_idxS(i, d, Dv)];
             const float vt = v[gd_idxVD(base + t, h, d, H, Dv)];
-            U[(size_t)t * Dv + d] = s_beta[t] * (vt - __expf(s_ld[t]) * kS);
+            U[(size_t)t * Dv + d] = s_beta[t] * (vt - s_b[t] * kS);
         }
         __syncthreads();
 
@@ -252,23 +278,19 @@ __global__ void gated_delta_chunked_prefill_kernel(const float* __restrict__ k,
             for (int i = 0; i < Dk; ++i)
                 qS += q[gd_idxKD(base + t, h, i, H, Dk)] * S[gd_idxS(i, d, Dv)];
             float cross = 0.f;
-            for (int s = 0; s <= t; ++s) {
-                float qk = 0.f;
-                for (int i = 0; i < Dk; ++i)
-                    qk += q[gd_idxKD(base + t, h, i, H, Dk)] * k[gd_idxKD(base + s, h, i, H, Dk)];
-                cross += __expf(s_ld[t] - s_ld[s]) * qk * U[(size_t)s * Dv + d];
-            }
-            o_out[gd_idxVD(base + t, h, d, H, Dv)] = __expf(s_ld[t]) * qS + cross;
+            for (int s = 0; s <= t; ++s)
+                cross += s_QK[t * C + s] * U[(size_t)s * Dv + d];
+            o_out[gd_idxVD(base + t, h, d, H, Dv)] = s_b[t] * qS + cross;
         }
         __syncthreads();                           // outputs consumed S_0 before overwrite
 
         // -- state carry: S_C = exp(ℓ_{cur-1}) S_0 + Σ_s exp(ℓ_{cur-1}−ℓ_s) k_s ũ_s^T
-        const float bC = __expf(s_ld[cur - 1]);
+        const float bC = s_b[cur - 1];
         for (int p = tx; p < Dk * Dv; p += NT) {
             const int i = p / Dv, d = p % Dv;
             float ku = 0.f;
             for (int s = 0; s < cur; ++s)
-                ku += __expf(s_ld[cur - 1] - s_ld[s]) * k[gd_idxKD(base + s, h, i, H, Dk)]
+                ku += s_dC[s] * k[gd_idxKD(base + s, h, i, H, Dk)]
                           * U[(size_t)s * Dv + d];
             S[gd_idxS(i, d, Dv)] = bC * S[gd_idxS(i, d, Dv)] + ku;
         }
