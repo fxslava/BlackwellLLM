@@ -458,10 +458,13 @@ projections come *second* now, and not through their staging: a nine-variant swe
 2026-11-01 measured every cheap staging and occupancy lever on them and the best is 1.04x
 (P7 item 2 — take it, it is six lines and bitwise, but it is not a lead). That kernel is
 **latency-bound, not throughput-bound**: 72% of its cycles have no eligible warp with 3.5 of
-12 warp slots filled, and halving its L1 traffic moved nothing. Past that it is two things
-only, both untried and neither cheap — **software-pipelined staging** (the one lever that
-attacks latency) and **the instruction itself**, which is a precision decision because the
-dequantized weight is currently exact in TF32. Decode: the GEMV's remaining gap to bandwidth
+12 warp slots filled, and halving its L1 traffic moved nothing. Software-pipelined staging,
+the one lever that attacked latency rather than throughput, was then **tried and loses
+13-29%**: every way of building it spends the registers or shared memory that hold the kernel
+to 5 blocks/SM. So that kernel is measured out at the kernel level, and the only item left on
+it is **INT8 tensor ops in quantized space** — a precision decision, because the dequantized
+weight is currently exact in TF32, and the only direction that buys occupancy instead of
+selling it. Decode: the GEMV's remaining gap to bandwidth
 (P2), unchanged, and take the `ncu --set full` pass first. P5 is still last at this context
 length and still would not be at 32k.
 
@@ -849,23 +852,62 @@ T = 128 is ~1.15x over today on the MLP shapes. Worth an experiment, but it wide
 chunk buffer in `Impl` and changes the delta-rule and attention chunk work too, so it is not
 a GEMM decision and nothing here settles it.
 
-**What is left with real headroom, and it is only two things.** Both are untried:
+#### Software-pipelined staging · **TRIED 2026-11-01, loses 13–29%**
 
-- **Double-buffered / software-pipelined staging**, so the staging of step `k0+1` overlaps the
-  MMA of step `k0` instead of alternating behind a `__syncthreads()`. This is the textbook
-  answer to `No Eligible` at low occupancy, it attacks latency rather than any pipe's
-  throughput, and it is the one lever every measurement above points at. It needs either
-  `cuda::pipeline`/`memcpy_async` or a hand-rolled two-arena ping-pong, and it costs shared
-  memory — which this kernel is already short of, so it likely has to be combined with
-  dropping the A staging tile (`load_matrix_sync` can read global directly).
-- **The instruction itself.** 12.4 TFLOP/s at 76% pipe utilization means ~16 TFLOP/s is all
-  `wmma` 16x16x8 TF32 with FP32 accumulate will give on this consumer part. BF16 inputs or
-  INT8 tensor ops in quantized space (the way `awq_gemv_kernel` already accumulates) have a
-  much higher rate, but the dequantized INT4 weight is currently *exact* in TF32 by
-  construction (P4's PRECISION note), so that is a numerics decision and has to be argued
-  against the golden dumps, not taken for free.
+The sweep above left exactly one lever standing — overlap the staging of step `k0+1` with the
+MMA of step `k0` instead of alternating behind a `__syncthreads()` — because it is the only
+one that attacks latency rather than some pipe's throughput, and the kernel is latency-bound.
+It was built three ways and all three lose. Best of two interleaved repeats, us:
 
-Everything else on this kernel is measured out. Do not spend another day on staging layout.
+| variant | 12288x4096 | 4096x4096 | 4096x12288 | regs/thread | static shared | theoretical occupancy | FP64 rel error |
+|---|---|---|---|---|---|---|---|
+| padded (the sweep's winner) | **518.3** | **199.3** | **525.0** | 96 | 17.92 KB | **41.67%** | 2.08e-04 |
+| A straight from global, no pipeline | 531.5 | 210.8 | 570.1 | — | ~9.5 KB | — | 4.28e-04 |
+| full pipeline (global A + double-buffered B + 1 barrier + prefetch registers) | 642.1 | 233.7 | 616.2 | **128** | **24.58 KB** | **33.33%** | 4.28e-04 |
+| double-buffered B only, no prefetch registers | 628.4 | 209.6 | 627.4 | — | 24 KB | — | *incorrect as written* |
+
+**Why it loses, and it is the same reason three times: every way of pipelining spends the
+exact resource that sets occupancy, and occupancy is already the binding constraint.** The
+full pipeline takes registers from 96 to 128 (the prefetch slots: 2 words plus 2x8 scales per
+thread) and shared from 17.92 to 24.58 KB (the second B buffer), which drops theoretical
+occupancy from 41.67% to **33.33%** — 5 resident blocks to 4. On a kernel whose problem *is*
+too few resident warps, buying fewer stalls per warp with fewer warps is self-defeating.
+
+**The enabler backfired too.** Dropping the A staging tile was supposed to pay for the second
+B buffer (`load_matrix_sync` can read global directly, and warp `w` needs exactly its own 16
+rows, so there is no duplicated traffic). But it does not remove the traffic, it moves it from
+shared to L1: **L1/TEX throughput goes 39.15% → 69.56%**, straight back to where the unpadded
+baseline sat, because 16 rows at a 16 KB stride is a worse access pattern from global than
+from shared. On its own, without any pipelining, it is already neutral-to-negative.
+
+**And it costs accuracy, which corrected a belief about the kernel.** Loading fp32 from global
+into a `precision::tf32` fragment **truncates**; `wmma::__float_to_tf32` rounds. The FP64
+relative error doubles exactly, 2.08e-04 → 4.28e-04. So the pre-round on the way into shared
+is a genuine no-op for **B** — a nibble times a bf16 scale is exact in TF32, as P4's PRECISION
+note says — but it is *not* a no-op for **A**, where it is worth a factor of two. Staging the
+activation through shared is therefore a numerics choice as well as a performance one, which
+the kernel's comment did not say and now should.
+
+The register-free double-buffer (fourth row) is listed for completeness and is **incorrect as
+written**: staging step `k0+1` clobbers the single A tile the current MMA is still reading, so
+A would have to be double-buffered too — 32 KB, 3 blocks/SM. It was not finished because the
+shared-memory arithmetic settles it before correctness does, and because it is already slower
+than the padded kernel at 24 KB.
+
+**So the batched GEMM is measured out at the kernel level.** Nine variants plus three
+pipelines: one wins, by 1.04x. Everything that could plausibly help costs registers or shared
+memory, and this kernel converts either into lost warps faster than it converts them into
+saved cycles. Do not spend another day on its staging layout or its tile shape.
+
+**The one structural direction left** is the instruction and the data path, and it is
+attractive for a reason the sweep makes precise: 12.4 TFLOP/s at ~76% pipe utilization means
+~16 TFLOP/s is all `wmma` 16x16x8 TF32 with FP32 accumulate gives on this consumer part, and
+**INT8 tensor ops in quantized space** (the way `awq_gemv_kernel` already accumulates) would
+attack the binding constraint from the right side rather than spending it — an int8 staged
+tile is a quarter the shared memory of an fp32 one, so it buys occupancy instead of selling
+it. That is a numerics decision, since the dequantized INT4 weight is currently *exact* in
+TF32 by construction, and it has to be argued against the golden dumps. It is also the only
+remaining item on this kernel that is not already measured and rejected.
 
 #### P7 item 1 — Split-K · **LANDED 2026-10-31** · measured 1.29x on prefill
 
@@ -1057,12 +1099,20 @@ cd research/perf && cmd /c "build.bat bench_int4_gemv" && ./bench_int4_gemv.exe
   document fell into twice:** 76% pipe utilization was read as "everything else is worth at
   most 1/0.76", and that is wrong. It is a throughput figure, not a latency budget — the
   2026-11-01 sweep removed half the kernel's L1 traffic and the duration did not move at all.
-- **Software-pipelined staging for the batched GEMM.** The only untried lever the 2026-11-01
-  sweep left standing, and the one every measurement in it points at: stage step `k0+1` while
-  the MMA of step `k0` runs, instead of alternating behind a `__syncthreads()`. Needs
-  `cuda::pipeline`/`memcpy_async` or a hand-rolled two-arena ping-pong, and it costs shared
-  memory the kernel does not have spare — so it probably has to be combined with dropping the
-  A staging tile (`load_matrix_sync` can read global directly). Not attempted.
+- ~~**Software-pipelined staging for the batched GEMM.**~~ **TRIED 2026-11-01 and it loses
+  13–29%** — see P7's "Software-pipelined staging" subsection. Three builds, all slower, all
+  for the same reason: pipelining spends registers or shared memory, and those are exactly
+  what hold this kernel to 5 blocks/SM. The full pipeline goes 96 → 128 registers and
+  17.92 → 24.58 KB shared, which is theoretical occupancy 41.67% → 33.33%. Dropping the A
+  staging tile to pay for it moves traffic from shared to L1 (L1/TEX 39% → 70%) and doubles
+  the activation's tf32 error, because a global fragment load truncates where
+  `__float_to_tf32` rounds.
+- **INT8 tensor ops in quantized space for the batched GEMM.** The only item left on that
+  kernel that is not measured and rejected, and the only one that attacks its binding
+  constraint from the right side: an int8 staged tile is a quarter the shared memory of an
+  fp32 one, so it *buys* occupancy rather than selling it. `awq_gemv_kernel` already
+  accumulates this way. A numerics decision — the dequantized INT4 weight is currently exact
+  in TF32 — so it needs arguing against the golden dumps. Not attempted.
 - **A shape-dependent tile for the small projections.** `fa.k/v_proj` (1024x4096) is 1.39x
   faster with `kBN` 32 and 1.28x with 8 warps per block, while both lose on every wide shape.
   That wants the tile picked from the shape the way split-K already picks its factor, which
