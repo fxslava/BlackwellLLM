@@ -1,0 +1,71 @@
+{
+  "config": {
+    "model": "F:/AI/models/Qwen3.5-9B-AWQ-4bit",
+    "exe": "D:\\Projects\\BlackwellLLM\\out\\build\\x64-Release\\src\\apps\\Release\\blackwell_llm.exe",
+    "ctx": 2048,
+    "max_input_tokens": 1000,
+    "limit": 2,
+    "tasks": [
+      "trec",
+      "multifieldqa_en"
+    ],
+    "gpu_layers": null,
+    "kv_mode": "paged",
+    "prefill": "fast",
+    "compress_kv": "off",
+    "timeout_scale": 5.0,
+    "sampling": "greedy (temperature=0)"
+  },
+  "engine": {
+    "weights_gb": 8.44564,
+    "kv_dynamic_mb": 518.0,
+    "restarts": 0
+  },
+  "vram": {
+    "baseline_mb": 619,
+    "peak_total_mb": 11825,
+    "peak_over_baseline_mb": 11206,
+    "n_samples": 494
+  },
+  "wall_clock_s": 512.5,
+  "tasks": {
+    "trec": {
+      "n": 2,
+      "failures": 0,
+      "metric": "classification",
+      "score": 100.0,
+      "score_stderr": 0.0,
+      "secondary": {},
+      "prompt_tokens_mean": 1000.0,
+      "prompt_tokens_max": 1000,
+      "truncated_frac": 1.0,
+      "stop_reasons": {
+        "limit": 2
+      },
+      "prefill_ms_mean": 121677.6,
+      "prefill_ms_per_token": 121.68,
+      "decode_ms_per_token": 130.04,
+      "wall_s_mean": 130.0
+    },
+    "multifieldqa_en": {
+      "n": 2,
+      "failures": 0,
+      "metric": "qa_f1",
+      "score": 23.61,
+      "score_stderr": 1.39,
+      "secondary": {
+        "rouge_l": 23.61
+      },
+      "prompt_tokens_mean": 1025.0,
+      "prompt_tokens_max": 1025,
+      "truncated_frac": 1.0,
+      "stop_reasons": {
+        "eos": 2
+      },
+      "prefill_ms_mean": 124278.1,
+      "prefill_ms_per_token": 121.25,
+      "decode_ms_per_token": 127.62,
+      "wall_s_mean": 126.1
+    }
+  }
+}

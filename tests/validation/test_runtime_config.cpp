@@ -4,6 +4,7 @@
 // isolation, so the branching veto / head_dim cap / context bound stay pinned.
 // ============================================================================
 #include <gtest/gtest.h>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -53,6 +54,33 @@ ModelConfig gated_dense_model(size_t head_dim = 256) {
     m.attn_output_gate = true;
     return m;
 }
+
+// Sets BLACKWELL_COMPRESS_KV for one test and restores the previous value, so
+// the order tests run in cannot leak a setting between them.
+class ScopedCompressKvEnv {
+public:
+    explicit ScopedCompressKvEnv(const char* value) {
+        if (const char* prev = std::getenv(kName)) {
+            had_ = true;
+            prev_ = prev;
+        }
+        set(value);
+    }
+    ~ScopedCompressKvEnv() { set(had_ ? prev_.c_str() : nullptr); }
+
+    ScopedCompressKvEnv(const ScopedCompressKvEnv&) = delete;
+    ScopedCompressKvEnv& operator=(const ScopedCompressKvEnv&) = delete;
+
+private:
+    static constexpr const char* kName = "BLACKWELL_COMPRESS_KV";
+    static void set(const char* v) {
+        // _putenv_s with "" removes the variable on Windows, which is exactly the
+        // "was never set" state the engine's getenv check distinguishes.
+        _putenv_s(kName, v ? v : "");
+    }
+    bool had_ = false;
+    std::string prev_;
+};
 
 // A request for the shipping compressed plan.
 InferenceConfig compressed_request(size_t ctx = 2048) {
@@ -746,4 +774,82 @@ TEST(RuntimeConfig, CompressedKvOverridesWinOverTheRequest) {
     EXPECT_EQ(rt.tq_sink_tokens, 8);
     EXPECT_EQ(rt.tq_recent_tokens, 64);
     EXPECT_EQ(rt.tq_sign_seed, 0xABCDu);
+}
+
+// The env override exists so a benchmark harness can A/B the compressed cache on
+// an unmodified binary (BLACKWELL_ENGINE_DESC is ABI-frozen, so blackwell_llm has
+// no flag for it). Same shape as BLACKWELL_GPU_LAYERS, and the same precedence:
+// explicit RuntimeOverrides win, then the environment, then the tier-2 request.
+TEST(RuntimeConfig, CompressedKvEnvOverrideTurnsItOn) {
+    const auto m = hybrid_model();
+    const auto caps = derive_capabilities(m);
+    InferenceConfig req;                       // compress_kv NOT set in tier 2
+    req.max_context_length = 2048;
+
+    {
+        const ScopedCompressKvEnv env("1");
+        const auto rt = build_and_validate_runtime(m, caps, req);
+        EXPECT_TRUE(rt.compressed_kv);
+        EXPECT_EQ(rt.tq_key_bits, 4);          // plan defaults survive
+        EXPECT_EQ(rt.tq_value_bits, 2);
+    }
+    // ... and the variable is gone again, so the next plan is uncompressed.
+    EXPECT_FALSE(build_and_validate_runtime(m, caps, req).compressed_kv);
+}
+
+TEST(RuntimeConfig, CompressedKvEnvCarriesCodeWidths) {
+    const auto m = hybrid_model();
+    InferenceConfig req;
+    req.max_context_length = 2048;
+
+    const ScopedCompressKvEnv env("4/4");
+    const auto rt = build_and_validate_runtime(m, derive_capabilities(m), req);
+    EXPECT_TRUE(rt.compressed_kv);
+    EXPECT_EQ(rt.tq_key_bits, 4);
+    EXPECT_EQ(rt.tq_value_bits, 4);
+}
+
+// "0" is an explicit OFF that beats a tier-2 request for compression -- the
+// harness needs a way to force the baseline arm without editing the caller.
+TEST(RuntimeConfig, CompressedKvEnvCanForceItOff) {
+    const auto m = hybrid_model();
+    const ScopedCompressKvEnv env("0");
+    const auto rt = build_and_validate_runtime(m, derive_capabilities(m), compressed_request());
+    EXPECT_FALSE(rt.compressed_kv);
+}
+
+// An explicit RuntimeOverride is the more specific seam and wins over the
+// environment, in both directions.
+TEST(RuntimeConfig, CompressedKvOverrideBeatsTheEnv) {
+    const auto m = hybrid_model();
+    const auto caps = derive_capabilities(m);
+    InferenceConfig req;
+    req.max_context_length = 2048;
+
+    const ScopedCompressKvEnv env("4/2");
+    RuntimeOverrides off;
+    off.compress_kv = false;
+    EXPECT_FALSE(build_and_validate_runtime(m, caps, req, off).compressed_kv);
+
+    RuntimeOverrides widths;
+    widths.tq_value_bits = 4;                  // override one field, env supplies the rest
+    const auto rt = build_and_validate_runtime(m, caps, req, widths);
+    EXPECT_TRUE(rt.compressed_kv);
+    EXPECT_EQ(rt.tq_key_bits, 4);              // from the env
+    EXPECT_EQ(rt.tq_value_bits, 4);            // from the override
+}
+
+// A mistyped benchmark knob must not silently produce an uncompressed run that
+// looks like a compressed result.
+TEST(RuntimeConfig, CompressedKvEnvRejectsGarbage) {
+    const auto m = hybrid_model();
+    const auto caps = derive_capabilities(m);
+    InferenceConfig req;
+    req.max_context_length = 2048;
+
+    for (const char* bad : {"yes", "4/", "/2", "4/2/1", "4 2", "true", "-1"}) {
+        const ScopedCompressKvEnv env(bad);
+        EXPECT_THROW(build_and_validate_runtime(m, caps, req), std::invalid_argument)
+            << "value \"" << bad << "\" should have been rejected";
+    }
 }

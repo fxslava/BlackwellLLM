@@ -207,9 +207,14 @@ class ServeClient:
     """
 
     def __init__(self, exe: Path, model: str, ctx: int, gpu_layers: int | None,
-                 log_path: Path, kv_mode: str = "paged", prefill: str = "fast"):
+                 log_path: Path, kv_mode: str = "paged", prefill: str = "fast",
+                 compress_kv: str = "off"):
         self.exe, self.model, self.ctx, self.gpu_layers = exe, model, ctx, gpu_layers
         self.kv_mode, self.prefill = kv_mode, prefill
+        # Passed through the ENVIRONMENT, not a flag: BLACKWELL_ENGINE_DESC is
+        # ABI-frozen, so the engine reads BLACKWELL_COMPRESS_KV the same way it
+        # reads BLACKWELL_GPU_LAYERS. See docs/TURBOQUANT_KV.md §6.
+        self.compress_kv = compress_kv
         self.log = open(log_path, "a", encoding="utf-8")
         self.proc: subprocess.Popen[bytes] | None = None
         self.lines: queue.Queue[str | None] = queue.Queue()
@@ -224,10 +229,16 @@ class ServeClient:
                "--kv-mode", self.kv_mode, "--prefill", self.prefill]
         if self.gpu_layers is not None:
             cmd += ["--gpu-layers", str(self.gpu_layers)]
-        self.log.write(f"\n=== spawn {time.strftime('%H:%M:%S')}: {' '.join(cmd)}\n")
+        env = dict(os.environ)
+        if self.compress_kv != "off":
+            env["BLACKWELL_COMPRESS_KV"] = self.compress_kv
+        else:
+            env.pop("BLACKWELL_COMPRESS_KV", None)   # an inherited one would silently apply
+        self.log.write(f"\n=== spawn {time.strftime('%H:%M:%S')}: {' '.join(cmd)}"
+                       f"  [BLACKWELL_COMPRESS_KV={env.get('BLACKWELL_COMPRESS_KV', '')}]\n")
         self.log.flush()
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, bufsize=0)
+                                     stderr=subprocess.STDOUT, bufsize=0, env=env)
         threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
 
         t0 = time.time()
@@ -508,7 +519,8 @@ def run(args: argparse.Namespace) -> int:
     vram = VramSampler()
     vram.start()
     client = ServeClient(Path(args.exe), args.model, args.ctx, args.gpu_layers,
-                         out_dir / "engine.log", args.kv_mode, args.prefill)
+                         out_dir / "engine.log", args.kv_mode, args.prefill,
+                         args.compress_kv)
     client.start()
 
     runs = {t: TaskRun(t) for t in tasks}
@@ -518,9 +530,15 @@ def run(args: argparse.Namespace) -> int:
         for task in tasks:
             spec = TASKS[task]
             task_budget = min(budget, args.ctx - spec.max_gen - 64)
-            timeout = (60.0 + 3.0 * estimate_prefill_seconds(task_budget, args.kv_mode,
-                                                             args.prefill)
-                       + 0.5 * spec.max_gen)
+            # PREFILL_COST is measured on GLM-4-9B E8W5 and is the only cost model
+            # here, so a slower checkpoint under-budgets its own requests and the
+            # harness kills a healthy engine mid-prompt. Qwen3.5-9B hybrid needs
+            # roughly 4x (its SSM layers and the unoptimized gated full-attention
+            # path both cost more per token), hence --timeout-scale.
+            timeout = args.timeout_scale * (
+                60.0 + 3.0 * estimate_prefill_seconds(task_budget, args.kv_mode,
+                                                      args.prefill)
+                + 0.5 * spec.max_gen)
             print(f"\n=== {task}: {len(samples[task])} samples, max_gen={spec.max_gen}, "
                   f"chat={spec.chat}, budget={task_budget}, timeout={timeout:.0f}s")
 
@@ -632,6 +650,7 @@ def summarize(runs: dict[str, TaskRun], args: argparse.Namespace,
             "max_input_tokens": args.max_input_tokens, "limit": args.limit,
             "tasks": list(runs), "gpu_layers": args.gpu_layers,
             "kv_mode": args.kv_mode, "prefill": args.prefill,
+            "compress_kv": args.compress_kv, "timeout_scale": args.timeout_scale,
             "sampling": "greedy (temperature=0)",
         },
         "engine": {
@@ -690,11 +709,25 @@ def main(argv: list[str] | None = None) -> int:
                         "prefill run in batched chunks (default: paged)")
     p.add_argument("--prefill", choices=("fast", "loop"), default="fast",
                    help="fast = PrefillTokens; loop = per-token Forward() (reference)")
+    p.add_argument("--timeout-scale", type=float, default=1.0,
+                   help="multiply every per-request timeout. The built-in cost model is "
+                        "measured on GLM-4-9B E8W5; a slower checkpoint (Qwen3.5-9B "
+                        "hybrid wants ~4) otherwise gets killed mid-prompt and looks "
+                        "like a hang. Does not affect any score, only patience.")
+    p.add_argument("--compress-kv", default="off",
+                   help="TurboQuant compressed KV for the full-attention layers "
+                        "(docs/TURBOQUANT_KV.md). \"off\", \"on\", or "
+                        "\"<key_bits>/<value_bits>\" such as \"4/2\". Qwen3.5-style "
+                        "gated attention only; the engine refuses it with an "
+                        "actionable message on any other checkpoint. Exported to the "
+                        "engine as BLACKWELL_COMPRESS_KV and recorded in the summary.")
     p.add_argument("--resume", action="store_true",
                    help="skip samples already present in predictions.jsonl")
     p.add_argument("--dry-run", action="store_true", help="show the plan, run nothing")
     p.add_argument("--fetch-only", action="store_true", help="download/extract data and exit")
     args = p.parse_args(argv)
+    if args.compress_kv == "on":
+        args.compress_kv = "1"
     if args.limit == 0:
         args.limit = None
     return run(args)

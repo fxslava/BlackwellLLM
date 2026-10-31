@@ -1,0 +1,84 @@
+TurboQuant compressed KV - end-to-end SMOKE CHECK (Qwen3.5-9B, K4/V2 vs fp32)
+=============================================================================
+STATUS: SMOKE CHECK, NOT A BENCHMARK. 4 samples per arm. The input budget below
+        is far under LongBench's own, so NEITHER arm's score is comparable to a
+        published LongBench number -- the only claim here is an A/B between two
+        KV caches on byte-identical prompts.
+Run date:      2026-10-31
+Wall clock:    8.5 min (fp32 arm) + 8.2 min (compressed arm)
+Paired dir:    ../tq_smoke_fp32   (the uncompressed reference arm)
+
+CONFIGURATION (all of it matters for comparability)
+--------------------------------------------------
+model          F:/AI/models/Qwen3.5-9B-AWQ-4bit   (compressed-tensors int4,
+               32 layers = 24 linear-attn + 8 gated full-attn, Hq 16 / Hkv 4 / Dh 256)
+exe            out/build/x64-Release/src/apps/Release/blackwell_llm.exe   (x64-Release)
+engine path    --kv-mode paged --prefill fast
+ctx            2048
+input budget   1000 tokens, middle-truncated inside the engine
+sampling       greedy, temperature=0  -> both arms are bit-reproducible
+tasks          trec (classification), multifieldqa_en (qa_f1); 2 samples each
+compression    BLACKWELL_COMPRESS_KV=4/2 -> K 4-bit, V 2-bit, exact window 4+128
+               (this arm);  unset (this is the point) in ../tq_smoke_fp32
+timeout scale  5x the built-in cost model, which is calibrated on GLM-4-9B E8W5 and
+               under-budgets this checkpoint by ~4x
+
+PROOF THE ARMS DIFFER (check this before reading any A/B)
+--------------------------------------------------------
+engine.log of THIS dir carries, once per spawn:
+    [blackwell_core] TurboQuant KV: K4/V2, exact window 4+128 tokens,
+                     800 B/token/layer vs 8192 fp32 (10.24x) across 8 full-attention layer(s)
+../tq_smoke_fp32/engine.log carries NO such line, and its spawn header records
+BLACKWELL_COMPRESS_KV= (empty). At a 1000-token budget 868 of 1000 keys per layer
+are read from codes, so the compressed path is genuinely exercised.
+
+SCORES -- identical on both tasks
+---------------------------------
+task              metric            n    fp32     K4/V2
+trec              classification    2   100.00   100.00
+multifieldqa_en   qa_f1             2    23.61    23.61
+
+PREDICTIONS -- 3 of 4 byte-identical
+------------------------------------
+The one that differs is trec sample be63e2d9...: both arms emit " Individual\n"
+(the correct label, hence 1.000 each) and then diverge in the filler that follows,
+because trec's max_gen=64 keeps greedy decoding past the answer where the model is
+already repeating itself and a tiny logit perturbation picks a different loop:
+    fp32  then: 'What is the type of the question "What is the fine for ..."\n\n<think>'
+    K4/V2 then: 'Type: Individual\nType: Individual\nType: Individual\n...'
+Agreement ends at character 12 of 273/272 -- i.e. exactly where the answer ends.
+
+DECODE LATENCY -- compressed is faster in all 4 samples
+------------------------------------------------------
+sample                       fp32 ms   K4/V2 ms   delta
+trec bb86302b                   8343       7775   -6.8%
+trec be63e2d9                   8303       7789   -6.2%
+multifieldqa_en c29e95ab        2594       2441   -5.9%
+multifieldqa_en 1d46294e        1004        979   -2.5%
+Less KV traffic per decode step is the expected direction; 4 samples is not a
+latency measurement, it is a sanity check that compression does not COST time.
+
+VRAM
+----
+Full-attention KV allocation, computed from the resolved plan (exact arithmetic,
+not sampled):
+    fp32 arm   8 layers x 2 planes x 4 heads x 2048 pos x 256 ch x 4 B
+               x branch_capacity 4                              = 536.9 MB
+    K4/V2 arm  codes+scales 13.1 MB + exact window 8.65 MB      =  21.8 MB
+The branch factor is part of the difference and worth naming: compressed KV forces
+supports_cow_branching=false, so it allocates ONE sequence where the paged fp32 arm
+reserves four. Against a single-branch fp32 cache the ratio at this context is
+134.2 -> 21.8 MB = 6.2x; the 10.24x in the engine's log line is the per-token
+asymptote, which this context is too short to reach (the 8.65 MB window is a fixed
+cost -- see docs/TURBOQUANT_KV.md section 4).
+Sampled GPU peak corroborates the direction but is too coarse to attribute:
+11825 MB (fp32) -> 11491 MB (K4/V2) total device usage.
+
+WHAT THIS DOES NOT SHOW
+-----------------------
+- Long context. At 1000 input tokens the 132-token exact window still covers 13% of
+  the keys. The interesting regime is 8k-128k, where it covers ~1%.
+- Task breadth. Two tasks, two samples each, one of them a classification task whose
+  metric only reads the first line of the output.
+- Prefill. Both arms prefill through the same chunked path; nothing here isolates it.
+- Anything about quality at V4, or with the window disabled.

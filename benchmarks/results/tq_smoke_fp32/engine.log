@@ -1,0 +1,38 @@
+
+=== spawn 00:48:28: D:\Projects\BlackwellLLM\out\build\x64-Release\src\apps\Release\blackwell_llm.exe --model F:/AI/models/Qwen3.5-9B-AWQ-4bit --ctx 4096 --serve --kv-mode paged --prefill fast  [BLACKWELL_COMPRESS_KV=]
+[Tokenizer] 248044 BPE tokens + 26 added, 247587 merges, digit-run<=1, template=chatml
+[ConfigLoader] WARNING: config requests interleaved M-RoPE (mrope_section) but the RoPE kernel applies vanilla 1D rotate_half; multimodal positional encoding will be WRONG.
+
+=== spawn 00:51:20: D:\Projects\BlackwellLLM\out\build\x64-Release\src\apps\Release\blackwell_llm.exe --model F:/AI/models/Qwen3.5-9B-AWQ-4bit --ctx 4096 --serve --kv-mode paged --prefill fast  [BLACKWELL_COMPRESS_KV=]
+[Tokenizer] 248044 BPE tokens + 26 added, 247587 merges, digit-run<=1, template=chatml
+[ConfigLoader] WARNING: config requests interleaved M-RoPE (mrope_section) but the RoPE kernel applies vanilla 1D rotate_half; multimodal positional encoding will be WRONG.
+[Safetensors] Parsing multi-file index: F:/AI/models/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json
+[Safetensors] Registered metadata for slice: model-00002-of-00003.safetensors
+[Safetensors] Registered metadata for slice: model-00001-of-00003.safetensors
+[Safetensors] Registered metadata for slice: model-00003-of-00003.safetensors
+[Safetensors] Multi-file registry complete. Total tensors loaded: 1189
+[VRAM Arena] Initializing static memory pools...
+[VRAM Arena] Contiguous VRAM weights footprint: 8.44564 GB
+[DirectStorage] flush: 74 batches, 1537 aligned DS requests (8654.32 MB), 3 tail reads (8040 B), Win32 fallback: 0 MB
+[VRAM Arena] Weights successfully transferred to device arena.
+[VRAM Arena] Loaded 0 quantized AWQ/GPTQ modules.
+[VRAM Arena] Dynamic pool allocated. Context capacity: 4096 tokens.
+[VRAM Arena] Total dynamic memory consumption: 1030 MB
+[VRAM Arena] All static device pools successfully released.
+
+=== spawn 00:53:02: D:\Projects\BlackwellLLM\out\build\x64-Release\src\apps\Release\blackwell_llm.exe --model F:/AI/models/Qwen3.5-9B-AWQ-4bit --ctx 2048 --serve --kv-mode paged --prefill fast  [BLACKWELL_COMPRESS_KV=]
+[Tokenizer] 248044 BPE tokens + 26 added, 247587 merges, digit-run<=1, template=chatml
+[ConfigLoader] WARNING: config requests interleaved M-RoPE (mrope_section) but the RoPE kernel applies vanilla 1D rotate_half; multimodal positional encoding will be WRONG.
+[Safetensors] Parsing multi-file index: F:/AI/models/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json
+[Safetensors] Registered metadata for slice: model-00002-of-00003.safetensors
+[Safetensors] Registered metadata for slice: model-00001-of-00003.safetensors
+[Safetensors] Registered metadata for slice: model-00003-of-00003.safetensors
+[Safetensors] Multi-file registry complete. Total tensors loaded: 1189
+[VRAM Arena] Initializing static memory pools...
+[VRAM Arena] Contiguous VRAM weights footprint: 8.44564 GB
+[DirectStorage] flush: 74 batches, 1537 aligned DS requests (8654.32 MB), 3 tail reads (8040 B), Win32 fallback: 0 MB
+[VRAM Arena] Weights successfully transferred to device arena.
+[VRAM Arena] Loaded 0 quantized AWQ/GPTQ modules.
+[VRAM Arena] Dynamic pool allocated. Context capacity: 2048 tokens.
+[VRAM Arena] Total dynamic memory consumption: 518 MB
+[VRAM Arena] All static device pools successfully released.

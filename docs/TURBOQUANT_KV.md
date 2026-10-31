@@ -207,6 +207,39 @@ setting driven by a synthetic id ramp instead of real tokens reported a *better*
 distribution, so the top-2 sit close enough that bf16 rounding alone reorders them. That is a
 property of the probe, not of the cache.
 
+### 5.2 End-to-end smoke check (generated text, not logits)
+
+§5.1 compares logits. What it cannot show is whether the *text* changes, so the LongBench
+harness was run twice on byte-identical prompts — once with the fp32 cache, once with
+`BLACKWELL_COMPRESS_KV=4/2` — on Qwen3.5-9B, `--kv-mode paged --prefill fast`, ctx 2048, a
+1000-token middle-truncated input budget, greedy, 2 samples each of `trec` and
+`multifieldqa_en`. Full write-up and the proof the two arms actually differ:
+[`benchmarks/results/tq_smoke_k4v2/SUMMARY.txt`](../benchmarks/results/tq_smoke_k4v2/SUMMARY.txt).
+
+| | fp32 | K4/V2 |
+|---|---|---|
+| `trec` (classification) | 100.00 | 100.00 |
+| `multifieldqa_en` (qa_f1) | 23.61 | 23.61 |
+| predictions byte-identical | — | 3 of 4 |
+| decode latency | — | 2.5–6.8% faster, 4 of 4 samples |
+
+The one prediction that differs is instructive rather than worrying: both arms emit the
+correct label and then diverge in the filler after it, because `trec`'s `max_gen = 64` keeps
+greedy decoding running past the answer into a repetition loop, where any perturbation picks a
+different loop. Agreement ends at the character where the answer ends.
+
+**This is a smoke check, not a benchmark**: 4 samples per arm, and an input budget far under
+LongBench's own, so neither arm's score is comparable to a published number. The claim is only
+the A/B. At a 1000-token budget the 132-token exact window still covers 13% of the keys, so
+the regime that matters — 8k–128k, where it covers ~1% — remains unmeasured.
+
+Two harness changes came out of running it, both in `benchmarks/run_longbench_harness.py`:
+`--compress-kv` (exported to the engine as `BLACKWELL_COMPRESS_KV`, recorded in the run
+summary) and `--timeout-scale`. The second is not cosmetic: `PREFILL_COST` is measured on
+GLM-4-9B E8W5 and is the harness's only cost model, so it under-budgets this checkpoint by
+roughly 4x and killed a perfectly healthy engine mid-prompt on the first attempt — which
+presents as a hang, not as a bad estimate.
+
 ## 6. Engine integration
 
 ### Where it sits
@@ -258,6 +291,14 @@ branching or `max_batch_size > 1` (the planes carry no Copy-on-Write machinery �
 branching-capable); sets an exact
 window larger than the context; or drops the recent window without the explicit override.
 
+`BLACKWELL_COMPRESS_KV` is an environment override on the same footing as
+`BLACKWELL_GPU_LAYERS`: `0`, `1`, or `<key_bits>/<value_bits>` (e.g. `4/2`), with explicit
+`RuntimeOverrides` still winning over it and the tier-2 request losing to it. It exists so a
+harness can A/B the compressed cache on an unmodified binary — `BLACKWELL_ENGINE_DESC` is
+ABI-frozen, so a `--compress-kv` flag on `blackwell_llm` would have meant a new field in a POD
+that crosses the DLL boundary. `benchmarks/run_longbench_harness.py --compress-kv` sets it for
+the engine process it spawns. An unparseable value throws rather than being ignored.
+
 The engine logs the resolved plan and the byte ratio at load:
 
 ```
@@ -300,10 +341,11 @@ warp-uniform, so the window needs no separate pass. Output is truncated to bf16,
 1. **~~No verification against a real checkpoint.~~** Done 2026-10-31 (§5.1): the checkpoint
    lives at `F:/AI/models/Qwen3.5-9B-AWQ-4bit` (the defaults were pointing one directory too
    high) and `tests/integration/test_qwen35_turboquant.cpp` now runs, with floors set from the
-   measurement rather than guessed. What it does NOT cover: a long context (it runs 192
-   positions in a 512-token plan, so the sink/recent window dominates at the default setting),
-   prompt prefill through `step_full_attention_chunk` (the sweep is pure single-token decode),
-   and any quality judgement against generated text rather than logits.
+   measurement rather than guessed. Generated text is covered too, by the harness A/B in §5.2.
+   What remains NOT covered: a long context (the logit sweep runs 192 positions in a 512-token
+   plan and the smoke check a 1000-token budget, so the sink/recent window is never down to the
+   ~1% of keys it would cover at 8k–128k), prompt prefill through `step_full_attention_chunk`
+   as a thing measured on its own, and task breadth beyond two tasks at two samples.
 2. **Expansion `m > 1` is absent** (§1). The bits-vs-accuracy dial between 2 and 4 bits is the
    V width, not an expansion.
 3. **No paging, no CoW, no serialisation.** The planes are single-sequence device memory. They

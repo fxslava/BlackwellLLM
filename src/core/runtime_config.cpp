@@ -24,6 +24,46 @@ static size_t resolve_num_gpu_layers(const std::optional<size_t>& override_val) 
     return RuntimeConfig::kAllLayersResident;
 }
 
+// Compressed-KV env override, the BLACKWELL_GPU_LAYERS idiom above: it lets a
+// benchmark harness A/B the compressed cache against the fp32 one on an
+// UNMODIFIED binary, with no call-site change and -- the reason it is an env var
+// and not a flag -- no field added to the ABI-frozen BLACKWELL_ENGINE_DESC.
+// Accepted values: "0", "1" (plan defaults), or "<key_bits>/<value_bits>" such as
+// "4/2". Anything else throws: a silently ignored benchmark knob produces a run
+// that looks like a result and is not one.
+struct CompressKvEnv {
+    bool present = false;              // the variable was set at all
+    bool want = false;
+    std::optional<int> key_bits, value_bits;
+};
+
+static CompressKvEnv read_compress_kv_env() {
+    CompressKvEnv e;
+    const char* env = std::getenv("BLACKWELL_COMPRESS_KV");
+    if (!env || !*env) return e;
+    e.present = true;
+    const std::string v(env);
+    if (v == "0") return e;
+    if (v == "1") { e.want = true; return e; }
+    const size_t slash = v.find('/');
+    if (slash != std::string::npos && slash + 1 < v.size()) {
+        const std::string k = v.substr(0, slash), val = v.substr(slash + 1);
+        char* ke = nullptr;
+        char* ve = nullptr;
+        const long kb = std::strtol(k.c_str(), &ke, 10);
+        const long vb = std::strtol(val.c_str(), &ve, 10);
+        if (ke && *ke == '\0' && ve && *ve == '\0') {
+            e.key_bits = static_cast<int>(kb);
+            e.value_bits = static_cast<int>(vb);
+            e.want = true;
+            return e;
+        }
+    }
+    throw std::invalid_argument(
+        "BLACKWELL_COMPRESS_KV must be \"0\", \"1\", or \"<key_bits>/<value_bits>\" "
+        "such as \"4/2\"; got \"" + v + "\"");
+}
+
 ModelCapabilities derive_capabilities(const ModelConfig& model) {
     ModelCapabilities caps;
     int linear = 0, full = 0;
@@ -157,7 +197,11 @@ RuntimeConfig build_and_validate_runtime(const ModelConfig& model,
     // never happened, and a plane written under the wrong geometry is noise, not
     // a degraded cache.
     {
-        const bool want = overrides.compress_kv.value_or(request.compress_kv);
+        // Precedence, as for num_gpu_layers: explicit RuntimeOverrides win, then
+        // the environment, then the tier-2 request.
+        const CompressKvEnv env = read_compress_kv_env();
+        const bool want = overrides.compress_kv.value_or(
+            env.present ? env.want : request.compress_kv);
         if (want) {
             if (!rt.uses_dedicated_full_attention)
                 throw std::runtime_error(
@@ -179,8 +223,10 @@ RuntimeConfig build_and_validate_runtime(const ModelConfig& model,
                     "history. Request max_batch_size=1 without require_branching, or run with "
                     "compress_kv=false.");
 
-            const int key_bits   = overrides.tq_key_bits.value_or(request.kv_key_bits);
-            const int value_bits = overrides.tq_value_bits.value_or(request.kv_value_bits);
+            const int key_bits   = overrides.tq_key_bits.value_or(
+                env.key_bits.value_or(request.kv_key_bits));
+            const int value_bits = overrides.tq_value_bits.value_or(
+                env.value_bits.value_or(request.kv_value_bits));
             const auto check_bits = [&model](const char* what, int bits) {
                 if (bits != 2 && bits != 4)
                     throw std::invalid_argument(
