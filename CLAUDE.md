@@ -129,6 +129,10 @@ reference dumps the integration suite compares against: skill `golden-dumps`.
   Qwen3.5's gated full-attention layers: the format, the two decode gains (why keys are
   debiased and values are not), the measured quality table, the config tiers, and the list of
   what is deliberately NOT done (paging, CoW, hibernation, RoPE-aware eviction).
+- `docs/PERF_QWEN35_HYBRID.md` — per-phase attribution of Qwen3.5-9B's prefill and decode
+  (what `BLACKWELL_PROFILE=1` reports, and the measured roofline), the warp-per-row INT4
+  GEMV fix that took prefill 6.4x / decode 5.5x, and the ranked register of the remaining
+  candidates (batched int4 GEMM first). Read before any performance work on this engine.
 - `docs/E8W5_FORMAT_SPEC.md` + `docs/E8W5_BLACKWELLLLM_INTEGRATION.md` — the 5-bit
   companded-E8 lattice weight format (dual bit-plane, 64-entry per-tensor codebook,
   G=128 scales) and its engine wiring: `QuantStrategy::E8W5_LATTICE`,
