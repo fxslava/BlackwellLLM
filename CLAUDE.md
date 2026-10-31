@@ -130,12 +130,14 @@ reference dumps the integration suite compares against: skill `golden-dumps`.
   debiased and values are not), the measured quality table, the config tiers, and the list of
   what is deliberately NOT done (paging, CoW, hibernation, RoPE-aware eviction).
 - `docs/PERF_QWEN35_HYBRID.md` — per-phase attribution of Qwen3.5-9B's prefill and decode
-  (what `BLACKWELL_PROFILE=1` reports, and the measured roofline), the four fixes that took
-  prefill **45.6x** and decode **~5.9x** (warp-per-row INT4 GEMV, a batched Tensor-Core INT4
-  GEMM, de-duplicating the delta-rule kernel's Gram matrices, then collapsing the chunk
-  loops' per-token launch storms), and the ranked register of what is left — with no
-  launch-bound phase remaining, the batched INT4 GEMM's staging path is the top candidate at
-  85.9% of prefill. Read before any performance work on this engine; its headline also
+  (what `BLACKWELL_PROFILE=1` reports, and the measured roofline), the five fixes that took
+  prefill **64.8x** and decode **~5.9x** (warp-per-row INT4 GEMV, a batched Tensor-Core INT4
+  GEMM, de-duplicating the delta-rule kernel's Gram matrices, collapsing the chunk loops'
+  per-token launch storms, then split-K for the batched GEMM, whose grid of
+  `out_features/64` blocks left two thirds of the GPU idle at the prefill tile), and the
+  ranked register of what is left — every INT4 projection now sits against the same
+  Tensor-pipe wall, so the staging bank conflicts are the top candidate and they reach
+  82.2% of prefill. Read before any performance work on this engine; its headline also
   explains why candidates are judged by *paired* measurements on this machine.
 - `docs/E8W5_FORMAT_SPEC.md` + `docs/E8W5_BLACKWELLLLM_INTEGRATION.md` — the 5-bit
   companded-E8 lattice weight format (dual bit-plane, 64-entry per-tensor codebook,

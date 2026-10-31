@@ -86,6 +86,55 @@ void launch_sym_int4_gemv_residual(
 // zero-padded in shared memory), and any group_size that divides in_features
 // works -- a group spanning a partial word falls back to per-element scale
 // indexing inside the same kernel.
+// ============================================================================
+// SPLIT-K: the prefill tile's parallelism problem, and the scratch it needs
+// ============================================================================
+// At the prefill tile T = 64 the grid is (out_features/64, 1), so the WHOLE
+// GEMM's parallelism is out_features/64 blocks. On a 48-SM part offering 240
+// block slots (128 threads/block, 5 blocks/SM) the 4096-wide projections fill
+// 27% of them and never reach a second wave, and measured throughput there is
+// a function of the grid size and NOTHING else -- 4096x4096 and 4096x12288
+// differ 3x in total work and deliver the same GFLOP/s because both launch 64
+// blocks. See docs/PERF_QWEN35_HYBRID.md candidate P7 for the profile.
+//
+// Split-K cuts the K loop into `splits` disjoint slices on grid.z, multiplying
+// the grid by `splits`. The split count is chosen by the LAUNCHER from the
+// shape and the device (one rule, in the .cu) -- never per call site, so a
+// shape that already fills a wave keeps splits == 1.
+//
+// The caller owns the partials buffer because this layer allocates nothing.
+// A default-constructed workspace is the single-split kernel, which is what
+// every call site that passes nothing gets and is BIT-IDENTICAL to the
+// pre-split-K path (same k0 sequence, same accumulate order).
+//
+// NOT BITWISE vs that path when splits > 1: slicing the K loop reassociates an
+// fp32 sum. It IS deterministic and run-to-run reproducible -- the cross-split
+// reduction is a second kernel that sums the planes in ascending split order,
+// NEVER an atomicAdd, because this engine's parity gates compare logits.
+//
+// REUSE CONTRACT: one buffer serves every launch, so two split-K GEMMs must
+// never be in flight at once over the same workspace. The single-threaded
+// engine doctrine plus the default stream give that for free today.
+struct SymInt4SplitKWorkspace {
+    float* partials = nullptr;    // [splits, num_tokens, out_features] fp32
+    size_t capacity_floats = 0;   // floats available at `partials`; the launcher
+                                  // clamps `splits` to what actually fits
+    int force_splits = 0;         // 0 = the launcher's rule (the production
+                                  // path). > 0 = exactly this many splits,
+                                  // bounded only by the buffer and by K: for
+                                  // tests that must exercise a split the rule
+                                  // would not pick on this device.
+};
+
+// Upper bound, in floats, on the partials buffer for ANY (M, K, T) on the
+// CURRENT device -- so a caller sizes the scratch once at init instead of per
+// shape. The rule caps splits * base_grid at its grid cap, hence
+// splits * T * M <= cap * kBM * kBN, independent of M, K and T. 1,572,864
+// floats (6 MB) on a 48-SM part. Never returns 0 on a usable device; if the
+// device query fails it falls back to a one-SM bound, and a workspace too small
+// for two planes simply keeps every shape on one split.
+size_t sym_int4_gemm_splitk_workspace_floats();
+
 void launch_batched_sym_int4_gemm(
     const int32_t* d_packed,
     const __nv_bfloat16* d_scales,
@@ -95,6 +144,7 @@ void launch_batched_sym_int4_gemm(
     int in_features,
     int group_size,
     int num_tokens,
+    const SymInt4SplitKWorkspace& splitk = {},
     cudaStream_t stream = 0);
 
 // Residual-accumulating variant (the o_proj / down_proj path): d_Y_accum holds
@@ -108,4 +158,5 @@ void launch_batched_sym_int4_gemm_residual(
     int in_features,
     int group_size,
     int num_tokens,
+    const SymInt4SplitKWorkspace& splitk = {},
     cudaStream_t stream = 0);

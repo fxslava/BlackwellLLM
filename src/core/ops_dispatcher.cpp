@@ -16,6 +16,20 @@ LinearDispatcher::LinearDispatcher(const VRAMArena& arena, const ModelConfig& co
     : m_arena(arena), m_config(config),
       m_batched_gemm_threshold(batched_gemm_threshold < 1 ? 1 : batched_gemm_threshold)
 {
+    if (m_config.quant_strategy == QuantStrategy::COMPRESSED_TENSORS_INT4) {
+        // Split-K scratch for the batched INT4 GEMM (docs/PERF_QWEN35_HYBRID.md,
+        // P7 item 1). Sized ONCE from the device rather than per projection:
+        // the kernel's split rule caps splits * num_tokens * out_features at
+        // its grid cap, so this one bound covers every shape this checkpoint
+        // can ask for, whatever M, K and the tile width are (6 MB on a 48-SM
+        // part). INIT tier -- allocate() throws blackwell::cuda_error and the
+        // Impl ctor's RAII unwinds (Hybrid error doctrine). Allocated whenever
+        // the checkpoint is int4, including an engine that only ever decodes
+        // and never reaches the batched GEMM: 6 MB against an 8.45 GB weight
+        // set does not earn a second configuration knob.
+        d_splitk_partials.allocate(sym_int4_gemm_splitk_workspace_floats());
+    }
+
     if (m_config.quant_strategy == QuantStrategy::ROWWISE_FP8) {
         const cudaError_t err = cudaMalloc(&d_token_scale, 2 * sizeof(float));
         if (err != cudaSuccess) {
@@ -114,16 +128,24 @@ void LinearDispatcher::forward(const std::string& base_name,
             m_arena.get_weight_ptr(base_name + ".weight_packed"));
         const auto* scales = static_cast<const __nv_bfloat16*>(
             m_arena.get_weight_ptr(base_name + ".weight_scale"));
+        // The split count is the kernel's call, not ours: at this tile width the
+        // grid is out_features/64 blocks and the narrow projections leave the
+        // GPU two thirds idle, so the launcher grows the grid along K from the
+        // shape and the device. force_splits stays 0 -- the production path
+        // never overrides the rule (extension pattern #2).
+        const SymInt4SplitKWorkspace splitk{d_splitk_partials.get(),
+                                            d_splitk_partials.count(),
+                                            /*force_splits=*/0};
         if (residual)
             launch_batched_sym_int4_gemm_residual(
                 packed, scales, d_in, d_residual_accum, static_cast<int>(out_features),
                 static_cast<int>(in_features), m_config.quant_group_size,
-                static_cast<int>(num_tokens));
+                static_cast<int>(num_tokens), splitk);
         else
             launch_batched_sym_int4_gemm(
                 packed, scales, d_in, d_out, static_cast<int>(out_features),
                 static_cast<int>(in_features), m_config.quant_group_size,
-                static_cast<int>(num_tokens));
+                static_cast<int>(num_tokens), splitk);
         return;
     }
 

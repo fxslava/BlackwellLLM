@@ -177,11 +177,21 @@ sym_int4_gemm_batched_kernel(const int32_t* __restrict__ packed,
                              const __nv_bfloat16* __restrict__ scales,
                              const float* __restrict__ X,
                              float* __restrict__ Y,
-                             int M, int K, int T, int group_size) {
+                             float* __restrict__ partials,
+                             int M, int K, int T, int group_size,
+                             int k_per_split) {
     const int tile_n = blockIdx.x * kBN;
     const int tile_m = blockIdx.y * kBM;
     const int tid    = (int)threadIdx.x;
     const int warp   = tid >> 5;
+
+    // Split-K slice (see the header). gridDim.z == 1 is passed k_per_split == K,
+    // so k_lo/k_hi collapse to 0/K and this is the ORIGINAL loop, instruction
+    // for instruction -- one kernel body, no second copy to drift. k_per_split
+    // is always a whole number of kBK steps, so a boundary never splits a tile.
+    const int split = (int)blockIdx.z;
+    const int k_lo  = split * k_per_split;
+    const int k_hi  = (k_lo + k_per_split < K) ? (k_lo + k_per_split) : K;
 
     const int words_per_row  = K / 8;
     const int groups_per_row = K / group_size;
@@ -199,7 +209,7 @@ sym_int4_gemm_batched_kernel(const int32_t* __restrict__ packed,
     #pragma unroll
     for (int j = 0; j < kBN / 16; ++j) nvcuda::wmma::fill_fragment(c_frag[j], 0.0f);
 
-    for (int k0 = 0; k0 < K; k0 += kBK) {
+    for (int k0 = k_lo; k0 < k_hi; k0 += kBK) {
         // --- stage the activation tile, split hi/lo (zero past the edges) ----
         for (int i = tid; i < kBM * kBK; i += kGemmThreads) {
             const int m = i / kBK, k = i % kBK;
@@ -289,41 +299,232 @@ sym_int4_gemm_batched_kernel(const int32_t* __restrict__ packed,
                                         c_frag[j], kBN, nvcuda::wmma::mem_row_major);
     __syncthreads();
 
+    // Single split: the accumulator IS the result, written exactly as it was
+    // before split-K existed (residual accumulate included). Split-K: each
+    // split owns one [T, M] fp32 plane of `partials` and writes it plainly; the
+    // reduce kernel below sums the planes and applies the residual ONCE, so the
+    // += is never raced and never reassociated per split.
+    float* const out = (gridDim.z == 1) ? Y : (partials + (size_t)split * T * M);
     for (int i = tid; i < kBM * kBN; i += kGemmThreads) {
         const int m = i / kBN, n = i % kBN;
         const int gm = tile_m + m, gn = tile_n + n;
         if (gm < T && gn < M) {
             const size_t off = (size_t)gm * M + gn;
-            if (kResidual) Y[off] += Cs[i];
-            else           Y[off]  = Cs[i];
+            if (kResidual && gridDim.z == 1) out[off] += Cs[i];
+            else                             out[off]  = Cs[i];
         }
     }
+}
+
+// Cross-split reduction: Y[i] (+)= sum_s partials[s][i], one thread per output
+// element, summed in ASCENDING split order. Deterministic by construction --
+// the sum order does not depend on block scheduling, so the result is bitwise
+// reproducible run to run. That is why this exists instead of an atomicAdd
+// epilogue in the GEMM itself: atomics would be neither reproducible nor
+// stable, and this engine's gates compare logits (see the header).
+//
+// Every element of every plane is written by exactly one GEMM block -- the one
+// owning that output tile -- so there is no uninitialized plane to skip.
+constexpr int kReduceThreads = 256;
+
+template <bool kResidual>
+__global__ void __launch_bounds__(kReduceThreads)
+sym_int4_splitk_reduce_kernel(const float* __restrict__ partials,
+                              float* __restrict__ Y,
+                              size_t n, int splits) {
+    const size_t i = (size_t)blockIdx.x * kReduceThreads + threadIdx.x;
+    if (i >= n) return;
+    float acc = partials[i];
+    for (int s = 1; s < splits; ++s) acc += partials[(size_t)s * n + i];
+    if (kResidual) Y[i] += acc;
+    else           Y[i]  = acc;
+}
+
+// ---------------------------------------------------------------------------
+// The one device fact the split rule needs, queried ONCE. A failed query leaves
+// sm_count at 1, where the cost model below ties everywhere and every shape
+// keeps splits == 1 -- the safe answer, not a wrong one.
+// ---------------------------------------------------------------------------
+int gemm_sm_count() {
+    static const int sms = [] {
+        int dev = 0, n = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return 1;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) !=
+                cudaSuccess || n <= 0)
+            return 1;
+        return n;
+    }();
+    return sms;
+}
+
+// Minimum K a split may own under the automatic rule: 16 kBK staging steps.
+// Below that a split spends more on its 64x64 epilogue and its share of the
+// reduction pass than its shorter K loop saves. Deliberately NOT applied to an
+// explicitly forced split count -- see choose_splits.
+constexpr int kMinKPerSplit = 512;
+
+// Grid cap for the automatic rule: 8 blocks per SM. A cap on the GRID, not a
+// claim about occupancy (registers hold this kernel to 5 resident blocks per
+// SM, so 8 is ~1.6 waves). MEASURED (the sweep in
+// research/perf/sweep_splitk_int4.cu): throughput is already flat from ~4
+// blocks/SM, because that is where the Tensor pipe saturates at ~12.4 TFLOP/s,
+// so a grid past 8 blocks/SM buys nothing and only pays more epilogues and a
+// wider reduction. It is also what bounds the partials buffer:
+// splits * T * M <= kMaxGridBlocksPerSm * sm_count * kBM * kBN, which is what
+// sym_int4_gemm_splitk_workspace_floats() returns.
+constexpr int kMaxGridBlocksPerSm = 8;
+
+// Round a requested split count to one whose slices are whole kBK staging
+// steps, and report the slice width. The round-up can make the requested count
+// unreachable -- an empty split would cost the reduction a zero plane to read
+// -- so the count is recomputed from the width rather than trusted.
+int round_splits(int K, int splits, int* k_per_split_out) {
+    const int kb_steps = (K + kBK - 1) / kBK;
+    if (splits > kb_steps) splits = kb_steps;
+    if (splits < 1) splits = 1;
+    *k_per_split_out = ((kb_steps + splits - 1) / splits) * kBK;
+    return (K + *k_per_split_out - 1) / *k_per_split_out;
+}
+
+// The split-K policy, stated ONCE here (extension pattern #2: the split factor
+// comes from the resolved shape plus the device, never from a per-call-site
+// knob). Minimize, over the candidate counts,
+//
+//     cost(s) = ceil(s * base_grid / sm_count) * k_per_split(s)
+//               ^ blocks the most-loaded SM     ^ how long each block's K
+//                 has to run through              loop is
+//
+//     base_grid = ceil(M/kBN) * ceil(T/kBM)      the grid without split-K
+//
+// -- i.e. balance how many blocks pile onto one SM against how much K each one
+// owns. Ties go to the SMALLEST s, so a shape a split cannot improve keeps
+// splits == 1 and stays BITWISE identical to the pre-split-K kernel.
+//
+// MEASURED, not guessed (RTX 5070: 48 SMs, 5 blocks/SM, so base_grid 240 is
+// one wave; T = 64, mean of 30; raw sweep in research/perf/sweep_splitk_int4.cu
+// and docs/PERF_QWEN35_HYBRID.md P7):
+//
+//   shape        base  s  grid   single-split -> split-K
+//   12288x4096    192  1   192     518 us       unchanged, bitwise
+//    8192x4096    128  3   384     396 us ->  346 us   1.14x
+//    4096x4096     64  3   192     320 us ->  180 us   1.78x
+//    4096x12288    64  3   192     959 us ->  517 us   1.86x
+//    1024x4096      16  8   128     288 us ->  101 us   2.84x
+//
+// Every shape but the smallest lands at 12.3-12.5 TFLOP/s, which is the wall
+// the 12288-wide ones were ALREADY against (Tensor pipe 74.5% busy) -- so this
+// closes the parallelism gap and deliberately reaches no further. The two cases
+// the model has to get right and does: s == 2 on base_grid 128 puts 256 blocks
+// into a 240-slot wave and measures WORSE than no split at all (422 us vs 400),
+// so throughput is NOT monotone in grid size; and s == 5 on base_grid 192
+// measures 1.2% better than s == 1, inside this machine's run-to-run drift, so
+// the tie-break keeps the bitwise path for mlp.gate_up -- 37.1% of prefill on
+// its own, and the one shape split-K has nothing to offer.
+int choose_splits(int M, int K, int T, const SymInt4SplitKWorkspace& ws,
+                  int* k_per_split_out) {
+    *k_per_split_out = K;
+    const size_t plane = (size_t)T * M;             // floats one split needs
+    if (!ws.partials || plane == 0 || K <= 0) return 1;
+
+    // Hard limit, always applied: never write past the caller's buffer.
+    const size_t fits = ws.capacity_floats / plane;
+    if (fits < 2) return 1;
+    int cap = (fits > (size_t)K) ? K : (int)fits;
+
+    if (ws.force_splits > 0) {
+        // Forced: only the hard limits apply (the buffer, and one staging step
+        // per split). The grid cap and kMinKPerSplit are THROUGHPUT rules and
+        // would silently defeat an explicit request -- the validation tests
+        // force splits on small shapes on purpose.
+        if (ws.force_splits < cap) cap = ws.force_splits;
+        const int forced = round_splits(K, cap, k_per_split_out);
+        if (forced < 2) *k_per_split_out = K;
+        return forced;
+    }
+
+    const int sm_count = gemm_sm_count();
+    const int base = ((M + kBN - 1) / kBN) * ((T + kBM - 1) / kBM);
+    const int by_grid = (kMaxGridBlocksPerSm * sm_count) / (base > 0 ? base : 1);
+    if (by_grid < cap) cap = by_grid;
+    const int by_k = K / kMinKPerSplit;
+    if (by_k < cap) cap = by_k;
+    if (cap < 2) return 1;
+
+    int best = 1;
+    long long best_cost = -1;
+    for (int s = 1; s <= cap; ++s) {
+        int kps = K;
+        const int actual  = round_splits(K, s, &kps);
+        const int per_sm  = (actual * base + sm_count - 1) / sm_count;
+        const long long c = (long long)per_sm * kps;
+        if (best_cost < 0 || c < best_cost) {   // strict: a tie keeps the smaller s
+            best_cost = c;
+            best = actual;
+            *k_per_split_out = kps;
+        }
+    }
+    if (best < 2) *k_per_split_out = K;
+    return best;
 }
 
 static void launch_gemm(const int32_t* d_packed, const __nv_bfloat16* d_scales,
                         const float* d_X, float* d_Y, int out_features, int in_features,
                         int group_size, int num_tokens, bool residual,
-                        cudaStream_t stream) {
+                        const SymInt4SplitKWorkspace& splitk, cudaStream_t stream) {
     if (out_features <= 0 || in_features <= 0 || num_tokens <= 0) return;
     const int gs = group_size > 0 ? group_size : in_features;
+
+    int k_per_split = in_features;
+    const int splits = choose_splits(out_features, in_features, num_tokens,
+                                     splitk, &k_per_split);
+    // splits == 1 passes partials = nullptr and k_per_split = K, which is the
+    // pre-split-K launch verbatim (grid.z == 1, every slice offset zero).
+    float* const partials = (splits > 1) ? splitk.partials : nullptr;
     const dim3 grid((unsigned)((out_features + kBN - 1) / kBN),
-                    (unsigned)((num_tokens + kBM - 1) / kBM));
+                    (unsigned)((num_tokens + kBM - 1) / kBM),
+                    (unsigned)splits);
     if (residual)
         sym_int4_gemm_batched_kernel<true><<<grid, kGemmThreads, 0, stream>>>(
-            d_packed, d_scales, d_X, d_Y, out_features, in_features, num_tokens, gs);
+            d_packed, d_scales, d_X, d_Y, partials, out_features, in_features,
+            num_tokens, gs, k_per_split);
     else
         sym_int4_gemm_batched_kernel<false><<<grid, kGemmThreads, 0, stream>>>(
-            d_packed, d_scales, d_X, d_Y, out_features, in_features, num_tokens, gs);
+            d_packed, d_scales, d_X, d_Y, partials, out_features, in_features,
+            num_tokens, gs, k_per_split);
+    if (splits == 1) return;
+
+    // One elementwise pass over the planes. For down_proj (4 MB of partials at
+    // T = 64) that is ~9 MB of traffic against the GEMM's 25 MB of weight, on a
+    // kernel whose DRAM utilization is 4% -- the parallelism it buys is worth
+    // far more than the pass costs.
+    const size_t n = (size_t)num_tokens * out_features;
+    const unsigned rblocks = (unsigned)((n + kReduceThreads - 1) / kReduceThreads);
+    if (residual)
+        sym_int4_splitk_reduce_kernel<true><<<rblocks, kReduceThreads, 0, stream>>>(
+            splitk.partials, d_Y, n, splits);
+    else
+        sym_int4_splitk_reduce_kernel<false><<<rblocks, kReduceThreads, 0, stream>>>(
+            splitk.partials, d_Y, n, splits);
 }
 
 }  // namespace
 
+size_t sym_int4_gemm_splitk_workspace_floats() {
+    // splits * base_grid <= kMaxGridBlocksPerSm * sm_count by construction of
+    // the rule, and T * M <= base_grid * kBM * kBN by construction of the
+    // tiling, so splits * T * M is bounded by their product -- independent of
+    // M, K and T. This is also exactly enough that the buffer NEVER clamps the
+    // rule below the grid cap: capacity/(T*M) >= cap_grid/base_grid.
+    return (size_t)kMaxGridBlocksPerSm * (size_t)gemm_sm_count() * kBM * kBN;
+}
+
 void launch_batched_sym_int4_gemm(const int32_t* d_packed, const __nv_bfloat16* d_scales,
                                   const float* d_X, float* d_Y, int out_features,
                                   int in_features, int group_size, int num_tokens,
+                                  const SymInt4SplitKWorkspace& splitk,
                                   cudaStream_t stream) {
     launch_gemm(d_packed, d_scales, d_X, d_Y, out_features, in_features, group_size,
-                num_tokens, false, stream);
+                num_tokens, false, splitk, stream);
 }
 
 void launch_batched_sym_int4_gemm_residual(const int32_t* d_packed,
@@ -331,7 +532,8 @@ void launch_batched_sym_int4_gemm_residual(const int32_t* d_packed,
                                            const float* d_X, float* d_Y_accum,
                                            int out_features, int in_features,
                                            int group_size, int num_tokens,
+                                           const SymInt4SplitKWorkspace& splitk,
                                            cudaStream_t stream) {
     launch_gemm(d_packed, d_scales, d_X, d_Y_accum, out_features, in_features, group_size,
-                num_tokens, true, stream);
+                num_tokens, true, splitk, stream);
 }

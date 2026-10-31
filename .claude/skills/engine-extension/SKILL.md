@@ -187,6 +187,42 @@ attended. Rules for the next one:
   launcher (exactly) and vs an FP64 reference (to tolerance), because "equals the
   sweep" is self-referential when the sweep was never checked either.
 
+**A batched kernel whose grid is one dimension of the problem will not fill this GPU
+(2026-10, `docs/PERF_QWEN35_HYBRID.md` P7 item 1).** `sym_int4_gemm_batched_kernel`'s
+grid was `(out_features/64, num_tokens/64)`, and at the prefill tile `num_tokens == 64`
+that is `out_features/64` blocks — 64 of the 240 slots a 48-SM part offers for the
+4096-wide projections, which measured **54% of the throughput** the 12288-wide ones got
+on identical work per block. Split-K on `grid.z` took those shapes 1.78–2.84x and
+prefill 1.29x. Rules this established, for the next kernel that needs a bigger grid:
+
+- **Add the slice axis to the existing kernel on `grid.z` and pass the slice width**,
+  the same trick as P6's token axis: `gridDim.z == 1` is passed `k_per_split == K`, so
+  the un-split path is the old launch verbatim — one body, nothing to drift.
+  `SplitKSingleSplitIsBitwiseIdentical` pins that with `memcmp`.
+- **Never `atomicAdd` a cross-slice reduction.** It is neither bitwise stable nor
+  run-to-run reproducible, and this engine's gates compare logits. Use a
+  `[slices, ...]` fp32 partials buffer and a second kernel that sums in a FIXED slice
+  order, with `SplitKIsRunToRunDeterministic`-style `memcmp` across repeats pinning it.
+  Reassociating an fp32 sum is a tolerance change (here 0.507% → **0.482%** of the logit
+  range — *better*, since slice-then-sum is shallow pairwise summation), which is a
+  different thing from being non-deterministic and must not be confused with it.
+- **The slice count is the launcher's, from the resolved shape and the device**
+  (extension pattern #2) — never a `#define` and never per call site, because the count
+  that helps one shape hurts another. Calibrate it: `research/perf/sweep_splitk_int4.cu`
+  forces every factor on every real shape, and the data killed the obvious rule.
+  **Throughput is not monotone in grid size**: 256 blocks into a 240-slot wave measured
+  *slower* than not splitting at all, so "grow the grid to one wave" picks exactly the
+  worst case. What works is minimizing `ceil(slices * base_grid / sm_count) *
+  k_per_slice` with ties going to the FEWEST slices, so a saturated shape keeps the
+  bitwise path.
+- **Kernel-layer scratch is caller-owned, and the owner is the dispatcher.**
+  `src/kernels/` allocates nothing; `LinearDispatcher` holds the partials as a
+  `DeviceBuffer<float>` next to the FP8 scale buffer it already owned, allocated in its
+  ctor (INIT tier, so it may throw) and **sized once from the device, not per shape** —
+  the launcher's own caps bound `slices * T * M` by `grid_cap * kBM * kBN` whatever the
+  shape, which is what makes a one-time allocation correct. Pass the capacity too, so a
+  short buffer costs throughput instead of corrupting memory.
+
 **Compressed KV (TurboQuant) — ✅ landed (2026-10), as a worked example of the three
 extension patterns.** `docs/TURBOQUANT_KV.md`. Worth reading before adding any new cache
 format, because it shows where each pattern actually bit: **capability gating** —

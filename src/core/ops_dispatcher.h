@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <cstddef>
+#include "device_buffer.h"
 #include "memory_pool.h"
 #include "blackwell/config.h"
 
@@ -73,4 +74,12 @@ private:
 
     // Per-token scale buffer [scale, inv_scale]; owned and allocated only for ROWWISE_FP8.
     float* d_token_scale = nullptr;
+
+    // Split-K partials for the batched symmetric-int4 GEMM, allocated only for
+    // COMPRESSED_TENSORS_INT4 (see the ctor). The kernel layer allocates
+    // nothing, so this scratch belongs to the dispatcher for the same reason
+    // d_token_scale does: it is quantization-path state no caller should know
+    // about. Declared after d_token_scale and freed by RAII, so the raw pointer
+    // above is still the only hand-managed allocation here.
+    blackwell::DeviceBuffer<float> d_splitk_partials;
 };

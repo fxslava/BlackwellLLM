@@ -1,9 +1,9 @@
 # Where Qwen3.5-9B's inference time goes
 
 Per-phase attribution of prefill and decode for `F:/AI/models/Qwen3.5-9B-AWQ-4bit` on this
-engine, and a ranked set of optimization candidates. **Candidates P1, P4, P3 and P6 have
-landed** (2026-10-31); P2, P5 and P7 are open and ranked in §6, P7 with its limiter
-measured rather than guessed.
+engine, and a ranked set of optimization candidates. **Candidates P1, P4, P3, P6 and P7's
+split-K have landed** (2026-10-31); P2, P5 and the rest of P7 are open and ranked in §6,
+each with its limiter measured rather than guessed.
 
 **Headline.** Two independent defects, both in how this format's weights reach the
 Tensor Cores. First, 97.6% of prefill and 93.2% of decode was one kernel:
@@ -22,25 +22,37 @@ prefill to **3.96 ms/token**, bitwise unchanged. Third, with the arithmetic that
 of what was left was not arithmetic at all: the two chunked-prefill loops issued 10 and 8
 launches **per token per layer** (six kernels plus four device-to-device copies in the linear
 one), and collapsing those into one launch per stage per layer took prefill to
-**2.71 ms/token**, also bitwise.
+**2.71 ms/token**, also bitwise. Fourth, that left the INT4 projections back at 85.9% of
+prefill, and profiling them found the limiter was not the staging path either entry had
+predicted but **the grid**: at the 64-token prefill tile the batched GEMM launched
+`out_features/64` blocks, so the 4096-wide projections filled 27% of a 48-SM GPU's block
+slots and ran at 54% of the throughput the 12288-wide ones reached. Slicing the K loop
+across `grid.z` (split-K, with a deterministic fp32 cross-split reduction) took the narrow
+shapes 1.8x and prefill to **1.91 ms/token**.
 
-| Qwen3.5-9B, ctx 2048, RTX 5070 | start | +P1 | +P4 | +P3 | +P6 | total |
-|---|---|---|---|---|---|---|
-| prefill | 123.6 ms/token | 19.2 | 4.92 | 3.96 | **2.71 ms/token** | **45.6x** |
-| decode | 128.6 ms/token | 23.3 | 21.6 | ~22 | **~22 ms/token** | **~5.9x** |
-| decode vs. its 9.5 ms roofline | 13.5x off | 2.5x off | 2.3x off | 2.3x off | **2.3x off** | |
+| Qwen3.5-9B, ctx 2048, RTX 5070 | start | +P1 | +P4 | +P3 | +P6 | +P7a | total |
+|---|---|---|---|---|---|---|---|
+| prefill | 123.6 ms/token | 19.2 | 4.92 | 3.96 | 2.71 | **1.91 ms/token** | **64.8x** |
+| decode | 128.6 ms/token | 23.3 | 21.6 | ~22 | ~22 | **~22 ms/token** | **~5.9x** |
+| decode vs. its 9.5 ms roofline | 13.5x off | 2.5x off | 2.3x off | 2.3x off | 2.3x off | **2.3x off** | |
 
-P4, P3 and P6 are prefill-only (decode runs at `num_tokens == 1`, below the batched-GEMM
-crossover, on the per-token recurrence rather than the chunked kernel, and through the
-single-token `step_*` paths rather than the chunk ones); the small decode movement across
-those columns is run-to-run drift, not an effect of any of them.
+P4, P3, P6 and P7's split-K are prefill-only (decode runs at `num_tokens == 1`, below the
+batched-GEMM crossover, on the per-token recurrence rather than the chunked kernel, and
+through the single-token `step_*` paths rather than the chunk ones); the small decode
+movement across those columns is run-to-run drift, not an effect of any of them. For
+split-K that was also measured directly in the paired session: decode 24.5 -> 24.1
+ms/token, and `MultiStepDecodeParity`'s min cosine and 16/16 argmax are unchanged to six
+digits.
 
 **On comparing across columns.** Each landed candidate's own x-factor is a PAIRED
 measurement — same tree, same session, same thermal state. The columns are not, and this
 machine drifts: the post-P3 tree re-measured at **4.39 ms/token** when P6 was taken, against
 3.96 the day P3 landed, an 11% spread with no code change. So P6's step is **1.62x measured
-paired** (4.39 → 2.71), and the 45.6x cumulative figure chains four such pairs across two
-sessions. Judge a candidate by its paired number, not by subtracting two columns.
+paired** (4.39 → 2.71), P7's split-K is **1.29x measured paired** (2.46 → 1.91, both
+measured in one session with the kernel swapped under an otherwise identical tree), and the
+64.8x cumulative figure chains five such pairs across three sessions. Judge a candidate by
+its paired number, not by subtracting two columns — subtracting the +P6 and +P7a columns
+would have claimed 1.42x for split-K instead of the 1.29x it actually measured.
 
 The linear-attention (Gated DeltaNet) layers, which the investigation was pointed at first
 because they are 24 of the 32, are **2.0% of prefill**. They only become interesting after
@@ -257,6 +269,42 @@ fell 82x and the time 37x, so the arithmetic under `la.token_loop` was ~5 ms hid
 launch count: `full_attention_decode_kernel` ran 16 blocks on 48 SMs per token, and a
 (head, token) grid multiplies its block count by N, so part of its 9.9x is occupancy.
 
+### The same prefill after P7's split-K landed
+
+377.8 ms accounted over the same 198-token prompt = **1.91 ms/token** (engine-reported
+`prefill_ms` 415.1). Paired against the same tree with only `sym_int4_linear.cu` /
+`ops_dispatcher` reverted: 487.6 ms accounted = 2.46 ms/token, `prefill_ms` 524.7 — so
+**1.29x**, and note that the 2.46 is not the 2.71 the post-P6 table recorded (drift again;
+the headline's note applies).
+
+| phase | total ms | ms/token | share | vs. pre-split-K (mean us/launch) |
+|---|---|---|---|---|
+| `pf mlp.gate_up` | 140.2 | 0.71 | **37.1%** | 1132.7 → 1095.6 — *not split, by design* |
+| `pf mlp.swiglu_down` | 72.3 | 0.37 | 19.1% | 1003.7 → 564.6 — **1.78x** |
+| `pf la.in_proj_qkv_z` | 54.2 | 0.27 | 14.4% | 765.4 → 565.1 — **1.35x** |
+| `pf la.delta_rule` | 49.6 | 0.25 | **13.1%** | 516.3 → 517.1 — untouched |
+| `pf la.out_proj` | 19.1 | 0.10 | 5.1% | 330.3 → 199.4 — **1.66x** |
+| `pf fa.qkv_proj` | 18.4 | 0.09 | 4.9% | 971.5 → 575.6 — **1.69x** |
+| `pf fa.attend` | 6.3 | 0.03 | 1.7% | 197.2 → 196.2 — untouched |
+| `pf fa.o_proj` | 6.3 | 0.03 | 1.7% | 326.7 → 196.0 — **1.67x** |
+| `pf la.in_proj_ab` | 2.8 | 0.01 | 0.8% | untouched |
+| `pf la.conv_split` | 2.3 | 0.01 | 0.6% | untouched |
+| **INT4 projections, subtotal** | **310.5** | **1.57** | **82.2%** | |
+| the four ex-P6 regions | 12.4 | 0.06 | 3.3% | |
+| norms + param casts | 5.2 | 0.03 | 1.4% | |
+
+**What moved and what did not.** Every projection whose grid was below saturation gained
+1.35–1.78x; `mlp.gate_up` deliberately gained nothing, because its grid of 192 blocks
+already filled the device and the rule leaves it on the bitwise single-split path. The two
+non-projection phases are flat to within 0.2%, which is the control: split-K touched one
+kernel and nothing else moved.
+
+**`la.delta_rule` is now the largest non-projection phase at 13.1%**, up from 10.1% — not
+because it got slower (517.1 vs 516.3 us) but because prefill around it shrank. The INT4
+projections are 82.2%, down from 85.9%, and `mlp.gate_up` alone is now 37.1% of prefill: the
+single widest phase, the one shape split-K does not help, and the one already against the
+Tensor-pipe wall. §6 re-ranks on that.
+
 ## 4. Measured attribution — decode
 
 Steady-state token, 128.6 ms accounted over 329 regions (engine-reported `decode_ms/4` =
@@ -397,19 +445,23 @@ decode over at least ~16 tokens on this machine.
 ## 6. Ranked candidates
 
 Expected wins are stated against the baseline unless noted. "Measured" means a number in
-this document; "reasoned" means it follows from one. P1, P4, P3 and P6 have landed; **the
-open candidates now rank P7 (85.9% of prefill), P2, P5** — the shares in each entry below
-are against the **post-P6** profile in §3, which is a different table from the one the
-earlier rankings were written against: after P6 there is no launch-bound phase left in
-prefill, and the INT4 projections are 85.9% of it again.
+this document; "reasoned" means it follows from one. P1, P4, P3, P6 and P7's split-K have
+landed; **the open candidates now rank P7b (the staging bank conflicts, reaching 82.2% of
+prefill), P3's leftover occupancy (13.1%), P7c, P2 (decode), P5** — the shares in each entry
+below are against the **post-P7a** profile in §3, which is again a different table: split-K
+removed the last parallelism deficit, so every INT4 projection now sits at 12.3–12.5
+TFLOP/s against a Tensor pipe that is 74–76% busy.
 
-**The one-line answer to "what next".** Prefill: the batched INT4 GEMM (P7), 85.9% of
-prefill — and it is **profiled**, so the work is specified rather than guessed: give it a
-grid bigger than `M/64` (split-K) first, then pad the two staging leading dimensions off the
-bank-width multiple. Expect ~1.85x on the narrow shapes and ~1.34x on the wide ones, where
-the Tensor pipe is already 74.5% busy. Decode: the GEMV's remaining gap to bandwidth (P2),
-unchanged, and take the `ncu --set full` pass first. P5 is still last at this context length
-and still would not be at 32k.
+**The one-line answer to "what next".** Prefill: **pad the two staging leading dimensions**
+off the 32-float bank-width multiple (P7 item 2). It was worth ~1.34x on the wide shapes
+alone when it was written; it is worth more now, because split-K put *every* INT4 projection
+against the same wall, so that 1.34x applies to 82.2% of prefill rather than 57%. It is
+bitwise, free in occupancy, and the profile behind it has not moved: 75.8% of all shared
+wavefronts are still excessive, byte for byte the same count after split-K as before.
+Second: `la.delta_rule`, now the largest non-projection phase at 13.1% with 16.67% warp
+residency. Past both, the INT4 projections are a **precision** decision, not a staging one.
+Decode: the GEMV's remaining gap to bandwidth (P2), unchanged, and take the `ncu --set full`
+pass first. P5 is still last at this context length and still would not be at 32k.
 
 ### P1 — Warp-per-row mapping for the INT4 GEMV · **LANDED 2026-10-31** · measured 6.4x prefill / 5.5x decode
 
@@ -429,8 +481,8 @@ should be added to the harness the way GLM-4's was.
 ### P2 — Close the rest of the INT4 GEMV's gap to bandwidth · reasoned 1.5–2.4x on top of P1 · **decode-only since P4** · cost: 2–4 days, uncertain
 
 Scope note: this is the GEMV, so since P4 it affects **decode only** — prefill at
-`num_tokens == 64` routes to the batched GEMM, whose own limiter is P7. It is still the top
-decode candidate (the INT4 projections are 93.2% of decode's shape of work; see §4), and
+`num_tokens == 64` routes to the batched GEMM, whose own limiter is P7 (whose split-K has
+landed; see there). It is still the top decode candidate (the INT4 projections are 93.2% of decode's shape of work; see §4), and
 nothing below has been re-measured since P1.
 
 The kernel now sits at **36.6% of peak DRAM** with 88% warp residency and 29% SM
@@ -488,10 +540,11 @@ the GPU idle, and the single-threaded `s_ld` cumulative sum plus the forward sub
 per-`t` barrier are the serial parts. Splitting heads across more blocks is the next step
 here.
 
-Post-P6 this is the **largest non-projection phase of prefill at 10.1%** (54.0 ms,
-0.27 ms/token) and the second-ranked target overall after P7 — the only phase besides the
-INT4 projections above 3%. Its known headroom (occupancy, two serial parts) is unchanged
-and now worth a day.
+Post-split-K this is the **largest non-projection phase of prefill at 13.1%** (49.6 ms,
+0.25 ms/token), up from 10.1% not because it moved — 517.1 us per launch against 516.3
+before — but because prefill around it shrank 1.29x. It is second only to P7's remaining
+staging items, and still the only phase besides the INT4 projections above 3%. Its known
+headroom (occupancy, two serial parts) is unchanged and now worth a day.
 
 ### P4 — Batched Tensor-Core INT4 GEMM for prefill · **LANDED 2026-10-31** · measured 3.9x further on prefill
 
@@ -525,8 +578,11 @@ the logit range. So the default is off, and the switch is left in place with bot
 recorded next to it.
 
 Open on this candidate: the kernel runs at ~15% of TF32 peak and ~6% of DRAM peak, so it is
-bound by its staging path, not the Tensor Cores. That is now **P7**, the top open candidate —
-with P3 and P6 landed, this kernel is 85.9% of prefill again.
+bound by its staging path, not the Tensor Cores. That became **P7** — where the profile
+showed the first reading to be misleading (the Tensor *pipe* is 74.5% busy while delivering
+only 15% of nominal peak, so the instruction is the limit, not the staging) and the actual
+first limiter to be the grid. P7's split-K has since landed; its remaining items still own
+82.2% of prefill.
 
 ### P5 — Flash-decode the 256-wide gated attention · reasoned; **now 5.6% of decode at ctx 2048**, was 1.1% before P1 · cost: 3–5 days
 
@@ -622,7 +678,7 @@ written into the conv kernel's header that is **false** (input t feeds outputs t
 pointing `d_out` at `d_x` corrupts the sliding window). The contract now says the opposite
 and a test pins it.
 
-### P7 — The batched INT4 GEMM: not enough blocks, then bank conflicts · **TOP open candidate: 85.9% of prefill** · **PROFILED 2026-10-31**, neither predicted suspect · reasoned 1.5–1.9x · cost: 2–4 days
+### P7 — The batched INT4 GEMM: not enough blocks, then bank conflicts · **item 1 (split-K) LANDED 2026-10-31, measured 1.29x on prefill; items 2–4 open and now reach 82.2% of prefill**
 
 With P6 in, prefill has no launch-bound phase left and the INT4 projections are 85.9% of it
 again — at 2.33 ms/token instead of the 119.0 this investigation started from. The kernel is
@@ -705,26 +761,119 @@ the fix is parallelism, not staging.
 
 #### Ranked work, with the profile behind each item
 
-1. **Split-K, or any scheme that makes the grid bigger than `M/64`.** This is the only item
-   that addresses `down_proj` and the two 4096-wide projections — 44% of the INT4 subtotal —
-   and it is the one with a clean target: bring 64-block shapes to the 192-block shape's
-   12.1 TFLOP/s, i.e. **~1.85x on those phases**. `down_proj` is the natural case, since
-   K = 12288 splits 4 ways into exactly `gate_proj`'s 128-step K loop. Needs an FP32
-   reduction across splits, which is a numerics change (a different summation order), so it
-   is NOT bitwise — size the tolerance against `BatchedPrefillMatchesSequential` as P4 did.
+1. **Split-K · LANDED 2026-10-31 · measured 1.29x on prefill, 1.14–2.84x per shape.**
+   See the subsection below.
 2. **Pad the two staging leading dimensions** (`kBK` 32 → 36, `kBN` 64 → 68, or a swizzle).
-   Worth ~1.34x on `gate_proj`, and it raises the ceiling the split-K shapes converge toward.
+   **Now the top open item, and worth more than when it was written**: it was ~1.34x on the
+   12288-wide shapes only, because they were the only ones whose Tensor pipe was saturated;
+   after split-K every INT4 projection is, so the same 1.34x applies to 82.2% of prefill.
    **Free in occupancy:** shared goes 16.38 → ~18 KB/block and the block limit stays 5
    (registers also cap at 5, 95/thread), so nothing is lost. This one IS bitwise — it only
-   moves where values live.
+   moves where values live. The profile is unchanged by split-K: `ncu` on the split
+   `down_proj` reports the identical 34,676,736 of 45,735,936 excessive wavefronts (75.8%),
+   as it must, since slicing the K loop changes how many blocks stage tiles, not how a tile
+   is laid out.
 3. **Coalesce the `packed` reads.** 1,966,080 excessive sectors, 21% of 9,535,488 (est.
    19.6% / 10.7%). Four consecutive lanes read four consecutive words of ONE output row and
    then jump a whole row, so each quad touches its own sector. This *is* the N-major B-tile
-   suspect this entry originally named — it is real, and it is third.
+   suspect this entry originally named — it is real, and it is third. Also unchanged by
+   split-K (same sector counts).
 4. **Ruled out: the A-tile re-read count.** DRAM throughput is 7.85% / 4.20% and the L2 hit
    rate 86.07% / 83.62% at 13.1% of L2 throughput. The 192 MB of L2 activation re-reads that
    `BLOCK_N = 64` implies are not costing anything measurable. P4's balance argument was
-   right; leave `BLOCK_N` alone.
+   right; leave `BLOCK_N` alone. Split-K does not change it either: DRAM went 4.20% → 8.72%
+   and the L2 hit rate 83.62% → 86.85% on `down_proj`, both still nowhere near a limit.
+
+#### P7 item 1 — Split-K · **LANDED 2026-10-31** · measured 1.29x on prefill
+
+`grid.z` now carries `splits` disjoint K slices; each writes its own `[T, M]` fp32 plane of a
+caller-owned partials buffer and a second kernel sums the planes. Paired micro-benchmark,
+same binary, T = 64, mean of 30 (`research/perf/prof_batched_int4.exe <M> <K> 64 30 32 {1,0}`,
+where the last argument is 1 for the single-split path and 0 for the launcher's rule):
+
+| shape | base grid | splits | single-split | split-K | | GFLOP/s |
+|---|---|---|---|---|---|---|
+| `mlp.gate/up_proj` 12288x4096 | 192 | **1** | 518.1 us | 519.2 us | — | 12,434 → 12,408 |
+| `fa.q_proj` / `la.in_proj_qkv` 8192x4096 | 128 | 3 | 396.2 us | 346.2 us | **1.14x** | 10,840 → 12,407 |
+| `la.out_proj` / `fa.o_proj` 4096x4096 | 64 | 3 | 319.6 us | 179.9 us | **1.78x** | 6,719 → 11,940 |
+| `mlp.down_proj` 4096x12288 | 64 | 3 | 959.1 us | 516.9 us | **1.86x** | 6,718 → 12,463 |
+| `fa.k/v_proj` 1024x4096 | 16 | 8 | 288.3 us | 101.4 us | **2.84x** | 1,862 → 5,293 |
+| (2048x4096, for the trend) | 32 | 6 | 294.7 us | 113.5 us | **2.60x** | 3,644 → 9,464 |
+
+**Everything lands at 12.3–12.5 TFLOP/s, which was the 192-block shape's number all along.**
+That was the target this item was given, and it is also its ceiling: `ncu` on the split
+`down_proj` now reports *Tensor is the highest-utilized pipeline (76.3%)*, where the
+unsplit one read 31.8% SM throughput and `gate_proj` already read 74.5%. The narrow shapes
+have converged onto the wide ones' limiter, which is the instruction, not the grid. The two
+smallest shapes do not reach it — 1024x4096 tops out at 5,293 GFLOP/s even at 8 splits,
+because 537 MFLOP cannot amortize 128 blocks' worth of epilogue — but they are 4.9% of
+prefill and they still gained the most.
+
+`ncu --set full` on `down_proj` (4096x12288), the shape this item was aimed at, before and
+after — the whole occupancy deficit is gone:
+
+| | single-split | split-K (3) |
+|---|---|---|
+| grid / waves per SM | 64 / 0.27 | **192 / 0.80** |
+| theoretical occupancy | 41.67% | 41.67% |
+| **achieved occupancy** | 11.13% | **30.95%** |
+| achieved active warps per SM (of 48) | 5.33 | **14.85** |
+| Compute (SM) throughput | 31.80% | **76.29%** |
+| L1/TEX throughput | 30.30% | 70.15% |
+| DRAM throughput | 4.20% | 8.72% |
+| L2 hit rate | 83.62% | 86.85% |
+| excessive shared wavefronts | 75.8% | 75.8% — *untouched, see item 2* |
+
+Those are `gate_proj`'s numbers (30.32% occupancy, 73.36% SM throughput, 3.62 warps per
+scheduler) reproduced on a shape that was at a third of them.
+
+**The split count is chosen by the launcher, never per call site** (extension pattern #2),
+from a cost model calibrated on the sweep rather than a constant:
+
+    cost(s) = ceil(s * base_grid / sm_count) * k_per_split(s)
+
+— how many blocks pile onto the most-loaded SM, times how much K each one owns — minimized
+over the candidates, **ties going to the smallest `s`**. Three things that model has to get
+right and does. (a) `mlp.gate_up` at base grid 192 is a tie between 1 and 2 splits, and
+measurement agrees it should not split: 2 splits is 0.8% *slower*, inside this machine's
+drift, and the tie-break keeps the bitwise path for the phase that is 37.1% of prefill.
+(b) 2 splits at base grid 128 puts 256 blocks into a 240-slot wave and measured **422 us
+against 400 for no split at all** — throughput is not monotone in grid size, and a naive
+"grow the grid to one wave" rule picks exactly that case. (c) nothing beyond ~4 blocks/SM
+helps, so the grid is capped at 8 blocks/SM, which is also what bounds the scratch.
+
+**Determinism, deliberately, over `atomicAdd`.** The cross-split reduction is a second
+kernel summing the planes in ascending split order, one thread per output element. An
+atomic epilogue would have been shorter and needed no buffer, but it is neither bitwise
+stable nor run-to-run reproducible, and this engine's gates compare logits.
+`SplitKIsRunToRunDeterministic` pins it with `memcmp` across repeated launches.
+
+**Not bitwise, and slightly MORE accurate** — the same shape of result P1 had. Slicing the K
+reduction reassociates an fp32 sum, so `BatchedPrefillMatchesSequential` had to move; it
+moved the right way, because 3 slices summed and then added is shallow pairwise summation
+where the single-split kernel ran one long accumulation:
+
+| | before | after |
+|---|---|---|
+| cosine | 0.999993 | **0.999995** |
+| `max|dlogit|` | 0.0875101 | **0.0831532** |
+| as a share of the 17.2637 logit range | 0.506902% | **0.481664%** |
+
+For scale: P4's TF32 activation truncation moved that figure 0.458% → 0.507% and was
+accepted. This moved it back to 0.482%. `MultiStepDecodeParity` is unchanged (min cosine
+0.999905, argmax 16/16) because decode never reaches this kernel.
+
+**Scratch, and where it lives.** `[splits, T, M]` fp32, owned by `LinearDispatcher`
+alongside the FP8 per-token scale buffer it already owned — quantization-path state no
+caller should know about. Sized **once at construction from the device, not per
+projection**: the rule caps `splits * base_grid` at the grid cap, and the tiling caps
+`T * M` at `base_grid * kBM * kBN`, so `kMaxGridBlocksPerSm * sm_count * kBM * kBN` floats
+(**6 MB** on a 48-SM part) bounds every shape this checkpoint can ask for, whatever M, K and
+T are. That bound is exactly tight enough that the buffer never clamps the rule.
+
+**Gates.** validation-release **570/570** (563 + 7 new in
+`tests/validation/test_sym_int4_linear.cpp`), benchmark-release 34/34,
+integration-release 61/61, `Qwen35Hybrid.*` 9/9.
 
 ### Not pursued
 
@@ -741,8 +890,8 @@ the fix is parallelism, not staging.
 
 | path | what |
 |---|---|
-| `src/kernels/sym_int4_linear.cu` | **P1 + P4.** One warp per output row for the GEMV (templated on whether `group_size` is word-aligned; no thread-per-row path remains), plus `sym_int4_gemm_batched_kernel`, the TF32 batched GEMM with the `kSplitActivations` precision switch. |
-| `src/core/ops_dispatcher.cpp` / `.h` | `COMPRESSED_TENSORS_INT4` routes to the batched GEMM at/above `batched_gemm_threshold`; E8W5 is now the only format that still sweeps. |
+| `src/kernels/sym_int4_linear.cu` / `.cuh` | **P1 + P4 + P7a.** One warp per output row for the GEMV (templated on whether `group_size` is word-aligned; no thread-per-row path remains), plus `sym_int4_gemm_batched_kernel`, the TF32 batched GEMM with the `kSplitActivations` precision switch — and now the split-K axis on `grid.z`, `sym_int4_splitk_reduce_kernel` (fixed-order, no atomics), `choose_splits` (the one cost-model rule, with the measured table behind it in the comment) and `sym_int4_gemm_splitk_workspace_floats()`. One kernel body: `gridDim.z == 1` is passed `k_per_split == K`, so the single-split path is the pre-split-K launch verbatim. |
+| `src/core/ops_dispatcher.cpp` / `.h` | `COMPRESSED_TENSORS_INT4` routes to the batched GEMM at/above `batched_gemm_threshold`; E8W5 is now the only format that still sweeps. **P7a:** owns `d_splitk_partials` (a `DeviceBuffer<float>`, Roadmap #3), allocated in the ctor for int4 checkpoints only and sized from the device once, and passes it on every batched int4 call with `force_splits = 0`. |
 | `src/kernels/ssm_kernels.cu` | **P3 + P6.** `s_QK` and `s_dC`/`s_b`: the Gram tile and decay vectors the kernel used to recompute per value channel. Plus `causal_conv1d_chunk_kernel` (the whole chunk's depthwise conv in one launch, ring carried in and out once) and the token axis on `split_norm_broadcast_kernel` / `gated_delta_logdecay_kernel`. |
 | `src/kernels/full_attention.cu` / `.cuh` | **P6.** Token axis on `grid.y` for `qg_split`, `rope_partial`, `kv_append` and `full_attention_decode`, with the head stride taken from `gridDim.x` so `grid.y == 1` is the untouched decode launcher. One body each — no second copy to drift. The batched attention's HARD CONTRACT (the chunk's K/V must already be appended) is in the header. |
 | `src/kernels/bf16_linear.cu` / `.cuh` | **P6.** `launch_bf16_gemv_batched`: the same warp-per-row FP32 GEMV with a token axis, deliberately NOT the TF32 `launch_bf16_gemm_batched`, so `in_proj_a`/`in_proj_b` stay bitwise per row. The header says why. |
@@ -750,7 +899,7 @@ the fix is parallelism, not staging.
 | `tests/validation/test_ssm_chunk_assembly.cpp` | **new, 13 tests.** The linear-attention chunk assembly: chunk conv1d, batched split/normalize, batched bf16 GEMV, batched log-decay, width-agnostic sigmoid. Each against the single-token launcher BYTE FOR BYTE and against an FP64 reference, over ragged token counts, both conv widths and a ragged channel count. |
 | `tests/validation/test_full_attention_chunk.cpp` | **new, 9 tests.** The gated full-attention chunk: `qg_split` (including the query\|gate layout itself), batched partial RoPE (including the pass-through tail beyond `rotary_dim`, and the KV head count), batched `kv_append` (including that carried history outside the window survives), and the batched attention against both the sweep and FP64, plus a GQA-mapping test that zeroes one KV group's V plane. |
 | `tests/validation/test_gated_delta_chunk.cpp` | **new, 5 tests.** This kernel had no CTest coverage either (`tests/standalone/test_gated_delta_chunk.cu` carries its own private COPY of it, so it cannot catch a production regression). Drives the real launcher against an FP64 sequential single-token recurrence: C=1 collapse, partial chunk, exact chunk, state carry across boundaries, and both decay extremes. |
-| `tests/validation/test_sym_int4_linear.cpp` | **new, 8 tests.** This format had no CTest coverage at all before (its only test was in `tests/standalone/`, which CTest does not run): GEMV and batched GEMM vs an FP64 reference on the real shapes, every group size including one that splits an int32 word, ragged token/output/reduction edges, `BatchedAgreesWithGemvRowByRow`, and the residual-accumulate contract. |
+| `tests/validation/test_sym_int4_linear.cpp` | **15 tests** (8 for P4, **+7 for P7a**). This format had no CTest coverage at all before (its only test was in `tests/standalone/`, which CTest does not run): GEMV and batched GEMM vs an FP64 reference on the real shapes, every group size including one that splits an int32 word, ragged token/output/reduction edges, `BatchedAgreesWithGemvRowByRow`, and the residual-accumulate contract. The split-K seven: the real shapes at forced splits 1/2/3 against both FP64 and the single-split path; ragged slices (a `K` the split count does not divide, a `K` that is not a multiple of `kBK`, and a scale group wider than a slice); `SplitKSingleSplitIsBitwiseIdentical` (`memcmp`, three ways of asking for one split); `SplitKIsRunToRunDeterministic` (`memcmp` across repeats — the contract that forbids `atomicAdd`); the rule's two jobs, predicted from the public workspace bound rather than a hardcoded SM count; the residual accumulate applied exactly once; and a deliberately undersized workspace, which must cost throughput and never correctness. |
 | `tests/integration/test_qwen3_5_hybrid_integration.cpp` | `BatchedPrefillMatchesSequential`: exact-argmax assertion replaced by cosine + normalized `max|dlogit|` + reciprocal top-5 membership, and it now prints the top-2 margin. |
 | `src/core/phase_profiler.h` | Header-only CUDA-event phase profiler, `BLACKWELL_PROFILE=1`. Contracts in the header: flat non-overlapping regions, no sync until report, single-threaded, zero cost when off. |
 | `src/core/engine.cpp` | `PROF_SCOPE` regions in `step_linear_attention`, `step_full_attention`, the three `step_mlp_*`, `step_final_ops`, `step_linear_attention_chunk`, `step_full_attention_chunk` and `run_chunk_hybrid`'s MLP; one `report()` call each in `prefill_status` and `forward_status`. |
@@ -760,9 +909,11 @@ the fix is parallelism, not staging.
 | `research/perf/make_serve_input.py` | Writes a `--serve` stdin script, so the engine can be driven with no Python in the profiled process tree. |
 | `research/perf/bench_delta_rule.cu` + `build_ssm.bat` | Delta-rule kernel vs an FP64 sequential reference, and the bitwise A/B rig: `build_ssm.bat <bench> <path-to-old-ssm_kernels.cu>` builds a second binary against any other copy of the file, and each run dumps its outputs so the two can be compared byte for byte. |
 | `research/perf/bench_batched_int4.cu` | Batched GEMM vs the GEMV sweep and an FP64 reference. `#include`s the production kernel, so there is no second copy of it. Built with `build_inc.bat` (adds `-I src`). |
-| `research/perf/prof_batched_int4.cu` | **P7.** One shape of the batched GEMM, nothing else — no reference, no sweep — so `ncu --set full` (40 replay passes per launch) is practical and sees exactly one kernel name. `prof_batched_int4.exe <out> <in> [T] [iters] [group]`; prints us, weight GB/s and GFLOP/s. The shape-vs-grid table in P7 comes from this. Add `-lineinfo` to the build line for `ncu`'s source attribution. |
-| `research/perf/ncu_p7_gate_12288x4096.txt`, `ncu_p7_down_4096x12288.txt` | **P7.** Raw `ncu --set full` reports for the two MLP shapes, which is where every number in P7 comes from — the 75.8% excessive shared wavefronts, the 11.13% vs 30.32% achieved occupancy, and the 74.5% Tensor-pipe utilization that caps what fixing the first two is worth. |
-| `research/perf/profile_*.txt` | Raw captured profiles. `profile_legacy_paged.txt` is the pre-P1 baseline every "before" number comes from; `profile_landed_16.txt` is post-P1; `profile_p4_16.txt` is post-P4; `profile_p3_16.txt` is post-P3; `profile_p6_16.txt` is post-P6. Note that `profile_p3_16.txt` was taken the day P3 landed and reads 3.96 ms/token, while the same tree re-measured 4.39 when P6 was taken — P6's x-factor uses the paired re-measurement, not this file. |
+| `research/perf/prof_batched_int4.cu` | **P7 + P7a.** One shape of the batched GEMM, nothing else — no reference, no sweep — so `ncu --set full` (40 replay passes per launch) is practical and sees exactly one kernel name. `prof_batched_int4.exe <out> <in> [T] [iters] [group] [splits]`; prints us, weight GB/s and GFLOP/s. Both shape tables in P7 come from this. `splits` runs over the same workspace the engine passes: **0 (default) is the launcher's rule**, 1 forces the single-split path the pre-split-K reports were taken with, > 1 forces a count. Add `-lineinfo` to the build line for `ncu`'s source attribution. |
+| `research/perf/sweep_splitk_int4.cu` | **P7a, new.** Forces every split factor on each of the four real prefill shapes and scores each against the single-split result, which is how `choose_splits`'s cost model was calibrated instead of guessed — including the two cases a naive "grow the grid to one wave" rule gets wrong. Allocates 16x the production bound on purpose, so a forced factor is measured rather than clamped by the buffer. |
+| `research/perf/ncu_p7_gate_12288x4096.txt`, `ncu_p7_down_4096x12288.txt` | **P7.** Raw `ncu --set full` reports for the two MLP shapes on the single-split kernel, which is where every number in P7's profile comes from — the 75.8% excessive shared wavefronts, the 11.13% vs 30.32% achieved occupancy, and the 74.5% Tensor-pipe utilization that caps what fixing the first two is worth. |
+| `research/perf/ncu_p7_splitk_down_4096x12288.txt` | **P7a, new.** The same `down_proj` shape after split-K: grid 64 → 192, achieved occupancy 11.13% → 30.95%, SM throughput 31.80% → 76.29%, *Tensor is the highest-utilized pipeline (76.3%)* — and the shared-memory bank conflicts byte-for-byte unchanged, which is why item 2 is still open and still worth 1.34x. |
+| `research/perf/profile_*.txt` | Raw captured profiles. `profile_legacy_paged.txt` is the pre-P1 baseline every "before" number comes from; `profile_landed_16.txt` is post-P1; `profile_p4_16.txt` is post-P4; `profile_p3_16.txt` is post-P3; `profile_p6_16.txt` is post-P6; `profile_p7a_16.txt` is post-split-K, with `profile_p7a_before_16.txt` its paired pre-split-K re-measurement from the same session (2.46 ms/token, not the 2.71 the post-P6 table records). Note that `profile_p3_16.txt` was taken the day P3 landed and reads 3.96 ms/token, while the same tree re-measured 4.39 when P6 was taken — P6's x-factor uses the paired re-measurement, not this file. |
 
 Reproduce the phase attribution:
 
@@ -816,7 +967,8 @@ cd research/perf && cmd /c "build.bat bench_int4_gemv" && ./bench_int4_gemv.exe
   time in this document.
 - **What the Tensor pipe can actually deliver on this part.** P7 found the pipe 74.5% busy
   while delivering 12.1 TFLOP/s through `wmma` 16x16x8 TF32 with FP32 accumulate, which caps
-  the wide shapes at ~1.34x however good the staging gets. Whether BF16 inputs or INT8
+  the wide shapes at ~1.34x however good the staging gets — and since split-K brought the
+  narrow shapes onto the same wall (76.3% on `down_proj`), that cap is now prefill's. Whether BF16 inputs or INT8
   tensor ops in quantized space lift that, and what either costs against the golden dumps,
   is NOT measured — and it is a numerics decision, since the dequantized INT4 weight is
   currently *exact* in TF32 by construction.
@@ -824,8 +976,9 @@ cd research/perf && cmd /c "build.bat bench_int4_gemv" && ./bench_int4_gemv.exe
   with nothing saturated (SM 18.5%, DRAM 2.1%, FMA 4.8%), because the launch is one block
   per value head — 32 blocks on 48 SMs. Fixing that means splitting heads across blocks and
   attacking the two serial parts (the single-threaded `s_ld` cumsum and the forward
-  substitution's per-`t` barrier); not attempted. Post-P6 it IS the largest non-projection
-  phase of prefill (10.1%) and second only to P7, so the "not where prefill time is" caveat
+  substitution's per-`t` barrier); not attempted. Post-split-K it IS the largest
+  non-projection phase of prefill (13.1%, up from 10.1% because prefill shrank around it)
+  and second only to P7's remaining staging items, so the "not where prefill time is" caveat
   no longer applies.
 - **`pf fa.attend`'s load imbalance.** The batched attention's blocks at larger `t` scan a
   longer context, and that region has the widest run-to-run spread of any in §3 (6.3–11.5 ms
