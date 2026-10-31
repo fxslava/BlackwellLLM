@@ -2,7 +2,8 @@
 
 Per-phase attribution of prefill and decode for `F:/AI/models/Qwen3.5-9B-AWQ-4bit` on this
 engine, and a ranked set of optimization candidates. **Candidates P1, P4, P3 and P6 have
-landed** (2026-10-31); P2, P5 and P7 are open and ranked in §6.
+landed** (2026-10-31); P2, P5 and P7 are open and ranked in §6, P7 with its limiter
+measured rather than guessed.
 
 **Headline.** Two independent defects, both in how this format's weights reach the
 Tensor Cores. First, 97.6% of prefill and 93.2% of decode was one kernel:
@@ -402,11 +403,13 @@ are against the **post-P6** profile in §3, which is a different table from the 
 earlier rankings were written against: after P6 there is no launch-bound phase left in
 prefill, and the INT4 projections are 85.9% of it again.
 
-**The one-line answer to "what next".** Prefill: the batched INT4 GEMM's staging path (P7) —
-it is 85.9% of prefill and runs at ~15% of TF32 peak, and `mlp.gate_up` + `mlp.swiglu_down`
-alone are 57.1%. Decode: the GEMV's remaining gap to bandwidth (P2), unchanged, and take
-the `ncu --set full` pass first. P5 is still last at this context length and still would not
-be at 32k.
+**The one-line answer to "what next".** Prefill: the batched INT4 GEMM (P7), 85.9% of
+prefill — and it is **profiled**, so the work is specified rather than guessed: give it a
+grid bigger than `M/64` (split-K) first, then pad the two staging leading dimensions off the
+bank-width multiple. Expect ~1.85x on the narrow shapes and ~1.34x on the wide ones, where
+the Tensor pipe is already 74.5% busy. Decode: the GEMV's remaining gap to bandwidth (P2),
+unchanged, and take the `ncu --set full` pass first. P5 is still last at this context length
+and still would not be at 32k.
 
 ### P1 — Warp-per-row mapping for the INT4 GEMV · **LANDED 2026-10-31** · measured 6.4x prefill / 5.5x decode
 
@@ -619,27 +622,109 @@ written into the conv kernel's header that is **false** (input t feeds outputs t
 pointing `d_out` at `d_x` corrupts the sliding window). The contract now says the opposite
 and a test pins it.
 
-### P7 — The batched INT4 GEMM's staging path · **now the TOP open candidate: 85.9% of prefill, 57.1% in the MLP alone** · reasoned ~2x, measured limiter · cost: 3–5 days
+### P7 — The batched INT4 GEMM: not enough blocks, then bank conflicts · **TOP open candidate: 85.9% of prefill** · **PROFILED 2026-10-31**, neither predicted suspect · reasoned 1.5–1.9x · cost: 2–4 days
 
 With P6 in, prefill has no launch-bound phase left and the INT4 projections are 85.9% of it
-again — but at 2.33 ms/token instead of the 119.0 this investigation started from. The
-kernel is `sym_int4_gemm_batched_kernel` (`src/kernels/sym_int4_linear.cu`), the one P4
-added, and `ncu` already says where it stands: **~15% of TF32 peak and ~6% of DRAM peak**.
-Neither limit is near, so it is bound by how the tiles reach the Tensor Cores, not by the
-Tensor Cores or by bandwidth.
+again — at 2.33 ms/token instead of the 119.0 this investigation started from. The kernel is
+`sym_int4_gemm_batched_kernel` (`src/kernels/sym_int4_linear.cu`), the one P4 added.
+`mlp.gate_up` (159.4 ms, 29.7%) and `mlp.swiglu_down` (146.8 ms, 27.4%) carry it, with
+`la.in_proj_qkv_z` a third at 14.1%.
 
-Two phases carry it: `mlp.gate_up` (159.4 ms, 29.7%) and `mlp.swiglu_down` (146.8 ms,
-27.4%), the 12288x4096 and 4096x12288 projections. `la.in_proj_qkv_z` is a third at 14.1%.
+**The profile was taken before writing anything, and it ruled out both suspects this entry
+originally named.** Raw reports: `research/perf/ncu_p7_gate_12288x4096.txt` and
+`ncu_p7_down_4096x12288.txt`; driver: `research/perf/prof_batched_int4.cu`.
 
-- Where to look, in order: the B-tile stage (this format packs **N-major**, so the tile is
-  assembled by walking each output row's words along K — see P4 — which is the part with no
-  AWQ analogue to copy), then the A-tile re-read count (BLOCK_N = 64 re-reads a 1 MB
-  activation tile 192 times for a 12288-wide projection, ~192 MB through L2 against 28 MB of
-  weight from DRAM; the two are within ~2x, which was deliberate, but it is worth
-  re-deriving now that nothing else is in the way).
-- To confirm first: `ncu --set full` on `sym_int4_gemm_batched_kernel` at the two MLP shapes.
-  P2's history is the argument for this — four GEMV variants were written blind and none
-  helped. Do not write a variant before the profile.
+#### What the shapes alone already say
+
+One launch per shape at the prefill tile T = 64, unprofiled, mean of 30:
+
+| shape | grid | waves/SM | time | weight GB/s | GFLOP/s |
+|---|---|---|---|---|---|
+| `mlp.gate/up_proj` 12288x4096 | 192 | 0.80 | 533 us | 53.1 | **12,080** |
+| `fa.q_proj` / `la.in_proj_qkv` 8192x4096 | 128 | 0.53 | 432 us | 43.7 | **9,938** |
+| `la.out_proj` / `fa.o_proj` 4096x4096 | 64 | 0.27 | 328 us | 28.7 | **6,539** |
+| `mlp.down_proj` 4096x12288 | 64 | 0.27 | 988 us | 28.6 | **6,518** |
+
+**Throughput is a function of the grid size and nothing else.** The last two rows differ by
+3x in K and by 3x in total work, and deliver the *same* GFLOP/s to three digits, because
+they launch the same 64 blocks. The grid is `(M/BLOCK_M_out, T/64)` = `(M/64, T/64)`, and at
+the prefill tile `grid.y == 1` — so **the entire GEMM's parallelism is `M/64` blocks.** With
+128 threads per block and a 5-blocks-per-SM occupancy limit, 48 SMs offer 240 block slots:
+`down_proj` fills 27% of them, `gate_proj` 80%, and nothing ever reaches a second wave to
+hide the tail. There is no split-K.
+
+`ncu` confirms it where it hurts most — `down_proj` (4096x12288), the 27.4% phase:
+
+| | `gate_proj` 12288x4096 | `down_proj` 4096x12288 |
+|---|---|---|
+| grid / waves per SM | 192 / 0.80 | **64 / 0.27** |
+| theoretical occupancy | 41.67% | 41.67% |
+| **achieved occupancy** | 30.32% | **11.13%** |
+| active warps per scheduler (of 12) | 3.62 | **1.33** |
+| Compute (SM) throughput | 73.36% | **31.80%** |
+| L1/TEX throughput | 67.52% | 30.30% |
+| DRAM throughput | 7.85% | 4.20% |
+| L2 hit rate | 86.07% | 83.62% |
+
+#### Then: 76% of all shared-memory traffic is bank conflicts
+
+Identical on both shapes (it is structural, not shape-dependent): **34,676,736 of 45,735,936
+shared wavefronts are excessive — 75.8%**, which is `ncu`'s top-ranked recommendation on both
+(est. 74.4% / 75.6%). Attributed by SASS mnemonic:
+
+| | share of excessive | actual wavefronts | ideal | N-way |
+|---|---|---|---|---|
+| WMMA fragment loads (`LD.E`, 80 inst) | **86.2%** | 37.75M | 7.86M | **8.0** |
+| `Bs` staging stores (`STS`, 12 inst) | 13.6% | 7.86M | 3.15M | 4.0 |
+| `Cs` epilogue (`ST.E.64`) | 0.2% | 0.10M | 0.02M | 8.0 |
+
+The cause is one line of arithmetic repeated twice. **Both staging arrays have a leading
+dimension that is an exact multiple of 32 floats** — `As_hi` is `ld = kBK = 32`, `Bs` is
+`ld = kBN = 64` — and 32 floats is exactly the 128-byte shared-memory bank width, so every
+row of every fragment starts in bank 0. `load_matrix_sync` then reads 8 or 16 rows that all
+alias the same bank: 8-way. The `Bs` store is the same mistake seen from the other side —
+a thread scatters 8 dequantized values *down a column* with stride `kBN`, and the four lanes
+that share an output column `n` (because `n = i / 4`) hit one bank: 4-way.
+
+#### Why this is worth less than it looks, and where the real ceiling is
+
+On `gate_proj` the **Tensor pipe is already 74.5% utilized** (`sm__pipe_tensor_cycles_active`
+74.49%, 6,291,456 tensor instructions — four hardware ops per `wmma::mma_sync`). So removing
+*all* shared-memory inflation on that shape buys at most **1/0.745 = 1.34x**: the Tensor pipe
+is the next wall, immediately. The "~15% of TF32 peak" figure in P4 is therefore misleading
+as a headroom estimate — the pipe is near saturation while *delivering* 12.1 TFLOP/s, which
+means the limit is the instruction, not the staging: `wmma` 16x16x8 TF32 with FP32 accumulate
+yields ~1024 FLOP per hardware op and TF32 is rate-limited on this consumer part. Going past
+1.34x on the wide shapes is a **precision decision** (BF16 inputs, or INT8 tensor ops in
+quantized space the way `awq_gemv_kernel` already accumulates), not a staging one — and the
+weights are *exact* in TF32 by construction (see P4's PRECISION note), so that trade has to
+be argued on numerics.
+
+On the narrow shapes the Tensor pipe is only 31.8% busy, so there the ceiling is ~3.1x and
+the fix is parallelism, not staging.
+
+#### Ranked work, with the profile behind each item
+
+1. **Split-K, or any scheme that makes the grid bigger than `M/64`.** This is the only item
+   that addresses `down_proj` and the two 4096-wide projections — 44% of the INT4 subtotal —
+   and it is the one with a clean target: bring 64-block shapes to the 192-block shape's
+   12.1 TFLOP/s, i.e. **~1.85x on those phases**. `down_proj` is the natural case, since
+   K = 12288 splits 4 ways into exactly `gate_proj`'s 128-step K loop. Needs an FP32
+   reduction across splits, which is a numerics change (a different summation order), so it
+   is NOT bitwise — size the tolerance against `BatchedPrefillMatchesSequential` as P4 did.
+2. **Pad the two staging leading dimensions** (`kBK` 32 → 36, `kBN` 64 → 68, or a swizzle).
+   Worth ~1.34x on `gate_proj`, and it raises the ceiling the split-K shapes converge toward.
+   **Free in occupancy:** shared goes 16.38 → ~18 KB/block and the block limit stays 5
+   (registers also cap at 5, 95/thread), so nothing is lost. This one IS bitwise — it only
+   moves where values live.
+3. **Coalesce the `packed` reads.** 1,966,080 excessive sectors, 21% of 9,535,488 (est.
+   19.6% / 10.7%). Four consecutive lanes read four consecutive words of ONE output row and
+   then jump a whole row, so each quad touches its own sector. This *is* the N-major B-tile
+   suspect this entry originally named — it is real, and it is third.
+4. **Ruled out: the A-tile re-read count.** DRAM throughput is 7.85% / 4.20% and the L2 hit
+   rate 86.07% / 83.62% at 13.1% of L2 throughput. The 192 MB of L2 activation re-reads that
+   `BLOCK_N = 64` implies are not costing anything measurable. P4's balance argument was
+   right; leave `BLOCK_N` alone.
 
 ### Not pursued
 
@@ -675,6 +760,8 @@ Two phases carry it: `mlp.gate_up` (159.4 ms, 29.7%) and `mlp.swiglu_down` (146.
 | `research/perf/make_serve_input.py` | Writes a `--serve` stdin script, so the engine can be driven with no Python in the profiled process tree. |
 | `research/perf/bench_delta_rule.cu` + `build_ssm.bat` | Delta-rule kernel vs an FP64 sequential reference, and the bitwise A/B rig: `build_ssm.bat <bench> <path-to-old-ssm_kernels.cu>` builds a second binary against any other copy of the file, and each run dumps its outputs so the two can be compared byte for byte. |
 | `research/perf/bench_batched_int4.cu` | Batched GEMM vs the GEMV sweep and an FP64 reference. `#include`s the production kernel, so there is no second copy of it. Built with `build_inc.bat` (adds `-I src`). |
+| `research/perf/prof_batched_int4.cu` | **P7.** One shape of the batched GEMM, nothing else — no reference, no sweep — so `ncu --set full` (40 replay passes per launch) is practical and sees exactly one kernel name. `prof_batched_int4.exe <out> <in> [T] [iters] [group]`; prints us, weight GB/s and GFLOP/s. The shape-vs-grid table in P7 comes from this. Add `-lineinfo` to the build line for `ncu`'s source attribution. |
+| `research/perf/ncu_p7_gate_12288x4096.txt`, `ncu_p7_down_4096x12288.txt` | **P7.** Raw `ncu --set full` reports for the two MLP shapes, which is where every number in P7 comes from — the 75.8% excessive shared wavefronts, the 11.13% vs 30.32% achieved occupancy, and the 74.5% Tensor-pipe utilization that caps what fixing the first two is worth. |
 | `research/perf/profile_*.txt` | Raw captured profiles. `profile_legacy_paged.txt` is the pre-P1 baseline every "before" number comes from; `profile_landed_16.txt` is post-P1; `profile_p4_16.txt` is post-P4; `profile_p3_16.txt` is post-P3; `profile_p6_16.txt` is post-P6. Note that `profile_p3_16.txt` was taken the day P3 landed and reads 3.96 ms/token, while the same tree re-measured 4.39 when P6 was taken — P6's x-factor uses the paired re-measurement, not this file. |
 
 Reproduce the phase attribution:
@@ -719,11 +806,20 @@ cd research/perf && cmd /c "build.bat bench_int4_gemv" && ./bench_int4_gemv.exe
   `full_attention_decode_kernel`'s serial-over-context loop dominates.
 - **P2's actual limiter.** Four variants narrowed it by elimination; identifying it needs the
   `ncu --set full` pass named in P2. Do not write a fifth variant before that profile.
-- **The batched GEMM's own ceiling, i.e. all of P7.** It runs at ~15% of TF32 peak and ~6%
-  of DRAM peak, so it is staging-bound. Which of the two staging paths (B-tile assembly vs.
-  the A-tile re-read count) is the limiter has NOT been measured; the `ncu --set full` pass
-  named in P7 is the next instrument to take, and P2's four-blind-variants history is the
-  argument for taking it first.
+- ~~**The batched GEMM's own ceiling, i.e. all of P7.**~~ **Measured 2026-10-31** — see P7.
+  It was neither of the two staging paths this document guessed at: the first limiter is
+  that the grid is `M/64` blocks at the prefill tile (0.27–0.80 waves per SM, 11–30% achieved
+  occupancy, and throughput that is a function of grid size alone), the second is that 75.8%
+  of all shared-memory wavefronts are bank conflicts because both staging leading dimensions
+  are exact multiples of the 32-float bank width. The A-tile re-read count is ruled out
+  (DRAM 4–8%, L2 hit 84–86%). Taking the profile first was the right call for the second
+  time in this document.
+- **What the Tensor pipe can actually deliver on this part.** P7 found the pipe 74.5% busy
+  while delivering 12.1 TFLOP/s through `wmma` 16x16x8 TF32 with FP32 accumulate, which caps
+  the wide shapes at ~1.34x however good the staging gets. Whether BF16 inputs or INT8
+  tensor ops in quantized space lift that, and what either costs against the golden dumps,
+  is NOT measured — and it is a numerics decision, since the dequantized INT4 weight is
+  currently *exact* in TF32 by construction.
 - **The delta-rule kernel's remaining occupancy.** After P3 it sits at 16.67% warp residency
   with nothing saturated (SM 18.5%, DRAM 2.1%, FMA 4.8%), because the launch is one block
   per value head — 32 blocks on 48 SMs. Fixing that means splitting heads across blocks and
