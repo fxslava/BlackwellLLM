@@ -274,13 +274,16 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
 
         // Chunked-prefill staging. Sized to the token tile (m_token_capacity) so
         // run_chunk_hybrid holds a whole chunk: the batched in_proj outputs
-        // (qkv/z), the token-major q/k/v/o chunk buffers the delta kernel reads,
-        // the per-(token,head) decay/write scalars, and the per-head UT-solve
-        // scratch (64 == the kernel's intra-chunk tile). Width 1 when batching is
-        // off, so this is a negligible allocation for the batch=1 decode build.
+        // (qkv/z/a), the chunk-wide conv1d output, the token-major q/k/v/o chunk
+        // buffers the delta kernel reads, the per-(token,head) decay/write
+        // scalars, and the per-head UT-solve scratch (64 == the kernel's
+        // intra-chunk tile). Width 1 when batching is off, so this is a negligible
+        // allocation for the batch=1 decode build.
         constexpr size_t kDeltaChunk = 64;
         const size_t kdim = L.key_head_dim, vdim = L.value_head_dim;
         d_ssm_qkv_batch.allocate(tc * conv_dim);
+        d_ssm_qkv_conv_batch.allocate(tc * conv_dim);
+        d_ssm_a_batch.allocate(tc * H);
         d_ssm_z_batch.allocate(tc * v_dim);
         d_ssm_o_batch.allocate(tc * v_dim);
         d_ssm_chunk_q.allocate(tc * H * kdim);
@@ -1293,11 +1296,14 @@ EngineStatus BlackwellEngine::Impl::run_chunk_hybrid(const int* token_ids, int s
 
 // ----------------------------------------------------------------------------
 // Linear-attention layer over a CHUNK. Mirrors step_linear_attention but widens
-// the whole layer to num_tokens rows: batched norm/in-proj, a per-token sweep for
-// the strictly-sequential conv1d ring + split/normalize (scattered token-major
-// into the chunk buffers), ONE chunked delta-rule launch to carry the recurrent
-// state across the chunk, then batched gated-RMSNorm + out_proj. seq_id selects
-// the branch's recurrent/conv slice; the state carries across chunks via the pool.
+// the whole layer to num_tokens rows, with NO per-token launch left: batched
+// norm/in-projections, one chunk-wide conv1d (the ring is carried in and out once)
+// + one batched split/normalize writing token-major, ONE chunked delta-rule launch
+// to carry the recurrent state across the chunk, then batched gated-RMSNorm +
+// out_proj. Every stage reproduces the single-token path bitwise -- the two
+// genuinely order-dependent recurrences, the conv ring and S, are carried inside
+// their kernels rather than across launches. seq_id selects the branch's
+// recurrent/conv slice; the state carries across chunks via the pool.
 // ----------------------------------------------------------------------------
 EngineStatus BlackwellEngine::Impl::step_linear_attention_chunk(int layer_idx, int start_pos,
                                                                 int num_tokens, int seq_id) {
@@ -1338,37 +1344,43 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention_chunk(int layer_idx, i
     blackwell::ssm::launch_bf16_to_f32(arena.get_weight_ptr(la + "A_log"),   d_A_log_f32,   Hh);
     }
 
-    // 3. per token: conv1d ring advance (sequential -- the ring carries within AND
-    //    across chunks), split+L2-normalize, decay a and write-strength beta,
-    //    scattered token-major into the chunk buffers the delta kernel consumes.
-    //    Everything runs on the default stream, so the async copies are ordered
-    //    with the kernels that produce the single-token d_ssm_* they read.
-    { PROF_SCOPE("pf la.token_loop (conv+split+ab)");
-    for (int t = 0; t < N; ++t) {
-        const float* xn = d_X_norm + (size_t)t * hidden;
-        launch_bf16_gemv_kernel(arena.get_weight_ptr(la + "in_proj_a.weight"), xn, d_ssm_a, Hh, (int)hidden);
-        launch_bf16_gemv_kernel(arena.get_weight_ptr(la + "in_proj_b.weight"), xn, d_ssm_b, Hh, (int)hidden);
-        blackwell::ssm::launch_sigmoid_inplace(d_ssm_b, Hh);                  // b -> beta
-        blackwell::ssm::launch_gated_delta_logdecay(d_ssm_a, d_dt_bias_f32, d_A_log_f32,
-                                                    d_ssm_chunk_logdecay + (size_t)t * Hh, Hh);
-        CUDA_CHECK_RETURN(cudaMemcpyAsync(d_ssm_chunk_beta + (size_t)t * Hh, d_ssm_b,
-                                          (size_t)Hh * sizeof(float), cudaMemcpyDeviceToDevice));
-
-        float* qkv_row = d_ssm_qkv_batch + (size_t)t * conv_dim;
-        blackwell::ssm::launch_causal_conv1d_update(qkv_row, d_conv, d_conv_w_f32, /*bias=*/nullptr,
-                                                    d_ssm_qkv_conv, (int)conv_dim, Kw, /*silu=*/true);
-        blackwell::ssm::launch_ssm_split_norm_broadcast(d_ssm_qkv_conv, d_ssm_q, d_ssm_k, d_ssm_v,
-                                                        Kh, Hh, Dk);
-        CUDA_CHECK_RETURN(cudaMemcpyAsync(d_ssm_chunk_q + (size_t)t * Hh * Dk, d_ssm_q,
-                                          (size_t)Hh * Dk * sizeof(float), cudaMemcpyDeviceToDevice));
-        CUDA_CHECK_RETURN(cudaMemcpyAsync(d_ssm_chunk_k + (size_t)t * Hh * Dk, d_ssm_k,
-                                          (size_t)Hh * Dk * sizeof(float), cudaMemcpyDeviceToDevice));
-        CUDA_CHECK_RETURN(cudaMemcpyAsync(d_ssm_chunk_v + (size_t)t * Hh * Dv, d_ssm_v,
-                                          (size_t)Hh * Dv * sizeof(float), cudaMemcpyDeviceToDevice));
-    }
+    // 3. the per-(token, head) scalars: decay a and write strength beta. Both
+    //    in-projections are [Hh, hidden] bf16 and position-INDEPENDENT, so one
+    //    token-batched warp-per-row GEMV each replaces N launches, writing
+    //    token-major [N, Hh] -- which is already the layout the delta kernel
+    //    wants, so the scatter copies this loop used to issue are gone. The
+    //    batched GEMV keeps FP32 lanes and the per-row reduction order (it is NOT
+    //    the TF32 launch_bf16_gemm_batched), so every row is bitwise what the
+    //    per-token sweep produced; sigmoid and logdecay are elementwise and just
+    //    take the wider n.
+    { PROF_SCOPE("pf la.in_proj_ab");
+    launch_bf16_gemv_batched(arena.get_weight_ptr(la + "in_proj_a.weight"), d_X_norm,
+                             d_ssm_a_batch, Hh, hidden, N);
+    launch_bf16_gemv_batched(arena.get_weight_ptr(la + "in_proj_b.weight"), d_X_norm,
+                             d_ssm_chunk_beta, Hh, hidden, N);
+    blackwell::ssm::launch_sigmoid_inplace(d_ssm_chunk_beta, N * Hh);          // b -> beta
+    blackwell::ssm::launch_gated_delta_logdecay(d_ssm_a_batch, d_dt_bias_f32, d_A_log_f32,
+                                                d_ssm_chunk_logdecay, Hh, N);
     }
 
-    // 4. ONE chunked delta-rule launch carries S over the chunk. h_prev == h_out ==
+    // 4. conv1d ring advance + split/L2-normalize over the whole chunk. The conv
+    //    is state-carrying -- the ring carries within AND across chunks -- but it
+    //    is a depthwise causal conv of width Kw over the token axis, so output t
+    //    is a closed form over inputs t-(Kw-1)..t (pre-chunk ones from the ring)
+    //    and the ring is rewritten once from the chunk's last Kw-1 inputs. That
+    //    makes it a one-launch chunk kernel with the per-output sum in the same
+    //    order, hence bitwise equal to the sweep. The split then writes
+    //    token-major straight into the delta kernel's q/k/v buffers.
+    { PROF_SCOPE("pf la.conv_split");
+    blackwell::ssm::launch_causal_conv1d_chunk(d_ssm_qkv_batch, d_conv, d_conv_w_f32,
+                                               /*bias=*/nullptr, d_ssm_qkv_conv_batch,
+                                               (int)conv_dim, Kw, N, /*silu=*/true);
+    blackwell::ssm::launch_ssm_split_norm_broadcast_batched(d_ssm_qkv_conv_batch,
+                                                            d_ssm_chunk_q, d_ssm_chunk_k,
+                                                            d_ssm_chunk_v, Kh, Hh, Dk, N);
+    }
+
+    // 5. ONE chunked delta-rule launch carries S over the chunk. h_prev == h_out ==
     //    the pool slice, so the kernel seeds from and writes back the same state.
     { PROF_SCOPE("pf la.delta_rule");
     blackwell::ssm::launch_gated_delta_chunked_prefill(
@@ -1376,7 +1388,7 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention_chunk(int layer_idx, i
         d_state, d_ssm_chunk_o, d_state, d_ssm_u_scratch, Hh, N, Dk, Dv);
     }
 
-    // 5. batched per-head gated RMSNorm: o = rmsnorm(o * silu(z)) * norm.weight[Dv].
+    // 6. batched per-head gated RMSNorm: o = rmsnorm(o * silu(z)) * norm.weight[Dv].
     //    chunk-o and z_batch are both [N*Hh][Dv] token-major, so a single call over
     //    N*Hh "heads" (gamma repeats per Dv channel) reproduces the per-token norm.
     { PROF_SCOPE("pf la.gated_norm");
@@ -1385,7 +1397,7 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention_chunk(int layer_idx, i
                                                   d_ssm_o_batch, N * Hh, Dv, m_config.rms_norm_eps);
     }
 
-    // 6. batched out_proj, accumulating into the residual stream.
+    // 7. batched out_proj, accumulating into the residual stream.
     { PROF_SCOPE("pf la.out_proj");
     dispatcher.forward(la + "out_proj", d_ssm_o_batch, nullptr, hidden, v_dim, d_X_accum, N);
     }

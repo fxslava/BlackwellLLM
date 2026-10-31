@@ -89,13 +89,16 @@ struct BlackwellEngine::Impl {
     blackwell::DeviceBuffer<float> d_ssm_core, d_ssm_o;
     blackwell::DeviceBuffer<float> d_dt_bias_f32, d_A_log_f32;
     blackwell::DeviceBuffer<float> d_norm_f32, d_conv_w_f32;
-    // CHUNKED-prefill scratch (hybrid + m_token_capacity>1 only). The per-token
-    // in_proj outputs are staged batched (d_ssm_qkv_batch/d_ssm_z_batch), the conv
-    // + split are still swept per token into the single-token d_ssm_* above and
-    // scattered into these token-major chunk buffers, then one chunked-delta kernel
-    // launch evolves the recurrent state over the whole chunk. Widths scale with
-    // m_token_capacity; d_ssm_u_scratch is the per-head [64][Dv] UT-solve scratch.
+    // CHUNKED-prefill scratch (hybrid + m_token_capacity>1 only). The whole layer
+    // stays token-major end to end: the in_proj outputs land batched
+    // (d_ssm_qkv_batch/d_ssm_z_batch/d_ssm_a_batch), the chunk-wide conv1d writes
+    // d_ssm_qkv_conv_batch, the batched split writes the token-major chunk q/k/v
+    // directly, and one chunked-delta launch evolves the recurrent state over the
+    // whole chunk -- so the single-token d_ssm_* buffers above are decode-only and
+    // nothing here is scattered row by row. Widths scale with m_token_capacity;
+    // d_ssm_u_scratch is the per-head [64][Dv] UT-solve scratch.
     blackwell::DeviceBuffer<float> d_ssm_qkv_batch, d_ssm_z_batch, d_ssm_o_batch;
+    blackwell::DeviceBuffer<float> d_ssm_qkv_conv_batch, d_ssm_a_batch;
     blackwell::DeviceBuffer<float> d_ssm_chunk_q, d_ssm_chunk_k, d_ssm_chunk_v, d_ssm_chunk_o;
     blackwell::DeviceBuffer<float> d_ssm_chunk_logdecay, d_ssm_chunk_beta;
     blackwell::DeviceBuffer<float> d_ssm_u_scratch;

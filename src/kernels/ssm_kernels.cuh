@@ -49,6 +49,31 @@ void launch_causal_conv1d_update(
     bool apply_silu,
     cudaStream_t stream = 0);
 
+// Same depthwise causal conv over a WHOLE CHUNK of num_tokens inputs, one launch.
+// Equivalent to calling launch_causal_conv1d_update num_tokens times on rows
+// d_x[t] — and BITWISE so: the per-output sum runs over the same window in the
+// same order. Layouts: d_x and d_out are [num_tokens, conv_dim] token-major;
+// conv_state / weight exactly as above.
+//
+// The ring carries in AND out: output t sees inputs t-(K-1)..t, the pre-chunk ones
+// coming from conv_state, and conv_state is rewritten ONCE from the last K-1
+// inputs of that extended sequence — so num_tokens < K-1 (ring still partly
+// pre-chunk history) is handled, and chunks compose exactly as single steps do.
+//   HARD CONTRACT: d_out must NOT alias d_x. Input t feeds outputs t..t+K-1, so
+//   writing over d_x destroys the window later outputs still read. d_x is
+//   read-only; d_conv_state is the only buffer updated in place.
+void launch_causal_conv1d_chunk(
+    const float* d_x,
+    float*       d_conv_state,
+    const float* d_weight,
+    const float* d_bias,        // nullable
+    float*       d_out,
+    int conv_dim,
+    int kernel_width,           // K
+    int num_tokens,
+    bool apply_silu,
+    cudaStream_t stream = 0);
+
 // GatedDeltaNet recurrent update, single step.
 //   q,k:    [num_heads, key_head_dim]
 //   v,z:    [num_heads, value_head_dim]   (z nullable -> no output gate)
@@ -117,10 +142,13 @@ void launch_gated_delta_chunked_prefill(
 // log of selective_scan_update's decay a; kept in log space so the kernel's
 // cumulative sum never underflows. Feeds the `logdecay` array above (beta =
 // sigmoid(b) is produced by launch_sigmoid_inplace as in the decode path).
-// a_raw/dt_bias/A_log are [num_heads]; logdecay_out is [num_heads].
+// dt_bias/A_log are [num_heads]; a_raw and logdecay_out are [num_tokens, num_heads]
+// token-major (num_tokens == 1 is the decode step). Purely elementwise in
+// (token, head), so one chunk-wide launch is bitwise equal to num_tokens of them.
 void launch_gated_delta_logdecay(const float* d_a_raw, const float* d_dt_bias,
                                  const float* d_A_log, float* d_logdecay_out,
-                                 int num_heads, cudaStream_t stream = 0);
+                                 int num_heads, int num_tokens = 1,
+                                 cudaStream_t stream = 0);
 
 // ---- assembly helpers for the GatedDeltaNet decode step --------------------
 
@@ -138,6 +166,17 @@ void launch_sigmoid_inplace(float* d_x, int n, cudaStream_t stream = 0);
 void launch_ssm_split_norm_broadcast(
     const float* d_qkv, float* d_q_out, float* d_k_out, float* d_v_out,
     int num_key_heads, int num_value_heads, int head_dim, cudaStream_t stream = 0);
+
+// Token-batched sibling of the above (same kernel, token axis on grid.y), writing
+// the chunk buffers the chunked delta rule consumes without an intermediate copy:
+//   qkv                : [num_tokens, (2*num_key_heads + num_value_heads)*head_dim]
+//   q_out,k_out,v_out  : [num_tokens, num_value_heads, head_dim]   (token-major)
+// A block's work depends only on (head, token), so this is BITWISE equal to
+// num_tokens single-token calls scattered into the same rows.
+void launch_ssm_split_norm_broadcast_batched(
+    const float* d_qkv, float* d_q_out, float* d_k_out, float* d_v_out,
+    int num_key_heads, int num_value_heads, int head_dim, int num_tokens,
+    cudaStream_t stream = 0);
 
 // Per-head gated RMSNorm (Mamba2 RMSNormGated): out = rmsnorm(x * silu(z)) * gamma,
 // normalized over each head's `dv` channels. x,z,out: [num_heads, dv]; gamma: [dv].

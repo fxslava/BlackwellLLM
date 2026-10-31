@@ -23,6 +23,12 @@ __global__ void half_gemv_warp_kernel(const WT* __restrict__ W_half,
 
     if (row >= M) return;
 
+    // grid.y — ось токенов (grid.y == 1 у однострочных пусков, смещения тогда 0).
+    // Веса общие, так что добавление токена НЕ меняет порядок редукции варпа:
+    // строка (t, row) побитово равна отдельному пуску на строке t.
+    X += (size_t)blockIdx.y * K;
+    Y += (size_t)blockIdx.y * M;
+
     const WT* cur_W_row = W_half + row * K;
 
     // Нативное накопление во float32 (использует аппаратные FMA инструкции CUDA)
@@ -68,6 +74,27 @@ void launch_bf16_gemv_kernel(const void* d_W_bf16,
     size_t blocks = (total_threads + threads - 1) / threads;
 
     half_gemv_warp_kernel<__nv_bfloat16><<<blocks, threads>>>(
+        reinterpret_cast<const __nv_bfloat16*>(d_W_bf16),
+        d_X, d_Y, M, K
+    );
+}
+
+// Батч по токенам: та же сетка по строкам, плюс grid.y == num_tokens. Контракт
+// (включая побитовое равенство с однострочным пуском) — в bf16_linear.cuh.
+void launch_bf16_gemv_batched(const void* d_W_bf16,
+                              const float* d_X,
+                              float* d_Y,
+                              size_t M,
+                              size_t K,
+                              size_t num_tokens)
+{
+    if (M == 0 || num_tokens == 0) return;
+    int threads = 256;
+    size_t total_threads = M * 32;
+    size_t blocks = (total_threads + threads - 1) / threads;
+
+    dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(num_tokens));
+    half_gemv_warp_kernel<__nv_bfloat16><<<grid, threads>>>(
         reinterpret_cast<const __nv_bfloat16*>(d_W_bf16),
         d_X, d_Y, M, K
     );

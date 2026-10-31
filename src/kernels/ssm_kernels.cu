@@ -45,6 +45,59 @@ __global__ void causal_conv1d_update_kernel(const float* __restrict__ x_new,
 }
 
 // ============================================================================
+// 1b. Causal depthwise conv1d over a WHOLE CHUNK — one thread per channel.
+//     Same arithmetic as causal_conv1d_update_kernel above, applied to N tokens
+//     in one launch. Thread c owns channel c exclusively: it owns the ring row
+//     conv_state[c, 0..K-2] and every out[t, c], so no cross-thread ordering is
+//     needed and the ring is rewritten once at the end instead of N times.
+//
+//     The extended input sequence for channel c is
+//         x_ext(j) = j < 0 ? conv_state[c, K-1+j] : x[j, c]
+//     so out(t) = bias + Σ_{j<K} w[c,j] · x_ext(t-(K-1)+j), summed in the SAME
+//     j order the single-step kernel uses — which is why this is bitwise equal
+//     to the per-token sweep, not merely equal to tolerance.
+//
+//     x_ext is re-read from global rather than carried in a register window: it
+//     costs K reads per output instead of 1, but consecutive t hit the same rows
+//     in L1 and it leaves `kernel_width` unbounded (a fixed window array would
+//     cap it). Lanes of a warp read consecutive c, so every access is coalesced.
+//
+//     ALIASING: out must NOT alias x. x[t] is an input to outputs t..t+K-1, so
+//     writing out[t] over it destroys the window the next K-1 outputs need. x is
+//     read-only here; the ring is the only buffer this kernel mutates in place.
+// ============================================================================
+__global__ void causal_conv1d_chunk_kernel(const float* __restrict__ x,
+                                           float* __restrict__ conv_state,
+                                           const float* __restrict__ weight,
+                                           const float* __restrict__ bias,
+                                           float* out,
+                                           int conv_dim, int K, int N, bool apply_silu) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+
+    const float* __restrict__ wc = weight + (size_t)c * K;
+    float* __restrict__ sc       = conv_state + (size_t)c * (K - 1);
+    const float b0 = bias ? bias[c] : 0.0f;
+
+    // x_ext(j): the pre-chunk history lives in the ring, the chunk itself in x.
+    auto x_ext = [&](int j) -> float {
+        return (j < 0) ? sc[K - 1 + j] : x[(size_t)j * conv_dim + c];
+    };
+
+    for (int t = 0; t < N; ++t) {
+        float acc = b0;
+        for (int j = 0; j < K; ++j) acc += wc[j] * x_ext(t - (K - 1) + j);
+        out[(size_t)t * conv_dim + c] = apply_silu ? silu(acc) : acc;
+    }
+
+    // The ring carries the last K-1 inputs of the extended sequence. Writes run
+    // j ascending at index j while reading index N+j > j (N >= 1), so a write
+    // never clobbers a value a later j still needs — this is what makes the
+    // N < K-1 case (ring still partly pre-chunk history) correct.
+    for (int j = 0; j < K - 1; ++j) sc[j] = x_ext(N - (K - 1) + j);
+}
+
+// ============================================================================
 // 2. GatedDeltaNet recurrent update.
 //    grid.x = head, blockDim.x = value_head_dim (one thread per output channel d).
 //    Thread d owns column S[:, d]. Two passes over the Dk contraction:
@@ -112,6 +165,18 @@ void launch_causal_conv1d_update(const float* d_x_new, float* d_conv_state,
     causal_conv1d_update_kernel<<<blocks, threads, 0, stream>>>(
         d_x_new, d_conv_state, d_weight, d_bias, d_out,
         conv_dim, kernel_width, apply_silu);
+}
+
+void launch_causal_conv1d_chunk(const float* d_x, float* d_conv_state,
+                                const float* d_weight, const float* d_bias,
+                                float* d_out, int conv_dim, int kernel_width,
+                                int num_tokens, bool apply_silu, cudaStream_t stream) {
+    if (num_tokens <= 0 || conv_dim <= 0) return;
+    const int threads = 256;
+    const int blocks  = (conv_dim + threads - 1) / threads;
+    causal_conv1d_chunk_kernel<<<blocks, threads, 0, stream>>>(
+        d_x, d_conv_state, d_weight, d_bias, d_out,
+        conv_dim, kernel_width, num_tokens, apply_silu);
 }
 
 void launch_selective_scan_update(const float* d_q, const float* d_k,
@@ -301,14 +366,17 @@ __global__ void gated_delta_chunked_prefill_kernel(const float* __restrict__ k,
 // Per-head LOG-decay ℓ = dt·(−exp(A_log)) with dt = softplus(a_raw + dt_bias). This
 // is exactly log(a) of selective_scan_update's decay a, but kept in log space so
 // the chunk kernel's cumulative sum never underflows (feeds `logdecay`).
+// Elementwise over n = num_tokens*H entries of a token-major [T, H] a_raw, so one
+// launch covers a whole chunk; dt_bias/A_log are per-head and re-indexed by i % H.
 __global__ void gated_delta_logdecay_kernel(const float* __restrict__ a_raw,
                                            const float* __restrict__ dt_bias,
                                            const float* __restrict__ A_log,
-                                           float* __restrict__ logdecay_out, int H) {
-    const int h = blockIdx.x * blockDim.x + threadIdx.x;
-    if (h >= H) return;
-    const float dt = softplus_stable(a_raw[h] + dt_bias[h]);
-    logdecay_out[h] = dt * (-__expf(A_log[h]));
+                                           float* __restrict__ logdecay_out, int H, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int h = i % H;
+    const float dt = softplus_stable(a_raw[i] + dt_bias[h]);
+    logdecay_out[i] = dt * (-__expf(A_log[h]));
 }
 
 void launch_gated_delta_chunked_prefill(const float* d_k, const float* d_q, const float* d_v,
@@ -327,10 +395,12 @@ void launch_gated_delta_chunked_prefill(const float* d_k, const float* d_q, cons
 
 void launch_gated_delta_logdecay(const float* d_a_raw, const float* d_dt_bias,
                                  const float* d_A_log, float* d_logdecay_out,
-                                 int num_heads, cudaStream_t stream) {
-    const int threads = 256, blocks = (num_heads + threads - 1) / threads;
+                                 int num_heads, int num_tokens, cudaStream_t stream) {
+    if (num_heads <= 0 || num_tokens <= 0) return;
+    const int n = num_tokens * num_heads;
+    const int threads = 256, blocks = (n + threads - 1) / threads;
     gated_delta_logdecay_kernel<<<blocks, threads, 0, stream>>>(
-        d_a_raw, d_dt_bias, d_A_log, d_logdecay_out, num_heads);
+        d_a_raw, d_dt_bias, d_A_log, d_logdecay_out, num_heads, n);
 }
 
 // ============================================================================
@@ -347,8 +417,11 @@ __global__ void sigmoid_inplace_kernel(float* __restrict__ x, int n) {
     if (i < n) x[i] = 1.0f / (1.0f + __expf(-x[i]));
 }
 
-// One block per value head; blockDim.x = head_dim. L2-normalizes the (broadcast)
-// query/key head over head_dim and copies the value head through.
+// One block per (value head, token); blockDim.x = head_dim. L2-normalizes the
+// (broadcast) query/key head over head_dim and copies the value head through.
+// grid.y is the token axis: grid.y == 1 (every offset 0) is the decode step, and
+// a block's work never depends on the token, so the batched launch below is
+// bitwise equal to the per-token sweep it replaces.
 __global__ void split_norm_broadcast_kernel(const float* __restrict__ qkv,
                                             float* __restrict__ q_out,
                                             float* __restrict__ k_out,
@@ -358,6 +431,13 @@ __global__ void split_norm_broadcast_kernel(const float* __restrict__ qkv,
     const int h = blockIdx.x;           // value head [0, num_value_heads)
     const int t = threadIdx.x;          // channel [0, hd)
     if (h >= num_value_heads || t >= hd) return;
+
+    // Token-major strides: qkv rows are conv_dim wide, outputs num_value_heads*hd.
+    const size_t tok = blockIdx.y;
+    qkv   += tok * (size_t)(2 * num_key_heads + num_value_heads) * hd;
+    q_out += tok * (size_t)num_value_heads * hd;
+    k_out += tok * (size_t)num_value_heads * hd;
+    v_out += tok * (size_t)num_value_heads * hd;
 
     const int ratio = num_value_heads / num_key_heads;   // GQA group size
     const int kh    = h / ratio;                          // source key/query head
@@ -416,6 +496,15 @@ void launch_ssm_split_norm_broadcast(const float* d_qkv, float* d_q_out, float* 
                                      float* d_v_out, int num_key_heads, int num_value_heads,
                                      int head_dim, cudaStream_t stream) {
     split_norm_broadcast_kernel<<<num_value_heads, head_dim, 0, stream>>>(
+        d_qkv, d_q_out, d_k_out, d_v_out, num_key_heads, num_value_heads, head_dim);
+}
+void launch_ssm_split_norm_broadcast_batched(const float* d_qkv, float* d_q_out, float* d_k_out,
+                                             float* d_v_out, int num_key_heads,
+                                             int num_value_heads, int head_dim,
+                                             int num_tokens, cudaStream_t stream) {
+    if (num_tokens <= 0 || num_value_heads <= 0) return;
+    const dim3 grid(static_cast<unsigned>(num_value_heads), static_cast<unsigned>(num_tokens));
+    split_norm_broadcast_kernel<<<grid, head_dim, 0, stream>>>(
         d_qkv, d_q_out, d_k_out, d_v_out, num_key_heads, num_value_heads, head_dim);
 }
 void launch_gated_rmsnorm_per_head(const float* d_x, const float* d_z, const float* d_gamma,
