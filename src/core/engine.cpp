@@ -22,6 +22,7 @@
 #include "paging/cuda_tier_backend.h"      // SmVramPool, CudaTierBackend
 #include "paging/prefix_cache_manager.h"   // TieredMemoryPager, PrefixCacheManager
 #include "engine_prefill_coordinator.h"
+#include "phase_profiler.h"                // RESEARCH: BLACKWELL_PROFILE=1 phase attribution
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -553,44 +554,60 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention(int layer_idx, int pos
     const size_t v_dim    = (size_t)Hh * Dv;                            // H * Dv
 
     // 1. input RMSNorm (bf16 weight; this checkpoint's norms are bf16) -> d_X_norm.
+    { PROF_SCOPE("dec la.norm");
     launch_rmsnorm_kernel(d_X_accum, d_X_norm,
                           arena.get_weight_ptr(base + "input_layernorm.weight"),
                           1, m_config.hidden_dim, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+    }
 
     // 2. in-projections. qkv/z are symmetric int4 (dispatcher); a/b are bf16 GEMVs
     //    (per-head dt / beta sources). a feeds dt = softplus(a + dt_bias);
     //    b feeds beta = sigmoid(b).
+    { PROF_SCOPE("dec la.in_proj_qkv_z");
     dispatcher.forward(la + "in_proj_qkv", d_X_norm, d_ssm_qkv, conv_dim, m_config.hidden_dim);
     dispatcher.forward(la + "in_proj_z",   d_X_norm, d_ssm_z,   v_dim,    m_config.hidden_dim);
+    }
+    { PROF_SCOPE("dec la.in_proj_ab");
     launch_bf16_gemv_kernel(arena.get_weight_ptr(la + "in_proj_a.weight"), d_X_norm, d_ssm_a, Hh, m_config.hidden_dim);
     launch_bf16_gemv_kernel(arena.get_weight_ptr(la + "in_proj_b.weight"), d_X_norm, d_ssm_b, Hh, m_config.hidden_dim);
     blackwell::ssm::launch_sigmoid_inplace(d_ssm_b, Hh);              // b -> beta
+    }
 
     // 3. causal depthwise conv1d (SiLU) over the full qkv channels, advancing this
     //    layer's ring buffer. conv1d.weight is bf16 [conv_dim,1,Kw] == [conv_dim,Kw].
+    { PROF_SCOPE("dec la.conv1d");
     blackwell::ssm::launch_bf16_to_f32(arena.get_weight_ptr(la + "conv1d.weight"),
                                        d_conv_w_f32, (int)conv_dim * Kw);
     blackwell::ssm::launch_causal_conv1d_update(d_ssm_qkv, d_conv, d_conv_w_f32, /*bias=*/nullptr,
                                                 d_ssm_qkv_conv, (int)conv_dim, Kw, /*silu=*/true);
+    }
 
     // 4. split conv'd qkv -> per-head q,k,v; L2-normalize q,k; GQA-broadcast Kh->Hh.
+    { PROF_SCOPE("dec la.split_norm");
     blackwell::ssm::launch_ssm_split_norm_broadcast(d_ssm_qkv_conv, d_ssm_q, d_ssm_k, d_ssm_v,
                                                     Kh, Hh, Dk);
+    }
 
     // 5. GatedDeltaNet recurrent write/read into this layer's state.
+    { PROF_SCOPE("dec la.scan");
     blackwell::ssm::launch_bf16_to_f32(arena.get_weight_ptr(la + "dt_bias"), d_dt_bias_f32, Hh);
     blackwell::ssm::launch_bf16_to_f32(arena.get_weight_ptr(la + "A_log"),   d_A_log_f32,   Hh);
     blackwell::ssm::launch_selective_scan_update(d_ssm_q, d_ssm_k, d_ssm_v, /*z=*/nullptr,
                                  d_ssm_a, d_dt_bias_f32, d_A_log_f32, d_ssm_b,
                                  d_state, d_ssm_core, Hh, Dk, Dv, /*gate_silu=*/false);
+    }
 
     // 6. per-head gated RMSNorm: o = rmsnorm(core * silu(z)) * norm.weight[Dv].
+    { PROF_SCOPE("dec la.gated_norm");
     blackwell::ssm::launch_bf16_to_f32(arena.get_weight_ptr(la + "norm.weight"), d_norm_f32, Dv);
     blackwell::ssm::launch_gated_rmsnorm_per_head(d_ssm_core, d_ssm_z, d_norm_f32, d_ssm_o,
                                                   Hh, Dv, m_config.rms_norm_eps);
+    }
 
     // 7. out_proj (symmetric int4), accumulating into the residual stream.
+    { PROF_SCOPE("dec la.out_proj");
     dispatcher.forward(la + "out_proj", d_ssm_o, nullptr, m_config.hidden_dim, v_dim, d_X_accum);
+    }
     return EngineStatus::Success;
 }
 
@@ -663,15 +680,20 @@ EngineStatus BlackwellEngine::Impl::step_full_attention(int layer_idx, int pos, 
     const size_t kv_dim = (size_t)Hkv * Dh;
 
     // 1. input RMSNorm (Gemma-style 1+weight, bf16 weight) -> d_X_norm.
+    { PROF_SCOPE("dec fa.norm");
     launch_rmsnorm_kernel(d_X_accum, d_X_norm,
                           arena.get_weight_ptr(base + "input_layernorm.weight"),
                           1, m_config.hidden_dim, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+    }
 
     // 2. projections. q_proj emits [Hq, 2*Dh] (query|gate); k/v emit [Hkv, Dh].
+    { PROF_SCOPE("dec fa.qkv_proj");
     dispatcher.forward(sa + "q_proj", d_X_norm, d_QG, q_dim * 2, m_config.hidden_dim);
     dispatcher.forward(sa + "k_proj", d_X_norm, d_K,  kv_dim,    m_config.hidden_dim);
     dispatcher.forward(sa + "v_proj", d_X_norm, d_V,  kv_dim,    m_config.hidden_dim);
+    }
 
+    { PROF_SCOPE("dec fa.qk_norm_rope");
     // 3. de-interleave the per-head query|gate pair.
     launch_qg_split(d_QG, d_Q, d_gate, Hq, Dh);
 
@@ -686,7 +708,9 @@ EngineStatus BlackwellEngine::Impl::step_full_attention(int layer_idx, int pos, 
     //    positions >= 1 are NOT faithful (already warned at config load).
     launch_rope_partial_inplace(d_Q, pos, Hq,  Dh, rot, m_config.rope_theta, rope_scaling_from(m_config));
     launch_rope_partial_inplace(d_K, pos, Hkv, Dh, rot, m_config.rope_theta, rope_scaling_from(m_config));
+    }
 
+    { PROF_SCOPE("dec fa.attn");
     // 6. append K/V into this full-attn layer's dedicated cache, then decode.
     // Offset by this sequence's per-branch slice so forked branches keep
     // independent full-attention histories (the dedicated cache is NOT the paged
@@ -705,10 +729,13 @@ EngineStatus BlackwellEngine::Impl::step_full_attention(int layer_idx, int pos, 
         launch_full_attention_decode(d_Q, d_k_cache, d_v_cache, d_Attn_out, pos,
                                      Hq, Hkv, Dh, msl);
     }
+    }
 
     // 7. gate the context: attn_out *= sigmoid(gate), then o_proj into residual.
+    { PROF_SCOPE("dec fa.o_proj");
     launch_gate_sigmoid_mul(d_Attn_out, d_gate, (int)q_dim);
     dispatcher.forward(sa + "o_proj", d_Attn_out, nullptr, m_config.hidden_dim, q_dim, d_X_accum);
+    }
     return EngineStatus::Success;
 }
 
@@ -716,6 +743,7 @@ EngineStatus BlackwellEngine::Impl::step_full_attention(int layer_idx, int pos, 
 // STAGE 3: Granular MLP
 // ============================================================================
 EngineStatus BlackwellEngine::Impl::step_mlp_norm(int layer_idx) {
+    PROF_SCOPE("dec mlp.norm");
     arena.ensure_layer_ready(layer_idx);
     std::string prefix = m_config.weight_prefix + "layers." + std::to_string(layer_idx) + ".";
     const void* d_w = arena.get_weight_ptr(prefix + "post_attention_layernorm.weight");
@@ -728,6 +756,7 @@ EngineStatus BlackwellEngine::Impl::step_mlp_norm(int layer_idx) {
 }
 
 EngineStatus BlackwellEngine::Impl::step_mlp_projections(int layer_idx) {
+    PROF_SCOPE("dec mlp.gate_up");
     arena.ensure_layer_ready(layer_idx);
     std::string prefix = m_config.weight_prefix + "layers." + std::to_string(layer_idx) + ".mlp.";
 
@@ -746,6 +775,7 @@ EngineStatus BlackwellEngine::Impl::step_mlp_projections(int layer_idx) {
 }
 
 EngineStatus BlackwellEngine::Impl::step_mlp_out(int layer_idx) {
+    PROF_SCOPE("dec mlp.swiglu_down");
     arena.ensure_layer_ready(layer_idx);
     const std::string prefix = m_config.weight_prefix + "layers." + std::to_string(layer_idx) + ".";
     const std::string base = prefix + "mlp.down_proj";
@@ -776,6 +806,7 @@ EngineStatus BlackwellEngine::Impl::step_mlp_out(int layer_idx) {
 // STAGE 4: Final Operations
 // ============================================================================
 EngineStatus BlackwellEngine::Impl::step_final_ops() {
+    PROF_SCOPE("lm_head + final norm");
     const void* d_w = arena.get_weight_ptr(m_config.weight_prefix + "norm.weight");
     const bool fp16_w = half_weights_are_fp16(m_config);
     if (fp16_w) {
@@ -1222,20 +1253,25 @@ EngineStatus BlackwellEngine::Impl::run_chunk_hybrid(const int* token_ids, int s
 
         // --- MLP (batched), byte-for-byte the dense run_chunk MLP block ---
         {
+            PROF_SCOPE("pf mlp.norm");
             const void* w = arena.get_weight_ptr(lp + "post_attention_layernorm.weight");
             if (fp16_w) launch_rmsnorm_fp16_kernel(d_X_accum, d_X_norm, w, N, H,
                                                    m_config.rms_norm_eps, m_config.norm_add_unit_offset);
             else        launch_rmsnorm_kernel(d_X_accum, d_X_norm, w, N, H,
                                               m_config.rms_norm_eps, m_config.norm_add_unit_offset);
         }
+        { PROF_SCOPE("pf mlp.gate_up");
         dispatcher.forward(lp + "mlp.gate_proj", d_X_norm, d_Gate, m_config.intermediate_dim, H,
                            nullptr, N);
         dispatcher.forward(lp + "mlp.up_proj",   d_X_norm, d_Up,   m_config.intermediate_dim, H,
                            nullptr, N);
+        }
+        { PROF_SCOPE("pf mlp.swiglu_down");
         launch_fused_swiglu_kernel(d_Gate, d_Up, d_Swiglu_out,
                                    static_cast<size_t>(N) * m_config.intermediate_dim);
         dispatcher.forward(lp + "mlp.down_proj", d_Swiglu_out, nullptr, H,
                            m_config.intermediate_dim, d_X_accum, N);
+        }
     }
 
     // 3. Final norm + lm_head for the LAST token only (its logits drive sampling).
@@ -1283,24 +1319,31 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention_chunk(int layer_idx, i
     const size_t hidden   = m_config.hidden_dim;
 
     // 1. batched input RMSNorm (bf16 weight, exactly as step_linear_attention).
+    { PROF_SCOPE("pf la.norm");
     launch_rmsnorm_kernel(d_X_accum, d_X_norm,
                           arena.get_weight_ptr(base + "input_layernorm.weight"),
                           N, hidden, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+    }
 
     // 2. batched in-projections (qkv/z via the dispatcher; a/b are small bf16 GEMVs
     //    swept per row below). Per-layer params cast to fp32 once for the chunk.
+    { PROF_SCOPE("pf la.in_proj_qkv_z");
     dispatcher.forward(la + "in_proj_qkv", d_X_norm, d_ssm_qkv_batch, conv_dim, hidden, nullptr, N);
     dispatcher.forward(la + "in_proj_z",   d_X_norm, d_ssm_z_batch,   v_dim,    hidden, nullptr, N);
+    }
+    { PROF_SCOPE("pf la.param_cast");
     blackwell::ssm::launch_bf16_to_f32(arena.get_weight_ptr(la + "conv1d.weight"),
                                        d_conv_w_f32, (int)conv_dim * Kw);
     blackwell::ssm::launch_bf16_to_f32(arena.get_weight_ptr(la + "dt_bias"), d_dt_bias_f32, Hh);
     blackwell::ssm::launch_bf16_to_f32(arena.get_weight_ptr(la + "A_log"),   d_A_log_f32,   Hh);
+    }
 
     // 3. per token: conv1d ring advance (sequential -- the ring carries within AND
     //    across chunks), split+L2-normalize, decay a and write-strength beta,
     //    scattered token-major into the chunk buffers the delta kernel consumes.
     //    Everything runs on the default stream, so the async copies are ordered
     //    with the kernels that produce the single-token d_ssm_* they read.
+    { PROF_SCOPE("pf la.token_loop (conv+split+ab)");
     for (int t = 0; t < N; ++t) {
         const float* xn = d_X_norm + (size_t)t * hidden;
         launch_bf16_gemv_kernel(arena.get_weight_ptr(la + "in_proj_a.weight"), xn, d_ssm_a, Hh, (int)hidden);
@@ -1323,22 +1366,29 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention_chunk(int layer_idx, i
         CUDA_CHECK_RETURN(cudaMemcpyAsync(d_ssm_chunk_v + (size_t)t * Hh * Dv, d_ssm_v,
                                           (size_t)Hh * Dv * sizeof(float), cudaMemcpyDeviceToDevice));
     }
+    }
 
     // 4. ONE chunked delta-rule launch carries S over the chunk. h_prev == h_out ==
     //    the pool slice, so the kernel seeds from and writes back the same state.
+    { PROF_SCOPE("pf la.delta_rule");
     blackwell::ssm::launch_gated_delta_chunked_prefill(
         d_ssm_chunk_k, d_ssm_chunk_q, d_ssm_chunk_v, d_ssm_chunk_logdecay, d_ssm_chunk_beta,
         d_state, d_ssm_chunk_o, d_state, d_ssm_u_scratch, Hh, N, Dk, Dv);
+    }
 
     // 5. batched per-head gated RMSNorm: o = rmsnorm(o * silu(z)) * norm.weight[Dv].
     //    chunk-o and z_batch are both [N*Hh][Dv] token-major, so a single call over
     //    N*Hh "heads" (gamma repeats per Dv channel) reproduces the per-token norm.
+    { PROF_SCOPE("pf la.gated_norm");
     blackwell::ssm::launch_bf16_to_f32(arena.get_weight_ptr(la + "norm.weight"), d_norm_f32, Dv);
     blackwell::ssm::launch_gated_rmsnorm_per_head(d_ssm_chunk_o, d_ssm_z_batch, d_norm_f32,
                                                   d_ssm_o_batch, N * Hh, Dv, m_config.rms_norm_eps);
+    }
 
     // 6. batched out_proj, accumulating into the residual stream.
+    { PROF_SCOPE("pf la.out_proj");
     dispatcher.forward(la + "out_proj", d_ssm_o_batch, nullptr, hidden, v_dim, d_X_accum, N);
+    }
     return EngineStatus::Success;
 }
 
@@ -1366,14 +1416,18 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
     const size_t hidden = m_config.hidden_dim;
 
     // 1. batched input RMSNorm (bf16 weight, exactly as step_full_attention).
+    { PROF_SCOPE("pf fa.norm");
     launch_rmsnorm_kernel(d_X_accum, d_X_norm,
                           arena.get_weight_ptr(base + "input_layernorm.weight"),
                           N, hidden, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+    }
 
     // 2. batched projections. q_proj emits [N, 2*q_dim] (query|gate); k/v [N, kv_dim].
+    { PROF_SCOPE("pf fa.qkv_proj");
     dispatcher.forward(sa + "q_proj", d_X_norm, d_QG, q_dim * 2, hidden, nullptr, N);
     dispatcher.forward(sa + "k_proj", d_X_norm, d_K,  kv_dim,    hidden, nullptr, N);
     dispatcher.forward(sa + "v_proj", d_X_norm, d_V,  kv_dim,    hidden, nullptr, N);
+    }
 
     // Per-branch slice of the dedicated gated full-attention KV cache. Under
     // compressed KV these stay null: the planes are single-sequence and the
@@ -1389,6 +1443,7 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
     const int msl = (int)arena.get_max_seq_len();
 
     // 3. per token: the position-serial stages, each identical to the decode step.
+    { PROF_SCOPE("pf fa.token_loop (rope+attn)");
     for (int t = 0; t < N; ++t) {
         const int pos = start_pos + t;
         float* qg = d_QG       + (size_t)t * q_dim * 2;
@@ -1416,9 +1471,12 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
         }
         launch_gate_sigmoid_mul(ar, d_gate, (int)q_dim);
     }
+    }
 
     // 4. batched o_proj, accumulating into the residual stream.
+    { PROF_SCOPE("pf fa.o_proj");
     dispatcher.forward(sa + "o_proj", d_Attn_out, nullptr, hidden, q_dim, d_X_accum, N);
+    }
     return EngineStatus::Success;
 }
 
@@ -1642,6 +1700,10 @@ blackwell::EngineStatus BlackwellEngine::forward_status(int token_id, int pos,
         auto* impl = pImpl.get();
         ENGINE_TRY(impl->run_token(token_id, pos, seq_id));
         *next_token = sample_top_p(impl->d_logits, impl->m_config.vocab_size, temperature, top_p);
+        // RESEARCH: one table per decoded token. sample_top_p already synced on the
+        // logits copy, so the report's cudaDeviceSynchronize costs nothing extra.
+        if (blackwell::prof::Profiler::enabled())
+            blackwell::prof::Profiler::instance().report("decode (1 token)", 1);
         return EngineStatus::Success;
     } catch (...) {
         return status_from_current_exception("forward_status");
@@ -1682,6 +1744,9 @@ blackwell::EngineStatus BlackwellEngine::prefill_status(const int* token_ids, in
         }
         *next_token = sample_top_p(impl->d_logits, impl->m_config.vocab_size, temperature,
                                    top_p);
+        // RESEARCH: one table for the whole prompt, normalized per prompt token.
+        if (blackwell::prof::Profiler::enabled())
+            blackwell::prof::Profiler::instance().report("prefill", num_tokens);
         return EngineStatus::Success;
     } catch (...) {
         return status_from_current_exception("prefill_status");

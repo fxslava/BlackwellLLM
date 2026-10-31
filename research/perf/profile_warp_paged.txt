@@ -1,0 +1,138 @@
+﻿[Tokenizer] 248044 BPE tokens + 26 added, 247587 merges, digit-run<=1, template=chatml
+cmd : [ConfigLoader] WARNING: config requests interleaved M-RoPE (mrope_section) but the RoPE kernel applies vanilla 
+1D rotate_half; multimodal positional encoding will be WRONG.
+At line:1 char:531
++ ... -AWQ-4bit"; cmd /c "`"$exe`" --model $m --ctx 2048 --serve --kv-mode  ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([ConfigLoader] ... will be WRONG.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+<<<READY ctx=2048 kv=paged prefill=fast>>>
+[Safetensors] Parsing multi-file index: F:/AI/models/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json
+[Safetensors] Registered metadata for slice: model-00002-of-00003.safetensors
+[Safetensors] Registered metadata for slice: model-00001-of-00003.safetensors
+[Safetensors] Registered metadata for slice: model-00003-of-00003.safetensors
+[Safetensors] Multi-file registry complete. Total tensors loaded: 1189
+[VRAM Arena] Initializing static memory pools...
+[VRAM Arena] Contiguous VRAM weights footprint: 8.44564 GB
+[DirectStorage] flush: 74 batches, 1537 aligned DS requests (8654.32 MB), 3 tail reads (8040 B), Win32 fallback: 0 MB
+[VRAM Arena] Weights successfully transferred to device arena.
+[VRAM Arena] Loaded 0 quantized AWQ/GPTQ modules.
+[VRAM Arena] Dynamic pool allocated. Context capacity: 2048 tokens.
+[VRAM Arena] Total dynamic memory consumption: 518 MB
+
+=== phase profile: prefill (1184 regions, 3861.9 ms accounted, 198 tokens) ===
+| phase                      |  total(ms) |  share |  launches |   mean(us) |
+|----------------------------|------------|--------|-----------|------------|
+| pf mlp.gate_up             |     1460.8 |  37.8% |       128 |    11412.7 |
+| pf mlp.swiglu_down         |      810.7 |  21.0% |       128 |     6333.7 |
+| pf la.in_proj_qkv_z        |      580.2 |  15.0% |        96 |     6043.7 |
+| pf la.delta_rule           |      255.3 |   6.6% |        96 |     2659.7 |
+| pf la.out_proj             |      209.9 |   5.4% |        96 |     2185.9 |
+| pf la.token_loop (conv+split+ab) |      198.5 |   5.1% |        96 |     2067.7 |
+| pf fa.qkv_proj             |      166.2 |   4.3% |        32 |     5192.5 |
+| pf fa.token_loop (rope+attn) |      101.5 |   2.6% |        32 |     3173.1 |
+| pf fa.o_proj               |       73.3 |   1.9% |        32 |     2291.7 |
+| pf mlp.norm                |        1.6 |   0.0% |       128 |       12.2 |
+| pf la.norm                 |        1.4 |   0.0% |        96 |       14.9 |
+| pf la.gated_norm           |        1.1 |   0.0% |        96 |       11.6 |
+| pf la.param_cast           |        1.0 |   0.0% |        96 |       10.2 |
+| pf fa.norm                 |        0.4 |   0.0% |        32 |       11.9 |
+| TOTAL per token            |       19.5 |        |           |            |
+
+
+=== phase profile: decode (1 token) (329 regions, 23.0 ms accounted, 1 tokens) ===
+| phase                      |  total(ms) |  share |  launches |   mean(us) |
+|----------------------------|------------|--------|-----------|------------|
+| dec mlp.gate_up            |        7.8 |  33.9% |        32 |      244.2 |
+| dec mlp.swiglu_down        |        3.6 |  15.5% |        32 |      111.6 |
+| lm_head + final norm       |        3.2 |  14.0% |         1 |     3222.1 |
+| dec la.in_proj_qkv_z       |        2.6 |  11.1% |        24 |      107.0 |
+| dec fa.attn                |        1.3 |   5.7% |         8 |      164.1 |
+| dec la.out_proj            |        0.9 |   3.9% |        24 |       37.4 |
+| dec fa.qkv_proj            |        0.8 |   3.3% |         8 |       96.1 |
+| dec la.scan                |        0.7 |   3.0% |        24 |       28.6 |
+| dec la.in_proj_ab          |        0.5 |   2.2% |        24 |       20.9 |
+| dec mlp.norm               |        0.4 |   1.7% |        32 |       12.0 |
+| dec fa.o_proj              |        0.3 |   1.4% |         8 |       41.3 |
+| dec la.norm                |        0.3 |   1.3% |        24 |       12.7 |
+| dec la.conv1d              |        0.2 |   0.7% |        24 |        7.1 |
+| dec la.gated_norm          |        0.2 |   0.7% |        24 |        6.7 |
+| dec fa.qk_norm_rope        |        0.1 |   0.6% |         8 |       16.4 |
+| dec la.split_norm          |        0.1 |   0.5% |        24 |        4.5 |
+| dec fa.norm                |        0.1 |   0.4% |         8 |       12.6 |
+| TOTAL per token            |       23.0 |        |           |            |
+
+
+=== phase profile: decode (1 token) (329 regions, 25.2 ms accounted, 1 tokens) ===
+| phase                      |  total(ms) |  share |  launches |   mean(us) |
+|----------------------------|------------|--------|-----------|------------|
+| dec mlp.gate_up            |        7.9 |  31.3% |        32 |      246.8 |
+| dec mlp.swiglu_down        |        4.7 |  18.6% |        32 |      146.7 |
+| dec la.in_proj_qkv_z       |        3.6 |  14.5% |        24 |      152.0 |
+| lm_head + final norm       |        3.2 |  12.8% |         1 |     3226.2 |
+| dec fa.attn                |        1.2 |   4.7% |         8 |      147.7 |
+| dec la.out_proj            |        0.9 |   3.6% |        24 |       37.4 |
+| dec fa.qkv_proj            |        0.8 |   3.0% |         8 |       96.0 |
+| dec la.scan                |        0.6 |   2.6% |        24 |       26.9 |
+| dec la.in_proj_ab          |        0.5 |   2.1% |        24 |       21.7 |
+| dec mlp.norm               |        0.4 |   1.6% |        32 |       12.6 |
+| dec fa.o_proj              |        0.3 |   1.3% |         8 |       41.2 |
+| dec la.norm                |        0.3 |   1.1% |        24 |       12.0 |
+| dec la.conv1d              |        0.2 |   0.7% |        24 |        7.4 |
+| dec la.gated_norm          |        0.1 |   0.6% |        24 |        5.9 |
+| dec fa.norm                |        0.1 |   0.6% |         8 |       17.6 |
+| dec fa.qk_norm_rope        |        0.1 |   0.5% |         8 |       15.9 |
+| dec la.split_norm          |        0.1 |   0.4% |        24 |        4.4 |
+| TOTAL per token            |       25.2 |        |           |            |
+
+
+=== phase profile: decode (1 token) (329 regions, 23.0 ms accounted, 1 tokens) ===
+| phase                      |  total(ms) |  share |  launches |   mean(us) |
+|----------------------------|------------|--------|-----------|------------|
+| dec mlp.gate_up            |        7.7 |  33.5% |        32 |      240.5 |
+| dec mlp.swiglu_down        |        3.5 |  15.1% |        32 |      108.6 |
+| lm_head + final norm       |        3.2 |  14.0% |         1 |     3228.3 |
+| dec la.in_proj_qkv_z       |        2.6 |  11.2% |        24 |      107.2 |
+| dec fa.attn                |        1.4 |   5.9% |         8 |      169.1 |
+| dec la.out_proj            |        0.9 |   3.9% |        24 |       37.3 |
+| dec fa.qkv_proj            |        0.8 |   3.4% |         8 |       96.6 |
+| dec la.scan                |        0.6 |   2.8% |        24 |       26.8 |
+| dec la.in_proj_ab          |        0.5 |   2.2% |        24 |       20.7 |
+| dec mlp.norm               |        0.4 |   1.7% |        32 |       12.5 |
+| dec fa.o_proj              |        0.3 |   1.4% |         8 |       41.4 |
+| dec la.norm                |        0.3 |   1.2% |        24 |       11.9 |
+| dec fa.norm                |        0.2 |   0.9% |         8 |       26.6 |
+| dec la.split_norm          |        0.2 |   0.8% |        24 |        8.0 |
+| dec la.conv1d              |        0.2 |   0.7% |        24 |        7.1 |
+| dec la.gated_norm          |        0.1 |   0.6% |        24 |        5.7 |
+| dec fa.qk_norm_rope        |        0.1 |   0.5% |         8 |       15.5 |
+| TOTAL per token            |       23.0 |        |           |            |
+
+
+=== phase profile: decode (1 token) (329 regions, 23.4 ms accounted, 1 tokens) ===
+| phase                      |  total(ms) |  share |  launches |   mean(us) |
+|----------------------------|------------|--------|-----------|------------|
+| dec mlp.gate_up            |        6.4 |  27.4% |        32 |      200.3 |
+| dec la.in_proj_qkv_z       |        4.0 |  17.2% |        24 |      167.5 |
+| dec mlp.swiglu_down        |        3.9 |  16.7% |        32 |      121.7 |
+| lm_head + final norm       |        3.2 |  13.8% |         1 |     3226.1 |
+| dec fa.attn                |        1.2 |   5.1% |         8 |      149.3 |
+| dec la.out_proj            |        0.9 |   3.8% |        24 |       37.3 |
+| dec fa.qkv_proj            |        0.8 |   3.3% |         8 |       96.3 |
+| dec la.scan                |        0.6 |   2.8% |        24 |       26.8 |
+| dec la.in_proj_ab          |        0.5 |   2.1% |        24 |       20.9 |
+| dec mlp.norm               |        0.4 |   1.7% |        32 |       12.3 |
+| dec fa.o_proj              |        0.4 |   1.6% |         8 |       46.0 |
+| dec la.conv1d              |        0.3 |   1.3% |        24 |       12.7 |
+| dec la.norm                |        0.3 |   1.2% |        24 |       11.9 |
+| dec la.gated_norm          |        0.1 |   0.6% |        24 |        5.6 |
+| dec fa.qk_norm_rope        |        0.1 |   0.5% |         8 |       15.6 |
+| dec la.split_norm          |        0.1 |   0.4% |        24 |        4.4 |
+| dec fa.norm                |        0.1 |   0.4% |         8 |       12.3 |
+| TOTAL per token            |       23.4 |        |           |            |
+
+<<<RESULT prompt_tokens=198 gen_tokens=4 prefill_ms=3936.5 decode_ms=97.0 stop=limit trunc=0 prefill=fast>>>
+TEXT  while the engine measures
+<<<END>>>
+[VRAM Arena] All static device pools successfully released.
