@@ -452,16 +452,18 @@ below are against the **post-P7a** profile in §3, which is again a different ta
 removed the last parallelism deficit, so every INT4 projection now sits at 12.3–12.5
 TFLOP/s against a Tensor pipe that is 74–76% busy.
 
-**The one-line answer to "what next".** Prefill: **pad the two staging leading dimensions**
-off the 32-float bank-width multiple (P7 item 2). It was worth ~1.34x on the wide shapes
-alone when it was written; it is worth more now, because split-K put *every* INT4 projection
-against the same wall, so that 1.34x applies to 82.2% of prefill rather than 57%. It is
-bitwise, free in occupancy, and the profile behind it has not moved: 75.8% of all shared
-wavefronts are still excessive, byte for byte the same count after split-K as before.
-Second: `la.delta_rule`, now the largest non-projection phase at 13.1% with 16.67% warp
-residency. Past both, the INT4 projections are a **precision** decision, not a staging one.
-Decode: the GEMV's remaining gap to bandwidth (P2), unchanged, and take the `ncu --set full`
-pass first. P5 is still last at this context length and still would not be at 32k.
+**The one-line answer to "what next".** Prefill: **`la.delta_rule`**, now the largest
+non-projection phase at 13.1% with 16.67% warp residency and two known serial parts. The INT4
+projections come *second* now, and not through their staging: a nine-variant sweep on
+2026-11-01 measured every cheap staging and occupancy lever on them and the best is 1.04x
+(P7 item 2 — take it, it is six lines and bitwise, but it is not a lead). That kernel is
+**latency-bound, not throughput-bound**: 72% of its cycles have no eligible warp with 3.5 of
+12 warp slots filled, and halving its L1 traffic moved nothing. Past that it is two things
+only, both untried and neither cheap — **software-pipelined staging** (the one lever that
+attacks latency) and **the instruction itself**, which is a precision decision because the
+dequantized weight is currently exact in TF32. Decode: the GEMV's remaining gap to bandwidth
+(P2), unchanged, and take the `ncu --set full` pass first. P5 is still last at this context
+length and still would not be at 32k.
 
 ### P1 — Warp-per-row mapping for the INT4 GEMV · **LANDED 2026-10-31** · measured 6.4x prefill / 5.5x decode
 
@@ -763,16 +765,14 @@ the fix is parallelism, not staging.
 
 1. **Split-K · LANDED 2026-10-31 · measured 1.29x on prefill, 1.14–2.84x per shape.**
    See the subsection below.
-2. **Pad the two staging leading dimensions** (`kBK` 32 → 36, `kBN` 64 → 68, or a swizzle).
-   **Now the top open item, and worth more than when it was written**: it was ~1.34x on the
-   12288-wide shapes only, because they were the only ones whose Tensor pipe was saturated;
-   after split-K every INT4 projection is, so the same 1.34x applies to 82.2% of prefill.
-   **Free in occupancy:** shared goes 16.38 → ~18 KB/block and the block limit stays 5
-   (registers also cap at 5, 95/thread), so nothing is lost. This one IS bitwise — it only
-   moves where values live. The profile is unchanged by split-K: `ncu` on the split
-   `down_proj` reports the identical 34,676,736 of 45,735,936 excessive wavefronts (75.8%),
-   as it must, since slicing the K loop changes how many blocks stage tiles, not how a tile
-   is laid out.
+2. **Pad the two staging leading dimensions** (`kBK` 32 → 36, `kBN` 64 → 68).
+   **MEASURED 2026-11-01: worth 1.04x, not the 1.34x reasoned for it** — see "What the
+   staging levers are actually worth" below, which is also where the reasoning went wrong.
+   Still worth taking: it is six lines, bitwise, free in occupancy, applies to 82.2% of
+   prefill, and it makes the kernel markedly *less* run-to-run variable. Just not a lead.
+   The bank conflicts are real and the padding does remove them (4.8-way → 1.8-way,
+   excessive shared wavefronts 75.8% → 50%, L1/TEX throughput 69.6% → 38.5%); what is not
+   real is the idea that they were costing time.
 3. **Coalesce the `packed` reads.** 1,966,080 excessive sectors, 21% of 9,535,488 (est.
    19.6% / 10.7%). Four consecutive lanes read four consecutive words of ONE output row and
    then jump a whole row, so each quad touches its own sector. This *is* the N-major B-tile
@@ -783,6 +783,89 @@ the fix is parallelism, not staging.
    `BLOCK_N = 64` implies are not costing anything measurable. P4's balance argument was
    right; leave `BLOCK_N` alone. Split-K does not change it either: DRAM went 4.20% → 8.72%
    and the L2 hit rate 83.62% → 86.85% on `down_proj`, both still nowhere near a limit.
+
+#### What the staging levers are actually worth · **MEASURED 2026-11-01**
+
+With split-K in, every INT4 projection sits at 11.9–12.5 TFLOP/s and the question became
+what breaks that ceiling. Nine kernel variants were built against **scratch copies** of
+`src/kernels/sym_int4_linear.cu` (so the repo file was never touched and a parallel session
+could keep editing it) and driven through `research/perf/prof_batched_int4.cu` by putting the
+copy's include directory ahead of `-I src` — the same override trick `build_ssm.bat` uses for
+the SSM kernels. Best of two interleaved repeats, T = 64, mean of 30, microseconds:
+
+| variant | 12288x4096 | 8192x4096 | 4096x4096 | 4096x12288 | 1024x4096 | verdict |
+|---|---|---|---|---|---|---|
+| baseline (post-split-K) | 513.2 | 345.5 | 179.7 | 516.0 | 101.7 | — |
+| **pad both staging lds** (32→36, 64→68) | **491.7** | **324.8** | **173.3** | **496.4** | 95.1 | **1.04x everywhere; take it** |
+| …plus padding the epilogue C tile | 500.2 | 342.0 | 174.9 | 504.5 | 95.6 | nothing further (it was 0.2% of the conflicts) |
+| `kBN` 64 → 32 | 585.8 | 427.7 | 204.0 | 603.9 | **73.0** | 0.85x wide, **1.39x** on 1024 |
+| `kBN` 64 → 128 | — | — | — | — | — | illegal access: breaks the C-aliasing invariant |
+| `kBK` 32 → 64 | 742.5 | 486.3 | 257.8 | 790.9 | 109.4 | 0.65–0.70x: shared halves blocks/SM |
+| 8 warps/block (256 threads, 2 frags each) | 592.1 | 362.6 | 186.4 | 532.3 | 101.3 | 0.87–0.97x |
+| 8 warps + `__launch_bounds__(…, 4)` | 501.8 | 332.5 | 174.9 | 520.0 | **79.7** | ~neutral wide, **1.28x** on 1024 |
+| pad + `__launch_bounds__(128, 8)` | 615.8 | 417.0 | 206.2 | 674.1 | 173.7 | 0.75–0.59x |
+
+**The decisive measurement is that padding worked and bought almost nothing.** `ncu` on the
+12288x4096 shape, before and after:
+
+| | baseline | padded |
+|---|---|---|
+| shared-load bank conflicts | 4.8-way | **1.8-way** |
+| excessive shared wavefronts | 34,676,736 (75.8%) | **11,083,776 (50%)** |
+| L1/TEX cache throughput | 69.55% | **38.53%** |
+| Compute (SM) throughput | 75.95% | 76.30% |
+| duration under `ncu` | 615.6 us | 618.4 us |
+| `No Eligible` | 72.17% | 72.64% |
+| active warps per scheduler (of 12) | 3.65 | 3.46 |
+
+Half the L1 pressure came off and the kernel did not get faster. So `ncu`'s "Est. Speedup
+74.4%" rule was wrong — those rules price a resource as if it were the limiter — and so was
+the 1.34x this document reasoned from "the Tensor pipe is 74.5% busy, so everything else can
+be worth at most 1/0.745". **Both mistakes are the same mistake: treating a throughput number
+as a latency budget.** The kernel is latency-bound. 72% of cycles have no eligible warp, with
+3.5 of 12 warp slots filled, and that figure does not move when you remove work.
+
+**And the occupancy that would fix it cannot be bought.** Registers (94–96/thread) *and*
+shared memory (16.4 KB) both bind at exactly 5 blocks/SM, so theoretical occupancy is 41.67%
+and achieved 30%. Every attempt to raise it lost: `__launch_bounds__(128, 8)` costs 25–41%
+(the compiler cuts registers past the point the kernel can afford), and splitting the tile
+across 8 warps costs 3–13% because each warp then does half the MMA while the staging
+contention doubles. The two levers only pay on the smallest shape, 1024x4096, where the tile
+is too coarse for the work — `kBN` 32 is 1.39x there and 8 warps 1.28x — which is a
+**shape-dependent tile**, not an occupancy fix, and would be picked the way split-K already
+picks its factor.
+
+The prefill token tile is a fourth lever and an engine-level one (`m_token_capacity`, not this
+kernel). Per-token GEMM cost, us/token:
+
+| | T=64 | T=128 | T=256 |
+|---|---|---|---|
+| baseline 12288x4096 | 8.50 | 7.76 | 8.32 |
+| padded 12288x4096 | 7.72 | 7.38 | **7.11** |
+| padded 4096x12288 | 7.80 | 7.43 | 8.74 |
+
+T = 128 is ~4–5% better per token than T = 64 and T = 256 is shape-dependent, so padded plus
+T = 128 is ~1.15x over today on the MLP shapes. Worth an experiment, but it widens every
+chunk buffer in `Impl` and changes the delta-rule and attention chunk work too, so it is not
+a GEMM decision and nothing here settles it.
+
+**What is left with real headroom, and it is only two things.** Both are untried:
+
+- **Double-buffered / software-pipelined staging**, so the staging of step `k0+1` overlaps the
+  MMA of step `k0` instead of alternating behind a `__syncthreads()`. This is the textbook
+  answer to `No Eligible` at low occupancy, it attacks latency rather than any pipe's
+  throughput, and it is the one lever every measurement above points at. It needs either
+  `cuda::pipeline`/`memcpy_async` or a hand-rolled two-arena ping-pong, and it costs shared
+  memory — which this kernel is already short of, so it likely has to be combined with
+  dropping the A staging tile (`load_matrix_sync` can read global directly).
+- **The instruction itself.** 12.4 TFLOP/s at 76% pipe utilization means ~16 TFLOP/s is all
+  `wmma` 16x16x8 TF32 with FP32 accumulate will give on this consumer part. BF16 inputs or
+  INT8 tensor ops in quantized space (the way `awq_gemv_kernel` already accumulates) have a
+  much higher rate, but the dequantized INT4 weight is currently *exact* in TF32 by
+  construction (P4's PRECISION note), so that is a numerics decision and has to be argued
+  against the golden dumps, not taken for free.
+
+Everything else on this kernel is measured out. Do not spend another day on staging layout.
 
 #### P7 item 1 — Split-K · **LANDED 2026-10-31** · measured 1.29x on prefill
 
@@ -909,7 +992,7 @@ integration-release 61/61, `Qwen35Hybrid.*` 9/9.
 | `research/perf/make_serve_input.py` | Writes a `--serve` stdin script, so the engine can be driven with no Python in the profiled process tree. |
 | `research/perf/bench_delta_rule.cu` + `build_ssm.bat` | Delta-rule kernel vs an FP64 sequential reference, and the bitwise A/B rig: `build_ssm.bat <bench> <path-to-old-ssm_kernels.cu>` builds a second binary against any other copy of the file, and each run dumps its outputs so the two can be compared byte for byte. |
 | `research/perf/bench_batched_int4.cu` | Batched GEMM vs the GEMV sweep and an FP64 reference. `#include`s the production kernel, so there is no second copy of it. Built with `build_inc.bat` (adds `-I src`). |
-| `research/perf/prof_batched_int4.cu` | **P7 + P7a.** One shape of the batched GEMM, nothing else — no reference, no sweep — so `ncu --set full` (40 replay passes per launch) is practical and sees exactly one kernel name. `prof_batched_int4.exe <out> <in> [T] [iters] [group] [splits]`; prints us, weight GB/s and GFLOP/s. Both shape tables in P7 come from this. `splits` runs over the same workspace the engine passes: **0 (default) is the launcher's rule**, 1 forces the single-split path the pre-split-K reports were taken with, > 1 forces a count. Add `-lineinfo` to the build line for `ncu`'s source attribution. |
+| `research/perf/prof_batched_int4.cu` | **P7 + P7a.** One shape of the batched GEMM, nothing else — no reference, no sweep — so `ncu --set full` (40 replay passes per launch) is practical and sees exactly one kernel name. `prof_batched_int4.exe <out> <in> [T] [iters] [group] [splits]`; prints us, weight GB/s and GFLOP/s. Both shape tables in P7 come from this. `splits` runs over the same workspace the engine passes: **0 (default) is the launcher's rule**, 1 forces the single-split path the pre-split-K reports were taken with, > 1 forces a count. Add `-lineinfo` to the build line for `ncu`'s source attribution. The 2026-11-01 staging sweep drove nine kernel variants through it without touching the repo file, by putting a scratch copy of `sym_int4_linear.cu`'s directory ahead of `-I src` — the same override `build_ssm.bat` does for the SSM kernels, and what let the sweep run while a parallel session edited that file. |
 | `research/perf/sweep_splitk_int4.cu` | **P7a, new.** Forces every split factor on each of the four real prefill shapes and scores each against the single-split result, which is how `choose_splits`'s cost model was calibrated instead of guessed — including the two cases a naive "grow the grid to one wave" rule gets wrong. Allocates 16x the production bound on purpose, so a forced factor is measured rather than clamped by the buffer. |
 | `research/perf/ncu_p7_gate_12288x4096.txt`, `ncu_p7_down_4096x12288.txt` | **P7.** Raw `ncu --set full` reports for the two MLP shapes on the single-split kernel, which is where every number in P7's profile comes from — the 75.8% excessive shared wavefronts, the 11.13% vs 30.32% achieved occupancy, and the 74.5% Tensor-pipe utilization that caps what fixing the first two is worth. |
 | `research/perf/ncu_p7_splitk_down_4096x12288.txt` | **P7a, new.** The same `down_proj` shape after split-K: grid 64 → 192, achieved occupancy 11.13% → 30.95%, SM throughput 31.80% → 76.29%, *Tensor is the highest-utilized pipeline (76.3%)* — and the shared-memory bank conflicts byte-for-byte unchanged, which is why item 2 is still open and still worth 1.34x. |
@@ -965,13 +1048,25 @@ cd research/perf && cmd /c "build.bat bench_int4_gemv" && ./bench_int4_gemv.exe
   are exact multiples of the 32-float bank width. The A-tile re-read count is ruled out
   (DRAM 4–8%, L2 hit 84–86%). Taking the profile first was the right call for the second
   time in this document.
-- **What the Tensor pipe can actually deliver on this part.** P7 found the pipe 74.5% busy
-  while delivering 12.1 TFLOP/s through `wmma` 16x16x8 TF32 with FP32 accumulate, which caps
-  the wide shapes at ~1.34x however good the staging gets — and since split-K brought the
-  narrow shapes onto the same wall (76.3% on `down_proj`), that cap is now prefill's. Whether BF16 inputs or INT8
-  tensor ops in quantized space lift that, and what either costs against the golden dumps,
-  is NOT measured — and it is a numerics decision, since the dequantized INT4 weight is
-  currently *exact* in TF32 by construction.
+- **What the Tensor pipe can actually deliver on this part.** P7 found the pipe ~76% busy
+  while delivering 12.4 TFLOP/s through `wmma` 16x16x8 TF32 with FP32 accumulate, so ~16
+  TFLOP/s is all that instruction will give here, and split-K put every shape against that
+  wall. Whether BF16 inputs or INT8 tensor ops in quantized space lift it, and what either
+  costs against the golden dumps, is NOT measured — and it is a numerics decision, since the
+  dequantized INT4 weight is currently *exact* in TF32 by construction. **Note the trap this
+  document fell into twice:** 76% pipe utilization was read as "everything else is worth at
+  most 1/0.76", and that is wrong. It is a throughput figure, not a latency budget — the
+  2026-11-01 sweep removed half the kernel's L1 traffic and the duration did not move at all.
+- **Software-pipelined staging for the batched GEMM.** The only untried lever the 2026-11-01
+  sweep left standing, and the one every measurement in it points at: stage step `k0+1` while
+  the MMA of step `k0` runs, instead of alternating behind a `__syncthreads()`. Needs
+  `cuda::pipeline`/`memcpy_async` or a hand-rolled two-arena ping-pong, and it costs shared
+  memory the kernel does not have spare — so it probably has to be combined with dropping the
+  A staging tile (`load_matrix_sync` can read global directly). Not attempted.
+- **A shape-dependent tile for the small projections.** `fa.k/v_proj` (1024x4096) is 1.39x
+  faster with `kBN` 32 and 1.28x with 8 warps per block, while both lose on every wide shape.
+  That wants the tile picked from the shape the way split-K already picks its factor, which
+  means a second template instantiation. Measured, not done; it is 6% of prefill.
 - **The delta-rule kernel's remaining occupancy.** After P3 it sits at 16.67% warp residency
   with nothing saturated (SM 18.5%, DRAM 2.1%, FMA 4.8%), because the launch is one block
   per value head — 32 blocks on 48 SMs. Fixing that means splitting heads across blocks and
