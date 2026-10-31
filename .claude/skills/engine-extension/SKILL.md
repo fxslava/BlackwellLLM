@@ -150,9 +150,42 @@ per M-tile, and the N-major `[M][K/8]` pack stages the B tile along K per output
 row, the opposite way round from AWQ's K-major `[K][M/8]`. The batch=1 GEMV
 kernels are UNCHANGED. When extending: gate batching by capability (`requires_ssm_subsystem`
 rejects `max_batch_size > 1` and never batches — recurrent state has no rewind,
-section 5), keep new batched kernels numerically equal to the GEMV run per row
-(the `*MatchesSingleTokenLoop` / `BatchedAgreesWithGemvRowByRow` parity tests),
-and add a batched INT4 kernel when that path next needs the throughput.
+section 5) and keep new batched kernels numerically equal to the GEMV run per row
+(the `*MatchesSingleTokenLoop` / `BatchedAgreesWithGemvRowByRow` parity tests).
+
+**A chunk path with a `for (int t = 0; t < num_tokens; ++t)` loop in it is a defect,
+not a design (2026-10, `docs/PERF_QWEN35_HYBRID.md` P6).** Both hybrid chunk
+functions had one, each issuing 8–10 launches per token, and together they were
+37.8% of prefill at ~4.2 us per launch — pure WDDM launch cost on data as small as
+32 floats. The comments called the stages "position-serial"; almost none were.
+**Depending on a position is not depending on another token:** RoPE needs its own
+row's position, a KV append needs a distinct slot, and attention over
+`0..start_pos+t` is the causal mask, not a dependency on token `t-1` having
+attended. Rules for the next one:
+
+- **Add a token axis to the existing kernel, on `grid.y`, and take the per-token
+  stride from `gridDim.x`.** `grid.y == 1` then IS the decode launcher, every
+  offset zero, so there is one body and no second copy to drift. `qg_split`,
+  `rope_partial`, `kv_append`, `full_attention_decode`, `split_norm_broadcast` and
+  the bf16 GEMV are all done this way.
+- **Bitwise is the bar, and `*MatchesSingleTokenLoop` compares BYTES**, not a
+  tolerance — a tolerance hides exactly the reassociation these tests forbid.
+  Preserve the reduction order by construction rather than hoping: a batched
+  warp-per-row FP32 GEMV (`launch_bf16_gemv_batched`) exists precisely because the
+  TF32 `launch_bf16_gemm_batched` truncates the activation, and the Gated DeltaNet
+  `a`/`beta` feed a recurrence the golden dumps pin.
+- **A genuine recurrence gets carried INSIDE a kernel, not across launches.** The
+  conv1d ring (`launch_causal_conv1d_chunk`) and the delta-rule state S are the
+  only two left in the hybrid prefill path, and both are a closed form over the
+  chunk with the state read once at entry and written once at exit.
+- **Per-token scatter copies mean the wrong output layout.** Four
+  `cudaMemcpyAsync` D2D per token disappeared when the batched kernels wrote
+  token-major directly, because token-major is what the consumer wanted anyway.
+- Check CTest coverage BEFORE touching a kernel. Six of the nine P6 touched had
+  none: `tests/standalone/` is not run by CTest, and an incidental use by another
+  suite is not a check. New batched kernels need both bars — vs the single-token
+  launcher (exactly) and vs an FP64 reference (to tolerance), because "equals the
+  sweep" is self-referential when the sweep was never checked either.
 
 **Compressed KV (TurboQuant) — ✅ landed (2026-10), as a worked example of the three
 extension patterns.** `docs/TURBOQUANT_KV.md`. Worth reading before adding any new cache
