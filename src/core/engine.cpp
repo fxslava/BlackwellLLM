@@ -314,12 +314,12 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
         // and step_full_attention offsets by seq_id * m_full_kv_seq_stride.
         m_full_kv_seq_stride = (size_t)m_caps.num_full_attention_layers * m_full_kv_layer_stride;
         const size_t total = (size_t)m_branch_capacity * m_full_kv_seq_stride;
-        // d_QG holds the [num_heads, 2*head_dim] q_proj output; widened to the
-        // token tile so run_chunk_hybrid stages the whole chunk's query|gate pair
-        // batched (per-token qg_split then reads row t). d_gate stays single-row —
-        // the full-attn chunk sweep gates one token at a time.
+        // d_QG holds the [num_heads, 2*head_dim] q_proj output; both it and the
+        // split gate half are widened to the token tile, so run_chunk_hybrid
+        // de-interleaves the whole chunk in one launch and gates it in one more.
+        // Row 0 is what every single-token path uses, so widening is transparent.
         d_QG.allocate(m_token_capacity * m_config.num_attention_heads * m_config.head_dim * 2);
-        d_gate.allocate(m_config.num_attention_heads * m_config.head_dim);
+        d_gate.allocate(m_token_capacity * m_config.num_attention_heads * m_config.head_dim);
 
         if (m_runtime.compressed_kv) {
             // TurboQuant planes INSTEAD of the fp32 slabs (docs/TURBOQUANT_KV.md).
@@ -1405,12 +1405,15 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention_chunk(int layer_idx, i
 }
 
 // ----------------------------------------------------------------------------
-// Gated full-attention layer over a CHUNK (Qwen3.5 head_dim 256). Batched
-// projections, then a per-token sweep for the inherently position-serial stages
-// (de-interleave query|gate, q/k norm, partial RoPE at the token's position,
-// append into the dedicated cache, decode over 0..pos, gate) -- each reproducing
-// step_full_attention exactly -- then batched o_proj. seq_id selects the branch's
-// slice of the dedicated cache.
+// Gated full-attention layer over a CHUNK (Qwen3.5 head_dim 256). Every stage is
+// batched over num_tokens: projections, de-interleave query|gate, q/k norm,
+// partial RoPE per row's own position, one append of the whole chunk's K/V, one
+// causal attention over the (head, token) grid, gate, o_proj. Each reproduces
+// step_full_attention bitwise -- the per-token sweep this used to run was not
+// expressing a dependency, only paying 8 launches a token for it (P6,
+// docs/PERF_QWEN35_HYBRID.md). The compressed-KV append is the one stage that
+// genuinely stays per token; the comment at it says why. seq_id selects the
+// branch's slice of the dedicated cache.
 // ----------------------------------------------------------------------------
 EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int start_pos,
                                                               int num_tokens, int seq_id) {
@@ -1454,38 +1457,54 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
                        + (size_t)fo * m_full_kv_layer_stride;
     const int msl = (int)arena.get_max_seq_len();
 
-    // 3. per token: the position-serial stages, each identical to the decode step.
-    { PROF_SCOPE("pf fa.token_loop (rope+attn)");
-    for (int t = 0; t < N; ++t) {
-        const int pos = start_pos + t;
-        float* qg = d_QG       + (size_t)t * q_dim * 2;
-        float* qr = d_Q        + (size_t)t * q_dim;
-        float* kr = d_K        + (size_t)t * kv_dim;
-        float* vr = d_V        + (size_t)t * kv_dim;
-        float* ar = d_Attn_out + (size_t)t * q_dim;
+    // 3. de-interleave query|gate, q/k RMSNorm, partial RoPE -- all batched over
+    //    the chunk. The norms were already row-batched (N*H rows instead of H);
+    //    the split is position-independent; RoPE depends on the position but only
+    //    on its OWN row's, so a (head, token) grid rotating row t for start_pos+t
+    //    is the same arithmetic per row. Each stage is one launch per layer.
+    { PROF_SCOPE("pf fa.qg_norm_rope");
+    launch_qg_split_batched(d_QG, d_Q, d_gate, Hq, Dh, N);
+    launch_rmsnorm_kernel(d_Q, d_Q, arena.get_weight_ptr(sa + "q_norm.weight"),
+                          (size_t)N * Hq, Dh, m_config.rms_norm_eps,
+                          m_config.norm_add_unit_offset);
+    launch_rmsnorm_kernel(d_K, d_K, arena.get_weight_ptr(sa + "k_norm.weight"),
+                          (size_t)N * Hkv, Dh, m_config.rms_norm_eps,
+                          m_config.norm_add_unit_offset);
+    launch_rope_partial_inplace_batched(d_Q, start_pos, N, Hq,  Dh, rot,
+                                        m_config.rope_theta, rope_scaling_from(m_config));
+    launch_rope_partial_inplace_batched(d_K, start_pos, N, Hkv, Dh, rot,
+                                        m_config.rope_theta, rope_scaling_from(m_config));
+    }
 
-        launch_qg_split(qg, qr, d_gate, Hq, Dh);
-        launch_rmsnorm_kernel(qr, qr, arena.get_weight_ptr(sa + "q_norm.weight"),
-                              Hq, Dh, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
-        launch_rmsnorm_kernel(kr, kr, arena.get_weight_ptr(sa + "k_norm.weight"),
-                              Hkv, Dh, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
-        launch_rope_partial_inplace(qr, pos, Hq,  Dh, rot, m_config.rope_theta, rope_scaling_from(m_config));
-        launch_rope_partial_inplace(kr, pos, Hkv, Dh, rot, m_config.rope_theta, rope_scaling_from(m_config));
-        // The chunk sweep is position-serial anyway (RoPE, append and attention
-        // all depend on `pos`), so the compressed path substitutes the same pair
-        // one token at a time -- which also keeps each append's exact-window ring
-        // write unaliased.
-        if (m_runtime.compressed_kv) {
-            tq_full_attention_step(fo, pos, kr, vr, qr, ar);
-        } else {
-            launch_kv_append(kr, vr, d_k_cache, d_v_cache, pos, Hkv, Dh, msl);
-            launch_full_attention_decode(qr, d_k_cache, d_v_cache, ar, pos, Hq, Hkv, Dh, msl);
+    // 4. append the chunk's K/V, then attend. These look position-serial and are
+    //    not: appends go to distinct slots, and once they are ALL in, token t
+    //    attending over 0..start_pos+t is just the causal mask, not a dependency
+    //    on token t-1's attention. So the append is one launch and the attention
+    //    is one launch over a (head, token) grid -- which also multiplies this
+    //    kernel's block count by N, and it was the chief underoccupied kernel on
+    //    this path (16 blocks on 48 SMs per token).
+    //
+    //    The compressed-KV path keeps the sweep. Its append is a ring write into
+    //    an exact window plus a per-row codec, so a batched append would alias
+    //    inside the window; nothing here forces that, and compressed KV is a
+    //    decode-side feature (docs/TURBOQUANT_KV.md).
+    { PROF_SCOPE("pf fa.attend");
+    if (m_runtime.compressed_kv) {
+        for (int t = 0; t < N; ++t) {
+            tq_full_attention_step(fo, start_pos + t,
+                                   d_K + (size_t)t * kv_dim, d_V + (size_t)t * kv_dim,
+                                   d_Q + (size_t)t * q_dim, d_Attn_out + (size_t)t * q_dim);
         }
-        launch_gate_sigmoid_mul(ar, d_gate, (int)q_dim);
+    } else {
+        launch_kv_append_batched(d_K, d_V, d_k_cache, d_v_cache, start_pos,
+                                 Hkv, Dh, msl, N);
+        launch_full_attention_decode_batched(d_Q, d_k_cache, d_v_cache, d_Attn_out,
+                                             start_pos, Hq, Hkv, Dh, msl, N);
     }
+    launch_gate_sigmoid_mul(d_Attn_out, d_gate, (int)((size_t)N * q_dim));
     }
 
-    // 4. batched o_proj, accumulating into the residual stream.
+    // 5. batched o_proj, accumulating into the residual stream.
     { PROF_SCOPE("pf fa.o_proj");
     dispatcher.forward(sa + "o_proj", d_Attn_out, nullptr, hidden, q_dim, d_X_accum, N);
     }

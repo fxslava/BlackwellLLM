@@ -41,12 +41,19 @@ __inline__ __device__ float fa_block_reduce_sum(float v, float* s_warp, int nwar
 // ---------------------------------------------------------------------------
 // q_proj de-interleave: [num_heads, 2*head_dim] -> Q + gate (per head)
 // ---------------------------------------------------------------------------
+// grid.x == num_heads, grid.y == num_tokens (1 on the decode path, where every
+// token offset below is 0). The de-interleave depends on neither position nor
+// any other token, so the batched launch is bitwise the per-token sweep.
 __global__ void qg_split_kernel(const float* __restrict__ QG,
                                 float* __restrict__ Q,
                                 float* __restrict__ gate,
                                 int head_dim) {
     const int h = blockIdx.x;
     const int d = threadIdx.x;             // blockDim.x == head_dim
+    const size_t tok = blockIdx.y;
+    QG   += tok * (size_t)gridDim.x * 2 * head_dim;   // gridDim.x IS num_heads
+    Q    += tok * (size_t)gridDim.x * head_dim;
+    gate += tok * (size_t)gridDim.x * head_dim;
     const int src = h * 2 * head_dim + d;
     const int dst = h * head_dim + d;
     Q[dst]    = QG[src];
@@ -58,9 +65,21 @@ void launch_qg_split(const float* d_QG, float* d_Q, float* d_gate,
     qg_split_kernel<<<num_heads, head_dim>>>(d_QG, d_Q, d_gate, head_dim);
 }
 
+void launch_qg_split_batched(const float* d_QG, float* d_Q, float* d_gate,
+                             int num_heads, int head_dim, int num_tokens,
+                             cudaStream_t stream) {
+    if (num_heads <= 0 || num_tokens <= 0) return;
+    const dim3 grid(static_cast<unsigned>(num_heads), static_cast<unsigned>(num_tokens));
+    qg_split_kernel<<<grid, head_dim, 0, stream>>>(d_QG, d_Q, d_gate, head_dim);
+}
+
 // ---------------------------------------------------------------------------
 // Partial rotate_half RoPE, in place over the first rotary_dim channels.
 // ---------------------------------------------------------------------------
+// grid.x == num_heads, grid.y == num_tokens: row (t, head) is rotated for logical
+// position pos + t (grid.y == 1 leaves pos and the offset exactly as the decode
+// path passes them). A row's rotation reads and writes only itself, so batching
+// is bitwise -- every lane computes the same angle from the same ladder.
 __global__ void rope_partial_kernel(float* __restrict__ X, int pos,
                                     int head_dim, int rotary_dim, float rope_theta,
                                     RopeScaling scaling) {
@@ -68,6 +87,10 @@ __global__ void rope_partial_kernel(float* __restrict__ X, int pos,
     const int k = threadIdx.x;             // 0 .. rotary_dim/2 - 1
     const int half = rotary_dim / 2;
     if (k >= half) return;
+
+    const int token = blockIdx.y;          // gridDim.x IS num_heads
+    X  += (size_t)token * gridDim.x * head_dim;
+    pos += token;
 
     float* cur = X + head * head_dim;
 
@@ -89,6 +112,16 @@ void launch_rope_partial_inplace(float* d_X, int pos, int num_heads,
                                  int head_dim, int rotary_dim, float rope_theta,
                                  RopeScaling scaling) {
     rope_partial_kernel<<<num_heads, rotary_dim / 2>>>(d_X, pos, head_dim, rotary_dim, rope_theta, scaling);
+}
+
+void launch_rope_partial_inplace_batched(float* d_X, int start_pos, int num_tokens,
+                                         int num_heads, int head_dim, int rotary_dim,
+                                         float rope_theta, RopeScaling scaling,
+                                         cudaStream_t stream) {
+    if (num_tokens <= 0 || num_heads <= 0 || rotary_dim < 2) return;
+    const dim3 grid(static_cast<unsigned>(num_heads), static_cast<unsigned>(num_tokens));
+    rope_partial_kernel<<<grid, rotary_dim / 2, 0, stream>>>(
+        d_X, start_pos, head_dim, rotary_dim, rope_theta, scaling);
 }
 
 // ---------------------------------------------------------------------------
@@ -180,6 +213,9 @@ void launch_rope_interleaved_partial_inplace_batched(
 // ---------------------------------------------------------------------------
 // KV append (no rotation): write full head_dim of K and V into the cache slot.
 // ---------------------------------------------------------------------------
+// grid.x == kv_heads, grid.y == num_tokens: row t lands in slot pos + t. Every
+// (head, token) writes a distinct slot, so a whole chunk appends in one launch
+// with no aliasing -- byte for byte what the per-token sweep wrote.
 __global__ void kv_append_kernel(const float* __restrict__ K,
                                  const float* __restrict__ V,
                                  float* __restrict__ K_cache,
@@ -187,7 +223,10 @@ __global__ void kv_append_kernel(const float* __restrict__ K,
                                  int pos, int head_dim, int max_seq_len) {
     const int kvh = blockIdx.x;
     const int d = threadIdx.x;             // blockDim.x == head_dim
-    const size_t slot = ((size_t)kvh * max_seq_len + pos) * head_dim + d;
+    const int token = blockIdx.y;          // gridDim.x IS kv_heads
+    K += (size_t)token * gridDim.x * head_dim;
+    V += (size_t)token * gridDim.x * head_dim;
+    const size_t slot = ((size_t)kvh * max_seq_len + pos + token) * head_dim + d;
     K_cache[slot] = K[kvh * head_dim + d];
     V_cache[slot] = V[kvh * head_dim + d];
 }
@@ -199,9 +238,28 @@ void launch_kv_append(const float* d_K, const float* d_V,
                                              pos, head_dim, max_seq_len);
 }
 
+void launch_kv_append_batched(const float* d_K, const float* d_V,
+                              float* d_K_cache, float* d_V_cache,
+                              int start_pos, int kv_heads, int head_dim,
+                              int max_seq_len, int num_tokens, cudaStream_t stream) {
+    if (kv_heads <= 0 || num_tokens <= 0) return;
+    const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(num_tokens));
+    kv_append_kernel<<<grid, head_dim, 0, stream>>>(d_K, d_V, d_K_cache, d_V_cache,
+                                                    start_pos, head_dim, max_seq_len);
+}
+
 // ---------------------------------------------------------------------------
-// Decode attention with online softmax. One block per query head, one thread per
-// head channel (blockDim.x == head_dim).
+// Decode attention with online softmax. One block per (query head, token), one
+// thread per head channel (blockDim.x == head_dim).
+//
+// grid.y == num_tokens: block (qh, t) attends over 0..pos+t. That is the ONLY
+// thing the token index changes -- the scan order, the running max and the
+// rescale sequence are per block, so a block's result is bit-identical to the
+// single-token launch at the same position. What makes a whole chunk legal in
+// ONE launch is that the chunk's K/V is appended FIRST: token t then reads slots
+// 0..pos+t, all of them already final, and stopping there IS the causal mask.
+// A prefill chunk therefore has no serialization here, only 16x fewer blocks
+// than it deserves if it is swept per token.
 // ---------------------------------------------------------------------------
 __global__ void full_attention_decode_kernel(const float* __restrict__ Q,
                                              const float* __restrict__ K_cache,
@@ -212,8 +270,13 @@ __global__ void full_attention_decode_kernel(const float* __restrict__ Q,
     const int qh = blockIdx.x;
     const int tid = threadIdx.x;
     const int nwarp = blockDim.x >> 5;
-    const int gqa = gridDim.x / kv_heads;
+    const int gqa = gridDim.x / kv_heads;   // gridDim.x IS q_heads
     const int kvh = qh / gqa;
+
+    const int token = blockIdx.y;
+    Q   += (size_t)token * gridDim.x * head_dim;
+    O   += (size_t)token * gridDim.x * head_dim;
+    pos += token;
 
     const float q_val = Q[qh * head_dim + tid];
 
@@ -248,6 +311,19 @@ void launch_full_attention_decode(const float* d_Q, const float* d_K_cache,
     const int nwarp = head_dim >> 5;
     full_attention_decode_kernel<<<q_heads, head_dim, nwarp * sizeof(float)>>>(
         d_Q, d_K_cache, d_V_cache, d_O, pos, kv_heads, head_dim, max_seq_len, scale);
+}
+
+void launch_full_attention_decode_batched(const float* d_Q, const float* d_K_cache,
+                                          const float* d_V_cache, float* d_O,
+                                          int start_pos, int q_heads, int kv_heads,
+                                          int head_dim, int max_seq_len,
+                                          int num_tokens, cudaStream_t stream) {
+    if (q_heads <= 0 || num_tokens <= 0) return;
+    const float scale = 1.0f / std::sqrt((float)head_dim);
+    const int nwarp = head_dim >> 5;
+    const dim3 grid(static_cast<unsigned>(q_heads), static_cast<unsigned>(num_tokens));
+    full_attention_decode_kernel<<<grid, head_dim, nwarp * sizeof(float), stream>>>(
+        d_Q, d_K_cache, d_V_cache, d_O, start_pos, kv_heads, head_dim, max_seq_len, scale);
 }
 
 // ---------------------------------------------------------------------------
