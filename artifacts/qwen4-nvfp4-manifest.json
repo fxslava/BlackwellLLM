@@ -91,6 +91,16 @@
       "bytes": 20480479940,
       "sha256": "18e032207305f8b8c5f544c29edc2d9d239d0aa043a46d50b7ce3529690307d7",
       "hf_etag": "18e032207305f8b8c5f544c29edc2d9d239d0aa043a46d50b7ce3529690307d7"
+    },
+    "model-00003-of-00004.safetensors": {
+      "bytes": 10007327728,
+      "sha256": "b5ae34bb832c9dce29e84f21fff93959dbf67bb6e5c7e595cecbca303c625a7e",
+      "hf_etag": "b5ae34bb832c9dce29e84f21fff93959dbf67bb6e5c7e595cecbca303c625a7e"
+    },
+    "model-00004-of-00004.safetensors": {
+      "bytes": 6384025288,
+      "sha256": "0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33",
+      "hf_etag": "0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33"
     }
   },
   "stage1_allowlist": [
@@ -120,11 +130,12 @@
     "ngram_embedding_keys": 129,
     "index_keys": 124267
   },
-  "stage": "stage2_complete",
-  "remaining_shards": [
+  "stage": "stage3_complete",
+  "remaining_shards": [],
+  "free_bytes": 187758678016,
+  "progress": null,
+  "stage3_allowlist": [
     "model-00003-of-00004.safetensors",
     "model-00004-of-00004.safetensors"
-  ],
-  "free_bytes": 204150034432,
-  "progress": null
+  ]
 }
