@@ -264,3 +264,64 @@ INSTANTIATE_TEST_SUITE_P(Hybrid, QwenMoePrefix, ::testing::Values(4, 8),
     [](const ::testing::TestParamInfo<int>& p) { return "Layers" + std::to_string(p.param); });
 
 } // namespace
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "kernels/q4_gemm.cuh"
+
+namespace {
+// Synthetic private ABI only. Each parameter selects a different layer seed,
+// expert slice and projection shape. No assertion about a checkpoint format.
+struct ProjectionCase { int layer, first_expert, count, m, n, k; };
+class Q4Projection : public ::testing::TestWithParam<ProjectionCase> {};
+
+TEST_P(Q4Projection, IndependentDequantizedDotProducts) {
+    const auto [layer, first, count, m, n, k] = GetParam();
+    for (int expert = first; expert < first + count; ++expert) {
+        SCOPED_TRACE(expert);
+        std::vector<uint8_t> packed(n*k/2);
+        std::vector<float> x(m*k), scales(n*k/16);
+        // Dyadic operands keep this bounded oracle exactly representable.
+        uint32_t seed = 997u * (layer + 1) + expert;
+        auto next = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 24; };
+        for (auto& b : packed) b = static_cast<uint8_t>(next());
+        for (auto& a : x) a = (int(next()) - 128) / 64.f;
+        for (auto& s : scales) s = (1 + next() % 8) / 4.f;
+        CudaVector<float> dx(x.size()), ds(scales.size()), dy(m*n);
+        CudaVector<uint8_t> dw(packed.size());
+        CudaVector<int> flag(1);
+        dx.upload(x);
+        dw.upload(packed);
+        ds.upload(scales);
+        const blackwell::qwen4::E2m1Gemm op{
+            m,n,k,0.5f,0.25f, {dx.d_ptr,x.size()*sizeof(float)}, {dw.d_ptr,packed.size()},
+            {ds.d_ptr,scales.size()*sizeof(float)}, {dy.d_ptr,size_t(m*n)*sizeof(float)},
+            {flag.d_ptr,sizeof(int)}};
+        ASSERT_EQ(blackwell::qwen4::launch_e2m1_gemm(op, nullptr), cudaSuccess);
+        std::vector<int> status;
+        flag.download(status);
+        ASSERT_EQ(status.at(0), 0);
+        std::vector<float> got;
+        dy.download(got);
+        for (int j = 0; j < n; ++j) {
+            std::vector<double> w(k);
+            for (int h = 0; h < k; ++h) {
+                const int code = (packed[j*(k/2)+h/2] >> (4*(h%2))) & 15;
+                const int exp = (code >> 1) & 3;
+                const double frac = (code & 1) * 0.5;
+                const double mag = exp ? std::ldexp(1.0 + frac, exp-1) : frac;
+                w[h] = (code < 8 ? mag : -mag) * scales[j*(k/16)+h/16] * 0.25;
+            }
+            for (int i = 0; i < m; ++i) {
+                double dot = 0;
+                for (int h = 0; h < k; ++h) dot += x[i*k+h] * 0.5 * w[h];
+                ASSERT_EQ(got.at(i*n+j), float(dot)) << i << "," << j;
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Synthetic, Q4Projection, ::testing::Values(
+    ProjectionCase{0,0,1,1,3,16}, ProjectionCase{1,7,2,5,17,48},
+    ProjectionCase{3,254,2,3,9,512}));
+} // namespace
+#endif
