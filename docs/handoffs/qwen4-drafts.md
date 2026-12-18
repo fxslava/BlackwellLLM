@@ -76,3 +76,52 @@ Engine evidence under `out/q4-stage-*.log` records 37 CPU and 22 GPU checks, sev
 After Stage 2, both selected files matched their pinned SHA-256. The combined offline rerun passed Layer0 and Ple. All 12 mmap probes agreed exactly on bytes and E4M3FN values under the shared 0.005126953125 multiplier, including last rows and out-of-range rejection. See Golden's `artifacts/qwen4-nvfp4-manifest.json` and `out/q4-stage-Both.log`. No tuner or public application ran.
 
 **Hold Stage 3.** The current two shards already cover an early prefix including PLE and the first full-attention indexer. Establish a trusted reference for activation quantization, HC injection/mixing and collapse, n-gram hashing and index selection before expanding coverage. Keep the remaining 16,391,353,016 bytes on hold. The split-shard test is a simulation until actual shards 3 and 4 are available. Public generation remains blocked.
+
+## Hot-expert checkpoint | Stage 3 remains NO-GO
+
+Verified implementation pair `(056247b, 7d6d85b, 00b1f612ea8c24739c2fc38d010d92ce54349e22)`. Baseline engine `6f44196` ran with local timing instrumentation on Golden `a0c788a`. Golden's README documents reproduction. The baseline numerical check covered expert 253. The final opt-in probe compares all eight routed experts in both modes. Model storage stayed read-only. Only staged shards 2 and 1 were opened, with both SHA-256 digests verified again.
+
+### What the clocks measure
+
+On the RTX 5070, replay the fixed real layer-0 top eight on a deterministic FP32 input. Each expert runs independent M=3 down, gate and up dots. Use a single 96-byte status download after all 24 projections. Time one row of validated dispatch, after preload and FP8 scale expansion. Exclude CPU oracles, router selection and output download. Warm up once, then take seven samples per mode. One slot forces eight misses and eight evictions per replay. Eight slots give eight hits and zero transfers of expert records. This is a fixed working set. There is no trained activation quantizer, nonlinear FFN join or end-to-end tokens/s result.
+
+| Median wall time without profiler | Before | After | Speedup |
+|---|---:|---:|---:|
+| Eight slots | 9.373 ms | 0.384 ms | 24.4× |
+| One slot | 12.634 ms | 3.201 ms | 3.95× |
+| PLE explicit 128-byte row, 12 probes including open | 17.75 µs | 5.30 µs | 3.35× |
+
+Final hot samples ranged from 0.344 to 0.834 ms. The PLE measurements are separate file-cache-sensitive probes against Python mmap references. The after trace also recorded single GPU calls of 2.27 µs router projection, 1.92 µs top-k and 12.51 µs HC RMSNorm outside the replay.
+
+### Max-Plus results
+
+Nsight Systems CUDA/NVTX trace medians in µs. Golden `scripts/q4_cpm.py` replays correlated host and GPU timestamps. Each mask removes a single cost and recomputes the makespan. Wait durations include concurrent GPU work. Do not sum medians or mask deltas.
+
+| Profiled route | Full | Mask swaps | Mask dots | Mask host issue | Mask GPU gaps | Mask scale kernels and resets |
+|---|---:|---:|---:|---:|---:|---:|
+| Before hot | 10114.6 | 10114.6 | 399.3 | 10114.6 | 9646.5 | 10087.1 |
+| Before cold | 13165.9 | 10869.3 | 3550.3 | 13165.9 | 11543.1 | 13144.1 |
+| After hot | 432.1 | 432.1 | 266.4 | 432.1 | 233.0 | 410.0 |
+| After cold | 3535.3 | 1336.8 | 3357.3 | 3530.6 | 2534.4 | 3514.0 |
+
+Before tuning, gate/up consumed 8540 µs and down 1025 µs on the hot GPU path. They now consume 117 and 61 µs respectively. Warp reduction and lane-zero store are fused into the dot. No separately timed epilogue exists. The residual GPU gaps now matter about as much as compute. They include driver scheduling and first-launch latency. The 178 µs of host issue work largely overlaps execution. The final status wait is 186 µs for 0.51 µs of actual copy. Cold still spends 990 µs on record DMA and 1883 µs inside transfer synchronizations. Masking swaps preserves cold submission gaps, so it overestimates the measured resident path. No speculative multi-stream change.
+
+### Working set
+
+One aligned record is 1,769,504 bytes. Eight slots require 13.50 MiB, plus 6 MiB of decoded FP32 scales and 0.281 MiB of output in Golden. The two transient pinned ranges total 3.375 MiB. The layer-0 host preload peaks at 432.01 MiB of records. CUDA reported 11,561,598,976 bytes free just before the hot cache and 11,546,918,912 afterward, well above the 1536 MiB reserve. The planner still caps usage at 9 GiB and 16 slots (27.00 MiB here).
+
+A hypothetical 40-layer bank of 10,240 padded experts needs 16.88 GiB before other weights. The PLE table alone is 19.07 GiB. Neither fits the 12 GB card. The bank fits the host in isolation (about 63.6 GiB visible, 44.0 GiB free at preflight). Even a fixed eight experts per layer would need 320 slots, exceeding the cache policy. Do not extrapolate layer-local hits to full decode. KV, indexer, other weights, allocator slack and actual route reuse remain unverified.
+
+### Review and verification
+
+All three dedicated reviewers signed off before the local checkpoints.
+
+- **opt-nvfp4-gemm / rev-nvfp4-gemm** used one warp per output, CUDA FP4 pair conversion, FP32 FMAs and a full-warp reduction. Invalid scales still leave Y untouched. Changed summation order passed the FP64 oracle with worst row relative L2 1.6353e-7 and max absolute error 4.99267e-7 across 156 comparisons, including replay.
+- **opt-moe-router-cache / rev-moe-router-cache** moved exclusive last-use recording to eviction. Hot dispatch drops eight event records. An eviction can wait for newer unrelated legacy default-stream work. BF16 disk fencing stays per release. The extended LRU test consumes a hit asynchronously before eviction. One-slot cancellation and retry retain 255 host owners and one device owner after replay. No CUDA fault injection.
+- **opt-ngram-hc-norm / rev-ngram-hc-norm** reused one stable read-only file handle with per-read extent checks, file switching and retry. All 12 PLE rows matched exactly. Four-stream mix, norm and partial RoPE already enqueue on the default stream without a host barrier. Retained their existing math and alias contracts.
+
+Separated record layout and validated offsets from dispatch. Shared checked alignment with the planner and cache. Removed a test-only nested bank adapter and redundant one-shot reader. Centralized test flag propagation. No new engine test files or integration cases. Static review found the config/runtime refusals intact, COM nulling the output before construction and the CLI checking creation before entering serve mode. No live frontend or bridge run.
+
+Engine `out/q4-cpm-*.log` records draft CPU 37/37, GPU 22/22, default CPU 29/29, GPU 14/14, integration 13/13, memcheck 12/12 and synccheck 5/5 with zero sanitizer errors. The default cache remains disconnected, drafts and legacy parity off, Golden empty. The two default Q4-named checks cover shared paged-KV safety. Golden `out/q4-cpm-*.log` records synthetic projections 3/3, Layer0, Ple, Both and Both with rehash. Golden `out/q4-{before,after}*` contains clocks, profiles, SQLite and CPM summaries.
+
+Keep shards 3–4 excluded. Require trusted activation quantization, HC injection/mixing/collapse, PLE hashing and trained scale semantics, and first full-attention index selection with cache replay before Stage 3. Public generation stays blocked.
