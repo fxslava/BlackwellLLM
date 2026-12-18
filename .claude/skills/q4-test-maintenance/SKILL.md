@@ -52,3 +52,21 @@ try {
     if ($LASTEXITCODE) { throw 'Default build failed' }
 }
 ```
+
+## Reviewed Q4 operator checks
+
+Use the [test matrix](../../../docs/testing/qwen4-test-matrix.md) and
+[decoder contract](../../../docs/testing/qwen4-fusion.md). Keep core-Release
+disconnected and off. Use the existing isolated q4-verify tree for draft
+selection when provisioned. Include test_full_attention_chunk via the Q4
+wildcards. The verified 224715d selection includes 39 CPU and 27 GPU cases
+with drafts, 29 CPU and 14 GPU without. In the draft tree run
+`compute-sanitizer --tool memcheck --error-exitcode 91 $v '--gtest_filter=Q4Cuda*.*:MoeStorage.*'`
+and synccheck on `Q4Cuda*.*`. Expect 17 and 14 passes respectively with zero errors.
+
+For HC, PLE and indexer use exact MixView element counts, for NVFP4 use
+GemmView byte sizes. Enqueue on an explicit caller stream. Test nonblocking
+ordering and disjointness. Check device status before consuming dependent
+values. Indexer capacities 4..4096 require completed keys and distinct raw tail.
+Retain 2051/2052 token boundary checks and long-prefix rotary precision.
+This does not extend the shared cache's legacy consumer stream contract.

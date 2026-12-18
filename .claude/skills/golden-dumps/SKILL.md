@@ -57,3 +57,21 @@ try {
 ```
 
 Require every parameter to pass (three at baseline), no skips. Verify Golden path empty and drafts off after restoration. Keep future approved draft fixture sets under G's ignored `dumps/qwen4/<slice>/`, at most 64 MiB total per slice including manifest. Reduce rows or expert count before generation if necessary. Require revision, metadata hashes, tensor byte ranges and scale axes, independent PLE/indexer and history evidence, Unicode and stop-token vectors before advancing real support.
+
+## Q4 Stage 3 offline verification
+
+For authorized parity use the isolated draft-enabled build in Golden's
+README. Leave the finalized model read-only. Never invoke acquisition from
+a test. Use `scripts/check_q4_stage.py --stage Integrity` or CrossShard with
+`--exe` for full rehash plus split-expert numerical checks. Keep Layer0,
+Ple and Both. Run `scripts/q4_semantics.py --mode <mode> --exe <golden_tests>`
+for Activation, Hyper, Ngram and Indexer. With no executable only the Python
+oracle runs. Require completed XML cases, no skips. Use pinned geometry,
+FP32 reference mode, explicit seeds and unchanged independent thresholds.
+
+Set BLACKWELL_Q4_CHAIN=1 only for Layer0 connected expert branches,
+separately from BLACKWELL_Q4_TRACE=1 for isolated projections. Compare
+both variants in each residency mode, preserve raw times and trace again
+with Nsight Systems. Use q4_cpm.py --chain for connected traces only.
+These fixed-route checks stop before router-weighted accumulation.
+Keep real logs, trace pairs and temporary references in Golden.
