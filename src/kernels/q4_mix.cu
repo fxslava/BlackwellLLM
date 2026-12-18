@@ -1,4 +1,5 @@
 #include "q4_mix.cuh"
+#include "bf16_linear.cuh"
 #include "full_attention.cuh"
 #include "rmsnorm.cuh"
 #include <climits>
@@ -7,20 +8,6 @@
 
 namespace blackwell::qwen4 {
 namespace {
-
-template<class T>
-bool valid(MixView<T> v, size_t required) {
-    const auto p = reinterpret_cast<uintptr_t>(v.data);
-    return p && p % alignof(T) == 0 && v.count == required &&
-           required <= (UINTPTR_MAX - p) / sizeof(T);
-}
-
-template<class T, class U>
-bool overlaps(MixView<T> a, MixView<U> b) {
-    const auto p = reinterpret_cast<uintptr_t>(a.data);
-    const auto q = reinterpret_cast<uintptr_t>(b.data);
-    return p < q + b.count * sizeof(U) && q < p + a.count * sizeof(T);
-}
 
 __global__ void mix_streams(const float* x, const float* matrix, float* y, int width) {
     const size_t h = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -31,6 +18,42 @@ __global__ void mix_streams(const float* x, const float* matrix, float* y, int w
         for (int s = 0; s < 4; ++s)
             sum += matrix[d * 4 + s] * x[offset + size_t(s) * width];
         y[offset + size_t(d) * width] = sum;
+    }
+}
+
+__device__ float sigmoid(float v) {
+    return 1.0f / (1.0f + expf(-v));
+}
+
+__global__ void hc_activate(float* data, int width, bool inject) {
+    const size_t h = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (h >= width) return;
+    const size_t i = size_t(blockIdx.y) * width + h;
+    const float v = data[i] * 0.25f;
+    data[i] = (inject ? 2.0f : v) * sigmoid(v);
+}
+
+__global__ void hc_collapse(const float* z, const float* high, float* mixed, int width) {
+    const size_t h = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (h >= width) return;
+    const size_t start = size_t(blockIdx.y) * 4 * width + h;
+    float sum = 0;
+    for (int s = 0; s < 4; ++s) {
+        const size_t i = start + size_t(s) * width;
+        sum += sigmoid(high[i]) * z[i];
+    }
+    mixed[size_t(blockIdx.y) * width + h] = sum * 0.25f;
+}
+
+__global__ void hc_join(const float* x, const float* block, const float* injection,
+                        float* result, int width) {
+    const size_t h = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (h >= width) return;
+    const float value = block[size_t(blockIdx.y) * width + h];
+    for (int s = 0; s < 4; ++s) {
+        const size_t row = size_t(blockIdx.y) * 4 + s;
+        const size_t i = row * width + h;
+        result[i] = x[i] + injection[row] * value;
     }
 }
 
@@ -71,6 +94,55 @@ cudaError_t launch_stream_mix(MixView<const float> x, MixView<const float> matri
         return cudaErrorInvalidValue;
     const dim3 grid((unsigned(width) + 255) / 256, tokens);
     mix_streams<<<grid, 256>>>(x.data, matrix.data, y.data, width);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_hc_read(HcRead op, cudaStream_t stream) noexcept {
+    // BF16 GEMV indexes rows as (blockIdx.x * 256 + threadIdx.x) / 32.
+    if (op.tokens <= 0 || op.tokens > 65535 || op.width <= 0 || op.rank <= 0 ||
+        op.width > UINT_MAX / 128 || op.rank > UINT_MAX / 32)
+        return cudaErrorInvalidValue;
+    const size_t t = op.tokens, h = op.width, d = h * 4, r = op.rank;
+    const bool inject = op.inject.data || op.inject.count || op.injection.data || op.injection.count;
+    if (!valid(op.x, t*d) || !valid(op.norm, d) || !valid(op.down, r*d) ||
+        !valid(op.up, d*r) || !valid(op.z, t*d) || !valid(op.low, t*r) ||
+        !valid(op.high, t*d) || !valid(op.mixed, t*h) ||
+        (inject && (!valid(op.inject, 4*d) || !valid(op.injection, t*4))) ||
+        !disjoint(op.x, op.norm, op.down, op.up, op.inject, op.z, op.low, op.high,
+                  op.mixed, op.injection))
+        return cudaErrorInvalidValue;
+
+    launch_grouped_rmsnorm_fp32(op.x.data, op.z.data, op.norm.data, t, 4, h, 1e-6f, stream);
+    if (auto e = cudaGetLastError()) return e;
+    launch_bf16_gemv_batched(op.down.data, op.z.data, op.low.data, r, d, t, stream);
+    if (auto e = cudaGetLastError()) return e;
+    hc_activate<<<dim3((op.rank+255)/256, op.tokens), 256, 0, stream>>>(op.low.data, op.rank, false);
+    if (auto e = cudaGetLastError()) return e;
+    launch_bf16_gemv_batched(op.up.data, op.low.data, op.high.data, d, r, t, stream);
+    if (auto e = cudaGetLastError()) return e;
+    hc_collapse<<<dim3((op.width+255)/256, op.tokens), 256, 0, stream>>>(
+        op.z.data, op.high.data, op.mixed.data, op.width);
+    if (auto e = cudaGetLastError()) return e;
+    if (inject) {
+        launch_bf16_gemv_batched(op.inject.data, op.z.data, op.injection.data, 4, d, t, stream);
+        if (auto e = cudaGetLastError()) return e;
+        hc_activate<<<dim3(1, op.tokens), 4, 0, stream>>>(op.injection.data, 4, true);
+        if (auto e = cudaGetLastError()) return e;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t launch_hc_join(MixView<const float> x, MixView<const float> block,
+    MixView<const float> injection, MixView<float> result, int tokens, int width,
+    cudaStream_t stream) noexcept {
+    if (tokens <= 0 || tokens > 65535 || width <= 0) return cudaErrorInvalidValue;
+    const size_t rows = size_t(tokens) * 4;
+    if (!valid(x, rows*width) || !valid(result, rows*width) ||
+        !valid(block, size_t(tokens)*width) || !valid(injection, rows) ||
+        !disjoint(x, block, injection, result))
+        return cudaErrorInvalidValue;
+    hc_join<<<dim3((unsigned(width)+255)/256, tokens), 256, 0, stream>>>(
+        x.data, block.data, injection.data, result.data, width);
     return cudaGetLastError();
 }
 

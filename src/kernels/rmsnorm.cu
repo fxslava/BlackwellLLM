@@ -93,7 +93,7 @@ __global__ void rmsnorm_residual_bf16_weight_kernel(float* x,
 // projection kernels' fused residual-accumulate cannot be used for those layers.
 // Q/K normalization uses input == output. All row reads for the reduction
 // finish before the epilogue, where each lane owns its individual elements.
-template <typename WT, bool ACCUM = false, bool FP32 = false>
+template <typename WT, bool ACCUM = false, bool FP32 = false, bool GROUPED = false>
 __global__ void rmsnorm_half_weight_kernel(const float* input,
                                            float* output,
                                            const WT* __restrict__ weight,
@@ -102,6 +102,10 @@ __global__ void rmsnorm_half_weight_kernel(const float* input,
                                            bool add_unit_offset)
 {
     size_t row_offset = blockIdx.x * hidden_dim;
+    if constexpr (GROUPED) {
+        weight += row_offset;
+        row_offset += size_t(blockIdx.y) * gridDim.x * hidden_dim;
+    }
     const float* cur_input = input + row_offset;
     float* cur_output = output + row_offset;
 
@@ -210,4 +214,14 @@ void launch_rmsnorm_accum_fp16_kernel(const float* d_input,
     const __half* fp16_w = reinterpret_cast<const __half*>(d_weight);
     rmsnorm_half_weight_kernel<__half, /*ACCUM=*/true><<<seq_len, RMSNORM_BLOCK_SIZE>>>(
         d_input, d_accum, fp16_w, hidden_dim, eps, add_unit_offset);
+}
+
+void launch_grouped_rmsnorm_fp32(const float* x, float* y, const void* weights,
+                                 size_t tokens, size_t groups, size_t width,
+                                 float eps, cudaStream_t stream)
+{
+    const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(tokens));
+    rmsnorm_half_weight_kernel<__nv_bfloat16, false, true, true>
+        <<<grid, RMSNORM_BLOCK_SIZE, 0, stream>>>(
+            x, y, static_cast<const __nv_bfloat16*>(weights), width, eps, true);
 }

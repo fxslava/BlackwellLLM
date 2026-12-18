@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <cuda_runtime_api.h>
 
 void launch_rmsnorm_residual_kernel(float* d_x, 
                                     float* d_residual, 
@@ -51,3 +52,9 @@ void launch_rmsnorm_fp16_kernel(const float* d_input,
                                 size_t hidden_dim,
                                 float eps = 1e-5f,
                                 bool add_unit_offset = false);
+
+// FP32 [tokens,groups,width], BF16 [groups,width] with unit offset.
+// Caller validates positive dimensions, groups <= INT_MAX and tokens <= 65535.
+void launch_grouped_rmsnorm_fp32(const float* x, float* y, const void* weights,
+                                 size_t tokens, size_t groups, size_t width,
+                                 float eps, cudaStream_t stream);

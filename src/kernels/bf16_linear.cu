@@ -88,13 +88,19 @@ void launch_bf16_gemv_batched(const void* d_W_bf16,
                               size_t K,
                               size_t num_tokens)
 {
+    launch_bf16_gemv_batched(d_W_bf16, d_X, d_Y, M, K, num_tokens, nullptr);
+}
+
+void launch_bf16_gemv_batched(const void* d_W_bf16, const float* d_X, float* d_Y,
+                              size_t M, size_t K, size_t num_tokens, cudaStream_t stream)
+{
     if (M == 0 || num_tokens == 0) return;
     int threads = 256;
     size_t total_threads = M * 32;
     size_t blocks = (total_threads + threads - 1) / threads;
 
     dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(num_tokens));
-    half_gemv_warp_kernel<__nv_bfloat16><<<grid, threads>>>(
+    half_gemv_warp_kernel<__nv_bfloat16><<<grid, threads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(d_W_bf16),
         d_X, d_Y, M, K
     );

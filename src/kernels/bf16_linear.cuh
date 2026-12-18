@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <cuda_runtime_api.h>
 
 void launch_bf16_gemv_kernel(const void* d_W_bf16,
                              const float* d_X,
@@ -31,3 +32,7 @@ void launch_bf16_gemv_batched(const void* d_W_bf16,
                               size_t M,
                               size_t K,
                               size_t num_tokens);
+
+// Caller-stream variant with identical layouts and reduction order.
+void launch_bf16_gemv_batched(const void* weights, const float* x, float* y,
+                              size_t M, size_t K, size_t num_tokens, cudaStream_t stream);
