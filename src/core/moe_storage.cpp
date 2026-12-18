@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,7 +33,46 @@ void check_tensor(const TensorEntry& entry, const std::vector<size_t>& shape, si
         throw std::runtime_error("MoE: invalid expert range in " + entry.file_path);
 }
 
-std::vector<Bank> collect_banks(const ModelConfig& cfg, const SafetensorsLoader& experts) {
+// Group by physical file, including case aliases and hard links. Check
+// half-open intervals across both selections before any cache allocation.
+class ShardRanges {
+    using Interval = std::pair<size_t, size_t>;
+    std::map<std::string, size_t> groups_;
+    std::vector<std::vector<Interval>> ranges_;
+public:
+    void add(const TensorEntry& t) {
+        auto [it, fresh] = groups_.try_emplace(t.file_path, ranges_.size());
+        if (fresh) {
+            for (const auto& [path, group] : groups_) {
+                if (path != t.file_path && std::filesystem::equivalent(path, t.file_path)) {
+                    it->second = group;
+                    break;
+                }
+            }
+            if (it->second == ranges_.size()) ranges_.emplace_back();
+        }
+        // The loader already checks the file bounds. Recheck against the
+        // current size to cover truncation since the metadata was read.
+        const auto size = std::filesystem::file_size(t.file_path);
+        if (!t.byte_size || t.file_offset > size || t.byte_size > size - t.file_offset)
+            throw std::runtime_error("MoE: invalid range for " + t.name);
+        ranges_[it->second].emplace_back(t.file_offset, t.file_offset + t.byte_size);
+    }
+    void validate() {
+        for (auto& ranges : ranges_) {
+            std::sort(ranges.begin(), ranges.end());
+            for (size_t i = 1; i < ranges.size(); ++i)
+                if (ranges[i].first < ranges[i - 1].second)
+                    throw std::runtime_error("MoE: overlapping tensor ranges in a shard");
+        }
+    }
+};
+
+std::vector<Bank> collect_banks(const ModelConfig& cfg, const SafetensorsLoader& experts,
+                                const SafetensorsLoader* resident = nullptr) {
+    ShardRanges ranges;
+    if (resident)
+        for (const auto& key : resident->list_tensors()) ranges.add(resident->get_tensor(key));
     const size_t h = cfg.hidden_dim, i = cfg.moe.intermediate_dim, e = cfg.moe.num_experts;
     const size_t down_bytes = ExpertCache::bytes_per_expert(cfg) / 3;
     if (!cfg.num_layers || !e || e > (std::numeric_limits<size_t>::max)() / (2 * down_bytes))
@@ -45,12 +85,11 @@ std::vector<Bank> collect_banks(const ModelConfig& cfg, const SafetensorsLoader&
         const auto& down = experts.get_tensor(prefix + "down_proj");
         check_tensor(gate, {e, 2 * i, h}, e * 2 * down_bytes);
         check_tensor(down, {e, h, i}, e * down_bytes);
-        if (gate.file_path == down.file_path &&
-            gate.file_offset < down.file_offset + down.byte_size &&
-            down.file_offset < gate.file_offset + gate.byte_size)
-            throw std::runtime_error("MoE: overlapping projections in " + gate.file_path);
+        ranges.add(gate);
+        ranges.add(down);
         banks.push_back({gate, down});
     }
+    ranges.validate();
     return banks;
 }
 
@@ -89,8 +128,9 @@ size_t ExpertCache::bytes_per_expert(const ModelConfig& cfg) {
     return 6 * cfg.hidden_dim * cfg.moe.intermediate_dim;
 }
 
-void ExpertCache::validate(const ModelConfig& cfg, const SafetensorsLoader& experts) {
-    (void)collect_banks(cfg, experts);
+void ExpertCache::validate(const ModelConfig& cfg, const SafetensorsLoader& experts,
+                           const SafetensorsLoader* resident) {
+    (void)collect_banks(cfg, experts, resident);
 }
 
 struct ExpertCache::Impl {

@@ -108,7 +108,7 @@ DecoderSlice::DecoderSlice(const std::string& index, size_t depth, size_t reques
             throw std::runtime_error("Invalid BF16 tensor shape or byte count for " + name);
         weights += (bytes + 15) & ~size_t(15);
     });
-    ExpertCache::validate(c, experts);
+    ExpertCache::validate(c, experts, &resident);
     const auto per_expert = ExpertCache::bytes_per_expert(c);
     if (!slots || slots > ExpertCache::kDefaultSlots || slots > ExpertCache::kBudgetBytes / per_expert ||
         2 * std::min<size_t>(slots, 8) > ExpertCache::kBudgetBytes / per_expert)

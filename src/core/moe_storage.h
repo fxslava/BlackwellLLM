@@ -30,7 +30,8 @@ public:
 
     // CPU-only checks for planning before the first device allocation.
     static size_t bytes_per_expert(const ModelConfig& cfg);
-    static void validate(const ModelConfig& cfg, const SafetensorsLoader& experts);
+    static void validate(const ModelConfig& cfg, const SafetensorsLoader& experts,
+                         const SafetensorsLoader* resident = nullptr);
 
     ExpertCache(const ModelConfig& cfg, const SafetensorsLoader& experts,
                 size_t slots = kDefaultSlots);

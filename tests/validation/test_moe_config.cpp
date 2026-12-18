@@ -1,6 +1,7 @@
 // CPU-only. Keep sparse geometry testable even while generation is disabled.
 #include "blackwell/runtime_config.h"
 #include "safetensors.h"
+#include "moe_storage.h"
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
@@ -87,6 +88,9 @@ TEST_F(MoEConfig, RejectsInvalidRoutingAndSizes) {
 }
 
 TEST_F(MoEConfig, RejectsUnsupportedSchemaOrAttention) {
+    reject("qwen3_5_moe", "qwen4_moe");
+    reject("qwen3_5_moe_text", "qwen4_moe_text");
+    reject("Qwen3_5MoeForConditionalGeneration", "Qwen4MoeForConditionalGeneration");
     reject("qwen3_5_moe_text", "unknown_sparse");
     reject("Qwen3_5MoeForConditionalGeneration", "UnknownForCausalLM");
     reject("bfloat16", "float16");
@@ -138,6 +142,35 @@ TEST_F(MoEConfig, SparseIndexOnlyOpensRequiredShards) {
         SCOPED_TRACE(bad);
         EXPECT_THROW(SafetensorsLoader(path.string(), {bad}), std::runtime_error);
     }
+}
+
+TEST_F(MoEConfig, JointRangesRejectCrossLayerAndResidentAliases) {
+    auto cfg = parse();
+    cfg.num_layers = 2;
+    cfg.hidden_dim = cfg.moe.intermediate_dim = cfg.moe.num_experts = 1;
+    cfg.weight_prefix.clear();
+    const auto shard = std::filesystem::path(path).replace_extension(".safetensors");
+    const auto name = shard.filename().string();
+    std::ofstream(path) << R"({"weight_map":{"resident":")" << name << R"("}})";
+    const auto check = [&](int gate, int resident) {
+        const std::string header =
+            R"({"layers.0.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[1,2,1],"data_offsets":[0,4]},)"
+            R"("layers.0.mlp.experts.down_proj":{"dtype":"BF16","shape":[1,1,1],"data_offsets":[4,6]},)"
+            R"("layers.1.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[1,2,1],"data_offsets":[)"
+            + std::to_string(gate) + "," + std::to_string(gate + 4) + "]},"
+            R"("layers.1.mlp.experts.down_proj":{"dtype":"BF16","shape":[1,1,1],"data_offsets":[10,12]},)"
+            R"("resident":{"dtype":"BF16","shape":[1],"data_offsets":[)"
+            + std::to_string(resident) + "," + std::to_string(resident + 2) + "]}}";
+        const uint64_t size = header.size();
+        std::ofstream(shard, std::ios::binary).write(reinterpret_cast<const char*>(&size), 8)
+            .write(header.data(), size).write("abcdefghijklmn", 14);
+        SafetensorsLoader selected(path.string(), {"resident"});
+        blackwell::moe::ExpertCache::validate(cfg, SafetensorsLoader(shard.string()), &selected);
+    };
+    EXPECT_NO_THROW(check(6, 12)); // exact adjacency
+    EXPECT_THROW(check(4, 12), std::runtime_error);
+    EXPECT_THROW(check(6, 8), std::runtime_error);
+    EXPECT_THROW(check(6, 13), std::runtime_error); // past EOF
 }
 
 } // namespace

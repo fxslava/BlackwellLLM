@@ -4,6 +4,7 @@
 #include <cstring>
 #include <vector>
 #include <stack>
+#include <limits>
 #include <unordered_map>
 #include <stdexcept>
 #include <algorithm>
@@ -76,7 +77,59 @@ private:
 // same physical slot in every layer), so fork/rewind/CoW operate once per page
 // regardless of layer count.
 // ---------------------------------------------------------------------------
-class SequenceManager {
+namespace detail {
+struct CudaPools {
+    static void* allocate(size_t bytes, bool pinned) {
+        void* p = nullptr;
+        if (pinned) {
+            CUDA_CHECK_THROW(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
+        } else {
+            CUDA_CHECK_THROW(cudaMalloc(&p, bytes));
+        }
+        return p;
+    }
+    static void zero(void* p, size_t bytes) { CUDA_CHECK_THROW(cudaMemset(p, 0, bytes)); }
+    static void release(void* p, bool pinned) noexcept {
+        if (pinned) cudaFreeHost(p);
+        else cudaFree(p);
+    }
+};
+
+// The base is fully constructed before the first allocation. Its destructor
+// also runs when a later allocation or clear throws in SequenceManager.
+template<class Runtime>
+struct PoolStorage {
+    PoolStorage() = default;
+    PoolStorage(const PoolStorage&) = delete;
+    PoolStorage& operator=(const PoolStorage&) = delete;
+    kv_t *m_d_k_pool = nullptr, *m_d_v_pool = nullptr;
+    int32_t* m_d_block_scratch = nullptr;
+    kv_t *m_h_k_mirror = nullptr, *m_h_v_mirror = nullptr;
+
+    void initialize(size_t bytes, size_t scratch, size_t mirror) {
+        m_d_k_pool = static_cast<kv_t*>(Runtime::allocate(bytes, false));
+        m_d_v_pool = static_cast<kv_t*>(Runtime::allocate(bytes, false));
+        Runtime::zero(m_d_k_pool, bytes);
+        Runtime::zero(m_d_v_pool, bytes);
+        m_d_block_scratch = static_cast<int32_t*>(Runtime::allocate(scratch, false));
+        if (mirror) {
+            m_h_k_mirror = static_cast<kv_t*>(Runtime::allocate(mirror, true));
+            m_h_v_mirror = static_cast<kv_t*>(Runtime::allocate(mirror, true));
+            std::memset(m_h_k_mirror, 0, mirror);
+            std::memset(m_h_v_mirror, 0, mirror);
+        }
+    }
+    ~PoolStorage() {
+        if (m_h_v_mirror) Runtime::release(m_h_v_mirror, true);
+        if (m_h_k_mirror) Runtime::release(m_h_k_mirror, true);
+        if (m_d_block_scratch) Runtime::release(m_d_block_scratch, false);
+        if (m_d_v_pool) Runtime::release(m_d_v_pool, false);
+        if (m_d_k_pool) Runtime::release(m_d_k_pool, false);
+    }
+};
+} // namespace detail
+
+class SequenceManager : private detail::PoolStorage<detail::CudaPools> {
 public:
     // num_gpu_layers: how many LEADING layers keep their KV pages resident in the
     // device pool. The remaining (num_layers - num_gpu_layers) layers are "KV
@@ -89,40 +142,22 @@ public:
                     int total_pages, int max_blocks_per_seq, int num_gpu_layers = -1)
         : m_num_layers(num_layers), m_num_kv_heads(num_kv_heads),
           m_head_dim(head_dim), m_total_pages(total_pages),
-          m_max_blocks(max_blocks_per_seq), m_alloc(total_pages) {
-        m_resident  = (num_gpu_layers < 0 || num_gpu_layers > num_layers)
+          m_max_blocks(max_blocks_per_seq), m_alloc(checked_pages(total_pages)) {
+        if (num_layers <= 0 || num_kv_heads <= 0 || head_dim <= 0 || max_blocks_per_seq <= 0)
+            throw std::invalid_argument("PagedKVCache: invalid geometry");
+        m_resident = (num_gpu_layers < 0 || num_gpu_layers > num_layers)
                           ? num_layers : num_gpu_layers;
         m_offloaded = num_layers - m_resident;
-        m_slab_elems = (size_t)total_pages * per_page_elems();   // one layer's pool
-
-        // The device pool holds the resident layers' slabs, plus -- only when KV
-        // offloading is active -- kNumSlots transient staging slabs that offloaded
-        // layers cycle through (slot = layer % kNumSlots). This is what bounds VRAM:
-        // device KV scales with m_resident, not num_layers.
-        const int device_slabs = m_resident + (m_offloaded > 0 ? kNumSlots : 0);
-        const size_t pool_elems = (size_t)device_slabs * m_slab_elems;
-        CUDA_CHECK_THROW(cudaMalloc(&m_d_k_pool, pool_elems * sizeof(kv_t)));
-        CUDA_CHECK_THROW(cudaMalloc(&m_d_v_pool, pool_elems * sizeof(kv_t)));
-        CUDA_CHECK_THROW(cudaMemset(m_d_k_pool, 0, pool_elems * sizeof(kv_t)));
-        CUDA_CHECK_THROW(cudaMemset(m_d_v_pool, 0, pool_elems * sizeof(kv_t)));
-        CUDA_CHECK_THROW(cudaMalloc(&m_d_block_scratch, max_blocks_per_seq * sizeof(int32_t)));
-
-        // Pinned host mirror for the offloaded layers (page-indexed, identical
-        // per-layer layout). cudaHostAlloc so stage/spill are true DMA transfers
-        // with no pageable bounce buffer -- the same requirement PinnedHostPool
-        // enforces for the continuous cache.
-        if (m_offloaded > 0) {
-            const size_t mirror_bytes = (size_t)m_offloaded * m_slab_elems * sizeof(kv_t);
-            CUDA_CHECK_THROW(cudaHostAlloc(&m_h_k_mirror, mirror_bytes, cudaHostAllocDefault));
-            CUDA_CHECK_THROW(cudaHostAlloc(&m_h_v_mirror, mirror_bytes, cudaHostAllocDefault));
-            std::memset(m_h_k_mirror, 0, mirror_bytes);
-            std::memset(m_h_v_mirror, 0, mirror_bytes);
-        }
-    }
-    ~SequenceManager() {
-        cudaFree(m_d_k_pool); cudaFree(m_d_v_pool); cudaFree(m_d_block_scratch);
-        if (m_h_k_mirror) cudaFreeHost(m_h_k_mirror);
-        if (m_h_v_mirror) cudaFreeHost(m_h_v_mirror);
+        const auto product = [](size_t a, size_t b) {
+            if (a && b > (std::numeric_limits<size_t>::max)() / a)
+                throw std::overflow_error("PagedKVCache: pool size overflow");
+            return a * b;
+        };
+        m_slab_elems = product(product(total_pages, num_kv_heads), product(PAGE_SIZE, head_dim));
+        const size_t slab_bytes = product(m_slab_elems, sizeof(kv_t));
+        const size_t device_slabs = size_t(m_resident) + (m_offloaded ? kNumSlots : 0);
+        initialize(product(device_slabs, slab_bytes), product(max_blocks_per_seq, sizeof(int32_t)),
+                   product(m_offloaded, slab_bytes));
     }
     SequenceManager(const SequenceManager&) = delete;
     SequenceManager& operator=(const SequenceManager&) = delete;
@@ -381,16 +416,15 @@ private:
     std::unordered_map<SeqId, BlockTable> m_seqs;
     SeqId m_next_id = 0;
 
-    kv_t*    m_d_k_pool = nullptr;
-    kv_t*    m_d_v_pool = nullptr;
-    int32_t* m_d_block_scratch = nullptr;
+    static int checked_pages(int count) {
+        if (count < 1) throw std::invalid_argument("PagedKVCache: invalid page count");
+        return count;
+    }
 
     // KV offloading state (m_offloaded == 0 => everything resident, all no-ops).
     int    m_resident = 0;      // leading layers kept in the device pool
     int    m_offloaded = 0;     // num_layers - m_resident, mirrored to host
     size_t m_slab_elems = 0;    // elements in one layer's pool (total_pages*per_page)
-    kv_t*  m_h_k_mirror = nullptr;   // pinned host mirror for offloaded layers' K pages
-    kv_t*  m_h_v_mirror = nullptr;   // ... and V pages
 };
 
 }} // namespace blackwell::paging

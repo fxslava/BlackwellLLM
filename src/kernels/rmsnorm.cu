@@ -91,9 +91,11 @@ __global__ void rmsnorm_residual_bf16_weight_kernel(float* x,
 // like the GEMV kernels' residual epilogue). That is the GLM-4-0414 sandwich norm:
 // the sub-layer output is normalized and then JOINS the residual stream, so the
 // projection kernels' fused residual-accumulate cannot be used for those layers.
+// Q/K normalization uses input == output. All row reads for the reduction
+// finish before the epilogue, where each lane owns its individual elements.
 template <typename WT, bool ACCUM = false, bool FP32 = false>
-__global__ void rmsnorm_half_weight_kernel(const float* __restrict__ input,
-                                           float* __restrict__ output,
+__global__ void rmsnorm_half_weight_kernel(const float* input,
+                                           float* output,
                                            const WT* __restrict__ weight,
                                            size_t hidden_dim,
                                            float eps,

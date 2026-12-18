@@ -174,3 +174,49 @@ TEST(AsyncOffload, StridedKvColumnSpill) {
         }
     }
 }
+
+#include "paging/paged_kv_cache.h"
+
+namespace {
+struct FailingPools {
+    static inline int calls, fail_at, device, host;
+    static void step() {
+        if (++calls == fail_at) throw std::bad_alloc();
+    }
+    static void* allocate(size_t bytes, bool pinned) {
+        step();
+        auto* p = new unsigned char[bytes];
+        ++(pinned ? host : device);
+        return p;
+    }
+    static void zero(void*, size_t) { step(); }
+    static void release(void* p, bool pinned) {
+        --(pinned ? host : device);
+        delete[] static_cast<unsigned char*>(p);
+    }
+};
+struct TestPools : blackwell::paging::detail::PoolStorage<FailingPools> {
+    explicit TestPools(bool spill) { initialize(64, 16, spill ? 64 : 0); }
+};
+
+TEST(Q4CpuPagedKV, ConstructorRollsBackAtEveryAllocationAndClear) {
+    for (bool spill : {false, true}) {
+        for (int site = 1; site <= (spill ? 7 : 5); ++site) {
+            SCOPED_TRACE(site);
+            FailingPools::calls = 0;
+            FailingPools::fail_at = site;
+            EXPECT_THROW((void)TestPools(spill), std::bad_alloc);
+            EXPECT_EQ(FailingPools::device, 0);
+            EXPECT_EQ(FailingPools::host, 0);
+            FailingPools::fail_at = 0;
+            {
+                TestPools retry(spill);
+                EXPECT_EQ(FailingPools::device, 3);
+                EXPECT_EQ(FailingPools::host, spill ? 2 : 0);
+            }
+            EXPECT_EQ(FailingPools::device, 0);
+            EXPECT_EQ(FailingPools::host, 0);
+        }
+    }
+}
+} // namespace
