@@ -53,6 +53,7 @@
 #include "blackwell/config.h"
 #include "engine_impl.h"
 #include "moe_slice.h"
+#include "dsv2_decoder.h"
 #include "blackwell/tokenizer.h"
 #include <filesystem>
 #include "moe_ffn.h"
@@ -852,11 +853,92 @@ protected:
     }
 };
 
-// On demand only. Real checkpoint FFNs on a fixed normalized probe, not
-// decoder hidden states. No MLA, KV update, logits or generation is implied.
+// Optional diagnostic export for the external Golden runner. Never read a
+// reference or invoke a Python interpreter in this executable.
+void dsv2_decoder_smoke(const ModelConfig& c, VRAMArena& arena,
+                        blackwell::moe::ExpertCache& cache, size_t capacity) {
+    namespace fs = std::filesystem;
+    blackwell::dsv2::Decoder decoder(c, arena, cache, capacity);
+    const int tokens[] = {100000, 5726, 25, 37727}; // BOS, User, :, Hello
+    constexpr size_t n = 4;
+    const auto v = c.vocab_size;
+    const auto bytes_read = cache.stats().bytes_read;
+    const auto folder = env_or("BLACKWELL_DSV2_TRACE_DIR", "");
+    fs::path trace;
+    if (!folder.empty()) {
+        trace = fs::canonical(folder);
+        ASSERT_EQ(trace.parent_path().filename(), "dumps");
+        ASSERT_EQ(trace.parent_path().parent_path().filename(), "BlackwellLLM-Golden");
+        ASSERT_TRUE(fs::is_directory(trace) && fs::is_empty(trace));
+    }
+    const auto save = [&](const std::string& name, const void* src, size_t bytes) {
+        std::vector<char> host(bytes);
+        CUDA_CHECK_THROW(cudaMemcpy(host.data(), src, bytes, cudaMemcpyDeviceToHost));
+        std::ofstream out(trace / (name + ".bin"), std::ios::binary);
+        out.exceptions(std::ios::failbit | std::ios::badbit);
+        out.write(host.data(), static_cast<std::streamsize>(bytes));
+        out.close();
+    };
+    // A partial layer advance must require reset. Invalid inputs alone
+    // must not poison the sequence or move its cursor.
+    decoder.probe = [](size_t layer, const float*, const int*) {
+        if (layer == 1) throw std::runtime_error("injected partial advance");
+    };
+    EXPECT_THROW((void)decoder.forward(tokens, 0, 1), std::runtime_error);
+    decoder.probe = {};
+    EXPECT_THROW((void)decoder.forward(tokens, 0, 1), std::logic_error);
+    decoder.reset();
+    EXPECT_EQ(cache.stats().device_experts, 0u);
+    const int bad = static_cast<int>(v);
+    EXPECT_THROW((void)decoder.forward(&bad, 0, 1), std::invalid_argument);
+    EXPECT_THROW((void)decoder.forward(tokens, 1, 1), std::invalid_argument);
+    EXPECT_THROW((void)decoder.forward(tokens, 0, capacity + 1), std::invalid_argument);
+
+    if (!trace.empty()) {
+        decoder.probe = [&](size_t layer, const float* hidden, const int* ids) {
+            save("hidden_" + std::to_string(layer), hidden, n * c.hidden_dim * sizeof(float));
+            if (ids) save("ids_" + std::to_string(layer), ids, n * c.moe.top_k * sizeof(int));
+        };
+    }
+    std::vector<float> full(n * v), replay(n * v);
+    const auto* logits = decoder.forward(tokens, 0, n);
+    ASSERT_EQ(cudaMemcpy(full.data(), logits, full.size() * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+    if (!trace.empty()) save("logits", logits, full.size() * sizeof(float));
+    decoder.probe = {};
+    ASSERT_TRUE(std::all_of(full.begin(), full.end(), [](float x) { return std::isfinite(x); }));
+    for (size_t chunk : {3u, 1u}) {
+        decoder.reset();
+        for (size_t pos = 0; pos < n; pos += chunk) {
+            const size_t count = std::min(chunk, n - pos);
+            logits = decoder.forward(tokens + pos, pos, count);
+            ASSERT_EQ(cudaMemcpy(replay.data() + pos * v, logits, count * v * sizeof(float),
+                                 cudaMemcpyDeviceToHost), cudaSuccess);
+        }
+        // The two schedules retain the same FP32 reduction order for every row.
+        ASSERT_EQ(full, replay);
+    }
+    const auto stats = cache.stats();
+    EXPECT_EQ(stats.host_experts, 1663u);
+    EXPECT_EQ(stats.device_experts, 1u);
+    EXPECT_EQ(stats.bytes_read, bytes_read);
+    size_t available, total;
+    ASSERT_EQ(cudaMemGetInfo(&available, &total), cudaSuccess);
+    EXPECT_GE(available, 1536ull << 20);
+    std::cout << "[DSV2 decoder] argmax";
+    for (size_t row = 0; row < n; ++row) {
+        const auto* p = full.data() + row * v;
+        std::cout << " " << std::max_element(p, p + v) - p;
+    }
+    std::cout << " free MiB=" << (available >> 20) << " writebacks=" << stats.writebacks << "\n";
+}
+
+// Real FFNs on a fixed normalized probe. An additional opt-in exercises
+// the guarded internal decoder without enabling public generation.
 TEST(MoeCheckpointSmoke, Dsv2Exclusive) {
     using namespace blackwell::moe;
     const auto index = env_or("BLACKWELL_DSV2_INDEX", "");
+    const bool decode = env_or("BLACKWELL_DSV2_DECODER", "0") == "1";
+    if (decode) ASSERT_FALSE(index.empty()) << "Decoder smoke requires BLACKWELL_DSV2_INDEX";
     if (index.empty()) GTEST_SKIP() << "Set BLACKWELL_DSV2_INDEX to the complete local index";
     Dsv2Checkpoint model(index);
     const auto& c = model.config;
@@ -879,11 +961,14 @@ TEST(MoeCheckpointSmoke, Dsv2Exclusive) {
               (std::vector<int>{100000,5726,25,15733,9207,19304,4997,0,207,16,17,18,13,185,185,77398,25}));
     size_t available, total;
     ASSERT_EQ(cudaMemGetInfo(&available, &total), cudaSuccess);
+    constexpr size_t capacity = 128;
     const size_t plan = model.resident_bytes + ExpertCache::bytes_per_expert(c) +
+                        (decode ? blackwell::dsv2::Decoder::bytes(c, capacity) : 0) +
                         Ffn::scratch_bytes(c, 1) + (64ull << 20);
     ASSERT_LE(plan, 9ull << 30);
     ASSERT_GE(available, plan + (1536ull << 20));
-    VRAMArena arena(index, model.resident, c, 1);
+    // MLA owns the compressed KV. No generic dense KV allocation is needed.
+    VRAMArena arena(index, model.resident, c, 0);
     ExpertCache cache(c, model.experts, 1, 16ull << 30);
     Ffn ffn(c, 1);
     const auto h = c.hidden_dim;
@@ -925,6 +1010,7 @@ TEST(MoeCheckpointSmoke, Dsv2Exclusive) {
     EXPECT_GE(available, 1536ull << 20);
     std::cout << "[DSV2] resident=" << model.resident_bytes << " read=" << stats.bytes_read
               << " swaps=" << stats.writebacks << " free MiB=" << (available >> 20) << "\n";
+    if (decode) dsv2_decoder_smoke(c, arena, cache, capacity);
 }
 
 TEST_P(QwenMoePrefix, RealGateAndTopK) {

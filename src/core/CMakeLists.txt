@@ -26,6 +26,8 @@ set(CORE_SOURCES
     moe_storage.cpp
     moe_ffn.cpp
     moe_slice.cpp
+    dsv2_mla.cpp
+    dsv2_decoder.cpp
     kv_cache/continuous_kv_manager.cpp
     kv_cache/paged_kv_manager.cpp
     tokenizer/unicode.cpp

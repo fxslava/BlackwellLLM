@@ -16,6 +16,9 @@ set(SOURCES
     kv_evict.cu
     moe_router.cu
     moe_experts.cu
+    dsv2_yarn.cu
+    dsv2_mla.cu
+    dsv2_decoder.cu
     paged_flash_attention.cu
     rmsnorm.cu
     rope.cu
