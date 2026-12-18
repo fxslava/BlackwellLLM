@@ -63,6 +63,96 @@ void expect_bitwise_equal(const std::vector<float>& got, const std::vector<float
 
 class FullAttentionChunkValidation : public test_utils::CudaTest {};
 
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "kernels/q4_indexer.cuh"
+namespace {
+using namespace blackwell::qwen4;
+using Q4CudaIndexer = test_utils::CudaStreamTest;
+
+TEST_F(Q4CudaIndexer, CausalTop512TiesAndSplitPoolReplay) {
+    // Two unpooled rows before the chunk. Group 512 only becomes visible
+    // on the final token. All earlier groups tie after the ReLU.
+    constexpr int start = 2046, count = 6, capacity = 2052, groups = capacity/4;
+    std::vector<float> projection(count*640);
+    for (int t = 0; t < count; ++t) {
+        for (int h = 0; h < 4; ++h) projection[t*640 + h*128 + 64] = 1;
+        projection[t*640 + 512 + 64] = t < 2 ? -1.f : 1.f;
+    }
+    CudaVector<float> x(count*640), q(count*512), keys(groups*128), tail(3*128), scores(count*groups);
+    CudaVector<__nv_bfloat16> qnorm(128), knorm(128);
+    CudaVector<int> ids(count*2051);
+    x.upload(projection);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    auto chunk = [&](size_t i, size_t t) {
+        return Indexer{start+int(i),int(t),capacity, {x.d_ptr+i*640,t*640}, {qnorm,128}, {knorm,128},
+                       {q.d_ptr+i*512,t*512}, {keys,groups*128}, {tail,3*128},
+                       {scores.d_ptr+i*groups,t*groups}, {ids.d_ptr+i*2051,t*2051}};
+    };
+    auto invalid = chunk(0,count);
+    invalid.start++;
+    EXPECT_EQ(launch_indexer(invalid,stream), cudaErrorInvalidValue);
+    invalid = chunk(0,count);
+    invalid.tail.data = keys.d_ptr;
+    EXPECT_EQ(launch_indexer(invalid,stream), cudaErrorInvalidValue);
+    std::vector<int> selected, replay;
+    std::vector<float> actual, cache, sequential;
+    ASSERT_EQ(launch_indexer(chunk(0,count),stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ids.download(selected);
+    scores.download(actual);
+    keys.download(cache);
+    for (int t = 0; t < count; ++t) {
+        const int end = start+t+1;
+        for (int j = 0; j < 2048; ++j) {
+            const int expected = end == capacity ? (j < 4 ? j+2048 : j-4)
+                                                 : (j < 4*(end/4) ? j : -1);
+            ASSERT_EQ(selected[t*2051+j], expected) << t << " " << j;
+        }
+        for (int j = 0; j < 3; ++j)
+            EXPECT_EQ(selected[t*2051+2048+j], j < end%4 ? end-end%4+j : -1);
+        if (end < capacity)
+            EXPECT_EQ(actual[t*groups+512], -std::numeric_limits<float>::infinity());
+    }
+    EXPECT_NEAR(actual.back(), 4*std::sqrt(128.) / (1 + 128e-6), 2e-5);
+    ASSERT_EQ(cudaMemsetAsync(tail.d_ptr,0,3*128*sizeof(float),stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(ids.d_ptr,0,selected.size()*sizeof(int),stream), cudaSuccess);
+    for (int t = 0; t < count; ++t)
+        ASSERT_EQ(launch_indexer(chunk(t,1),stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ids.download(replay);
+    EXPECT_EQ(replay, selected);
+    keys.download(sequential);
+    expect_bitwise_equal(sequential, cache, "pooled keys");
+    scores.download(sequential);
+    expect_bitwise_equal(sequential, actual, "group scores");
+}
+
+TEST_F(Q4CudaIndexer, SelectedAttentionDeduplicatesAndExcludesFutureKv) {
+    std::vector<int> selected(2*2051, -1);
+    selected[0] = 0;
+    selected[1] = 1;
+    selected[2051] = selected[2052] = 1;
+    selected.back() = 0;
+    std::vector<float> values(4*512, std::numeric_limits<float>::quiet_NaN());
+    for (int i = 0; i < 1024; ++i) values[i] = float(i/256);
+    CudaVector<float> q(8192), k(2048), v(2048), out(8192);
+    CudaVector<int> ids(selected.size());
+    ids.upload(selected);
+    v.upload(values);
+    SelectedAttention op{0,2,4, {q,8192}, {k,2048}, {v,2048}, {ids,4102}, {out,8192}};
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    ASSERT_EQ(launch_selected_attention(op, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<float> got;
+    out.download(got);
+    for (int i = 0; i < 8192; ++i)
+        ASSERT_EQ(got[i], i/4096 + (i%4096)/2048);
+    op.output.data = q.d_ptr;
+    EXPECT_EQ(launch_selected_attention(op, stream), cudaErrorInvalidValue);
+}
+} // namespace
+#endif
+
 // ============================================================================
 // launch_qg_split_batched
 // ============================================================================

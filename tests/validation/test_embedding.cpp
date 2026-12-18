@@ -78,9 +78,81 @@ TEST_F(EmbeddingValidation, Bf16TableLookup) {
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "common/moe_fixture.h"
 #include "q4_ngram.h"
+#include "kernels/q4_ple.cuh"
 
 namespace {
 using namespace blackwell::qwen4;
+
+TEST(Q4CpuNgram, HashOrderEosAndAtomicGather) {
+    NgramHash table{{3,5,7}};
+    for (int h = 0; h < 16; ++h) {
+        table.sizes[h] = 17;
+        table.offsets[h] = 17*h;
+    }
+    NgramHistory history;
+    auto check = [&](uint32_t token, int bigram, int trigram) {
+        auto rows = table.rows(token, history);
+        for (int h = 0; h < 16; ++h)
+            EXPECT_EQ(rows[h], 17*h + (h < 8 ? bigram : trigram));
+        history.append({&token,1});
+    };
+    check(7, 0, 16);
+    check(248319, 3, 1);
+    check(248044, 4, 6);
+    check(7, 0, 16);
+    EXPECT_THROW(table.rows(248320, history), std::invalid_argument);
+    table.multipliers[1] = INT64_MAX;
+    EXPECT_THROW(table.rows(7, history), std::invalid_argument);
+    table.multipliers[1] = 5;
+    table.offsets[15]--;
+    EXPECT_THROW(table.rows(7, history), std::invalid_argument);
+
+    test_utils::MoeFixtureFile fixture;
+    std::vector<char> bytes(4*128);
+    for (int i = 0; i < 512; ++i) bytes[i] = char(i/128);
+    std::ofstream(fixture.path, std::ios::binary).write(bytes.data(), bytes.size());
+    NgramPart parts[] = {{fixture.path,0,256,128}, {fixture.path,256,256,128}};
+    NgramReader reader;
+    std::array<uint64_t,16> rows{};
+    for (int i = 0; i < 16; ++i) rows[i] = i%4;
+    std::vector<uint8_t> result(2048);
+    reader.gather(parts, rows, result);
+    for (int i = 0; i < 2048; ++i) ASSERT_EQ(result[i], rows[i/128]);
+    const auto committed = result;
+    rows.front() = 3;
+    rows.back() = 4;
+    EXPECT_THROW(reader.gather(parts, rows, result), std::out_of_range);
+    EXPECT_EQ(result, committed);
+}
+
+using Q4CudaPle = test_utils::CudaStreamTest;
+TEST_F(Q4CudaPle, E4m3ExtremesAndRetry) {
+    std::vector<uint8_t> bytes(2048);
+    bytes[0] = 0x01;
+    bytes[128] = 0xb8;
+    CudaVector<uint8_t> rows(2048);
+    CudaVector<float> out(2048);
+    CudaVector<int> flag(1);
+    EXPECT_EQ(launch_ple_decode({rows,2047},{out,2048},2,{flag,1},stream), cudaErrorInvalidValue);
+    EXPECT_EQ(launch_ple_decode({rows,2048},{out,2048},0,{flag,1},stream), cudaErrorInvalidValue);
+    EXPECT_EQ(launch_ple_decode({rows,2048},{out,2048},1,
+              {reinterpret_cast<int*>(out.d_ptr),1},stream), cudaErrorInvalidValue);
+    for (int last : {0xff, 0x7e}) {
+        bytes.back() = uint8_t(last);
+        rows.upload(bytes);
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        ASSERT_EQ(launch_ple_decode({rows,2048},{out,2048},.5f,{flag,1},stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        std::vector<int> status;
+        flag.download(status);
+        ASSERT_EQ(status[0], last == 0xff ? 1 : 0);
+    }
+    std::vector<float> got;
+    out.download(got);
+    EXPECT_EQ(got[0], 1.f / 1024);
+    EXPECT_EQ(got[128], -.5f);
+    EXPECT_EQ(got.back(), 224.f);
+}
 
 TEST(Q4CpuNgram, UnalignedRowsAndBoundedParts) {
     test_utils::MoeFixtureFile fixture, other;

@@ -100,6 +100,73 @@ TEST_F(RmsnormValidation, DirectNormPreservesInput) {
 namespace {
 using namespace blackwell::qwen4;
 using Q4CudaNorm = test_utils::CudaTest;
+using Q4CudaHc = test_utils::CudaStreamTest;
+
+TEST_F(Q4CudaHc, GroupNormalizationGatesJoinAndCollapse) {
+    // Two rows, width three, rank one. Each stream has a distinct norm.
+    constexpr int n = 24;
+    std::vector<float> input(n);
+    std::vector<__nv_bfloat16> norm(12), up(12), down(12), inject(48);
+    for (int i = 0; i < 12; ++i) {
+        input[i] = float(i / 3 + 1);
+        norm[i] = __float2bfloat16(float(i / 3) * .5f);
+        up[i] = __float2bfloat16(float(i % 3 - 1));
+        down[i] = __float2bfloat16(i == 0 ? 2.f : 0.f);
+    }
+    for (int s = 0; s < 4; ++s) inject[12*s + 3*s] = __float2bfloat16(-1.f);
+    CudaVector<__nv_bfloat16> w(12), a(12), b(12), c(48);
+    CudaVector<float> x(n), z(n), low(2), high(n), mix(6), gates(8), y(n);
+    x.upload(input);
+    w.upload(norm);
+    a.upload(down);
+    b.upload(up);
+    c.upload(inject);
+    HcRead op{2,3,1, {x,n}, {w,12}, {a,12}, {b,12}, {c,48}, {z,n}, {low,2},
+              {high,n}, {mix,6}, {gates,8}};
+    auto invalid = op;
+    invalid.injection = {};
+    EXPECT_EQ(launch_hc_read(invalid, stream), cudaErrorInvalidValue);
+    invalid = op;
+    invalid.z.data = x.d_ptr + 1;
+    EXPECT_EQ(launch_hc_read(invalid, stream), cudaErrorInvalidValue);
+    EXPECT_EQ(launch_hc_join({x,n},{mix,6},{gates,8},{x,n},2,3,stream), cudaErrorInvalidValue);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    ASSERT_EQ(launch_hc_read(op, stream), cudaSuccess);
+    ASSERT_EQ(launch_hc_join({x,n},{mix,6},{gates,8},{y,n},2,3,stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<float> actual, mixed, injection;
+    y.download(actual);
+    mix.download(mixed);
+    gates.download(injection);
+    auto sigmoid = [](double v) { return 1 / (1 + std::exp(-v)); };
+    for (int t = 0; t < 2; ++t) {
+        double normalized[4]{}, mean = 0;
+        for (int s = 0; s < 4; ++s) {
+            double v = input[t*12 + s*3];
+            normalized[s] = v * (1 + .5*s) / std::sqrt(v*v + 1e-6);
+            mean += normalized[s] / 4;
+            EXPECT_NEAR(injection[4*t+s], 2*sigmoid(-normalized[s]/4), 2e-6);
+        }
+        double u = normalized[0] / 2;
+        for (int h = 0; h < 3; ++h) {
+            double expected = mean * sigmoid((h-1)*u*sigmoid(u));
+            EXPECT_NEAR(mixed[3*t+h], expected, 2e-6);
+            for (int s = 0; s < 4; ++s) {
+                int i = t*12 + s*3 + h;
+                EXPECT_NEAR(actual[i], input[i] + 2*sigmoid(-normalized[s]/4)*expected, 3e-6);
+            }
+        }
+    }
+    op.inject = {};
+    op.injection = {};
+    ASSERT_EQ(cudaMemsetAsync(mix.d_ptr, 0xff, 6*sizeof(float), stream), cudaSuccess);
+    ASSERT_EQ(launch_hc_read(op, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    mix.download(actual);
+    EXPECT_EQ(actual, mixed);
+    x.download(actual);
+    EXPECT_EQ(actual, input);
+}
 
 TEST(Q4CpuNorm, RejectsInvalidExtentsAndOverlapsBeforeLaunch) {
     float x[33], y[32], matrix[16];

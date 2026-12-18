@@ -192,6 +192,67 @@ TEST(Q4CpuGemm, RejectsInvalidViewsBeforeEnqueue) {
 }
 
 using Q4CudaGemm = test_utils::CudaTest;
+using Q4CudaActivation = test_utils::CudaStreamTest;
+using blackwell::qwen4::Nvfp4Activation;
+
+TEST(Q4CpuGemm, RejectsActivationTailScaleAndOverlap) {
+    float x[16]{}, y[16]{};
+    uint8_t packed[8]{}, scale{};
+    int status{};
+    const Nvfp4Activation op{1, 16, 1, {x,sizeof(x)}, {packed,8}, {&scale,1},
+                             {y,sizeof(y)}, {&status,sizeof(status)}};
+    auto reject = [&](auto change) {
+        auto bad = op;
+        change(bad);
+        EXPECT_EQ(launch_nvfp4_activation(bad, nullptr), cudaErrorInvalidValue);
+    };
+    reject([](auto& b) { b.k = 15; });
+    reject([](auto& b) { b.input_scale = std::numeric_limits<float>::min(); });
+    reject([](auto& b) { b.input_scale = (std::numeric_limits<float>::max)(); });
+    reject([](auto& b) { b.input_scale = std::numeric_limits<float>::quiet_NaN(); });
+    reject([](auto& b) { b.scales.data = b.packed.data + 7; });
+    reject([](auto& b) { b.invalid.bytes = 3; });
+    reject([&](auto& b) { b.restored.data = x; });
+}
+
+TEST_F(Q4CudaActivation, EvenTiesSignedZeroScaleLimitsAndRetry) {
+    // At scale 1, the first seven values are all E2M1 midpoints.
+    std::vector<float> input{.25f,.75f,1.25f,1.75f,2.5f,3.5f,5,-0.f,
+                             -.25f,-.75f,-1.25f,-1.75f,-2.5f,-3.5f,-5,6};
+    input.resize(64);
+    input[16] = 10000;
+    input[48] = std::numeric_limits<float>::denorm_min();
+    CudaVector<float> x(64), restored(64);
+    CudaVector<uint8_t> packed(32), scales(4);
+    CudaVector<int> flag(1);
+    Nvfp4Activation op{2,32,1, {x.d_ptr,256}, {packed.d_ptr,32}, {scales.d_ptr,4},
+                       {restored.d_ptr,256}, {flag.d_ptr,4}};
+    std::vector<int> status;
+    std::vector<uint8_t> bytes;
+    for (float last : {std::numeric_limits<float>::infinity(), 0.f}) {
+        input.back() = last;
+        x.upload(input);
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        ASSERT_EQ(launch_nvfp4_activation(op, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        flag.download(status);
+        ASSERT_EQ(status[0], last == 0 ? 0 : 1);
+    }
+    scales.download(bytes);
+    EXPECT_EQ(bytes, (std::vector<uint8_t>{0x38,0x7e,0x38,0x38}));
+    packed.download(bytes);
+    bytes.resize(8);
+    EXPECT_EQ(bytes, (std::vector<uint8_t>{0x20,0x42,0x64,0x86,0xa8,0xca,0xec,0x7e}));
+    std::vector<float> got;
+    restored.download(got);
+    EXPECT_EQ(got[16], 448.f * 6);
+    EXPECT_TRUE(std::signbit(got[7]));
+    op.input_scale = 1.f / 16;
+    ASSERT_EQ(launch_nvfp4_activation(op, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    scales.download(bytes);
+    EXPECT_EQ(bytes.back(), 1);
+}
 
 TEST_F(Q4CudaGemm, PackedPairsTwoGroupsAndScaleFailureRecovery) {
     // X selects one code from each group. The final row needs FP32 accumulation.

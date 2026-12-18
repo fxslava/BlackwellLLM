@@ -26,6 +26,20 @@ protected:
     }
 };
 
+// For launchers with an explicit caller stream. Wait before synchronous
+// downloads, which otherwise do not depend on this nonblocking stream.
+class CudaStreamTest : public CudaTest {
+protected:
+    cudaStream_t stream = nullptr;
+    void SetUp() override {
+        ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    }
+    void TearDown() override {
+        if (stream) EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+        CudaTest::TearDown();
+    }
+};
+
 // ----------------------------------------------------------------------------
 // Random input generation (seeded, reproducible across runs and platforms)
 // ----------------------------------------------------------------------------
