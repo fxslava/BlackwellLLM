@@ -132,7 +132,9 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
     d_Q.allocate(tc * m_config.num_attention_heads * m_config.head_dim);
     d_K.allocate(tc * m_config.num_key_value_heads * m_config.head_dim);
     d_V.allocate(tc * m_config.num_key_value_heads * m_config.head_dim);
-    d_Attn_out.allocate(tc * m_config.hidden_dim);
+    // Gated Qwen attention can write more channels than the residual width.
+    d_Attn_out.allocate(tc * std::max(m_config.hidden_dim,
+                                      m_config.num_attention_heads * m_config.head_dim));
 
     // GLM-4 ships gate and up as one tensor, so the activation buffer is one
     // [tc, 2*I] block and the separate halves are never materialized. Exactly one

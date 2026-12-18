@@ -37,7 +37,7 @@ enum class RopePairing { HalfSplit, Interleaved };
 
 struct ModelConfig {
     size_t hidden_dim;
-    size_t intermediate_dim;
+    size_t intermediate_dim;     // dense FFN width, zero for all-sparse decoders
     size_t num_layers;
     size_t num_attention_heads;
     size_t num_key_value_heads;
@@ -110,6 +110,16 @@ struct ModelConfig {
     // are "model.language_model.*". Embeddings/final-norm hang off this prefix;
     // lm_head is always top-level "lm_head.weight".
     std::string weight_prefix;
+
+    // Independent of attention kind. A dense decoder has no routed experts.
+    struct MoeConfig {
+        size_t num_experts = 0;
+        size_t top_k = 0;
+        size_t intermediate_dim = 0;
+        size_t shared_intermediate_dim = 0;
+
+        bool enabled() const noexcept { return num_experts != 0; }
+    } moe;
 };
 
 class ConfigLoader {

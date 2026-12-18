@@ -4,6 +4,7 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
+#include <map>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -17,7 +18,12 @@ SafetensorsLoader::SafetensorsLoader(const std::string& index_or_file_path) {
     }
 }
 
-void SafetensorsLoader::load_single_file(const std::string& file_path) {
+SafetensorsLoader::SafetensorsLoader(const std::string& index_path, const Selection& required) {
+    if (required.empty()) throw std::invalid_argument("Safetensors: empty tensor selection");
+    load_index_file(index_path, &required);
+}
+
+void SafetensorsLoader::load_single_file(const std::string& file_path, const Selection* selected) {
     std::ifstream f(file_path, std::ios::binary);
     if (!f.is_open()) throw std::runtime_error("Failed to open: " + file_path);
 
@@ -44,6 +50,7 @@ void SafetensorsLoader::load_single_file(const std::string& file_path) {
 
     for (auto& [key, value] : header.items()) {
         if (key == "__metadata__") continue;
+        if (selected && !selected->contains(key)) continue;
 
         TensorEntry entry;
         entry.name = key;
@@ -72,7 +79,7 @@ void SafetensorsLoader::load_single_file(const std::string& file_path) {
     std::cout << "[Safetensors] Registered metadata for slice: " << fs::path(file_path).filename().string() << "\n";
 }
 
-void SafetensorsLoader::load_index_file(const std::string& index_path) {
+void SafetensorsLoader::load_index_file(const std::string& index_path, const Selection* required) {
     std::cout << "[Safetensors] Parsing multi-file index: " << index_path << "\n";
     std::ifstream f(index_path);
     if (!f.is_open()) throw std::runtime_error("Failed to open index JSON: " + index_path);
@@ -82,6 +89,27 @@ void SafetensorsLoader::load_index_file(const std::string& index_path) {
         throw std::runtime_error("Safetensors: index JSON has no \"weight_map\" object: " + index_path);
     const auto& weight_map = index_json.at("weight_map");
 
+    const auto base_dir = fs::path(index_path).parent_path();
+    if (required) {
+        std::map<std::string, Selection> by_shard;
+        for (const auto& key : *required) {
+            if (!weight_map.contains(key))
+                throw std::runtime_error("Safetensors: missing index entry for " + key);
+            const auto shard = weight_map.at(key).get<std::string>();
+            const fs::path path(shard);
+            if (path.has_parent_path() || path.extension() != ".safetensors")
+                throw std::runtime_error("Safetensors: invalid local shard for " + key);
+            by_shard[shard].insert(key);
+        }
+        for (const auto& [shard, keys] : by_shard) {
+            load_single_file((base_dir / shard).string(), &keys);
+            for (const auto& key : keys)
+                if (!has_tensor(key))
+                    throw std::runtime_error("Safetensors: missing " + key + " in " + shard);
+        }
+        return;
+    }
+
     // Deduplicate file names to map each chunk exactly once
     std::vector<std::string> unique_files;
     for (auto& [tensor_name, file_name_val] : weight_map.items()) {
@@ -90,9 +118,6 @@ void SafetensorsLoader::load_index_file(const std::string& index_path) {
             unique_files.push_back(file_name);
         }
     }
-
-    // Resolve base directory from the index path
-    fs::path base_dir = fs::path(index_path).parent_path();
 
     // Map all discovered files into virtual memory
     for (const auto& file_name : unique_files) {

@@ -98,6 +98,13 @@ RuntimeConfig build_and_validate_runtime(const ModelConfig& model,
                                          const ModelCapabilities& caps,
                                          const InferenceConfig& request,
                                          const RuntimeOverrides& overrides) {
+    // This runs before the shard loader and arena. Parsing a sparse manifest
+    // for inspection must never dispatch it through the dense execution path.
+    if (model.moe.enabled())
+        throw std::runtime_error(
+            "RuntimeConfig: MoE generation is unavailable. Use a supported dense checkpoint "
+            "for inference. Partial decoder slices are only for white-box validation.");
+
     RuntimeConfig rt;
 
     // --- sizing ---------------------------------------------------------------

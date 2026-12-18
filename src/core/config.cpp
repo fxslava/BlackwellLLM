@@ -1,5 +1,7 @@
 #include "blackwell/config.h"
 #include <nlohmann/json.hpp>
+#include <climits>
+#include <limits>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -63,6 +65,80 @@ static QuantStrategy resolve_quant_strategy(const std::string& method, int bits)
         "Supported combinations: awq/4, gptq/4, fp8/8, compressed-tensors/8, e8w5/5, none.");
 }
 
+// Keep checkpoint-specific names here. The runtime sees only validated
+// geometry, independent of the model name and of the attention schedule.
+static ModelConfig::MoeConfig parse_moe(const nlohmann::json& root, const nlohmann::json& t,
+                                        const std::string& model_type) {
+    const auto root_type = root.value("model_type", std::string());
+    // Dense exporters can include null or zero placeholders for optional fields.
+    const auto active = [&t](const char* key) {
+        const auto it = t.find(key);
+        return it != t.end() && !it->is_null() && *it != 0;
+    };
+    if (model_type.find("moe") == std::string::npos && root_type.find("moe") == std::string::npos &&
+        !active("num_experts") && !active("num_experts_per_tok") &&
+        !active("moe_intermediate_size") && !active("n_routed_experts") &&
+        !active("num_local_experts"))
+        return {};
+
+    if (root_type != "qwen3_5_moe" || model_type != "qwen3_5_moe_text" ||
+        !root.contains("text_config") ||
+        (root.contains("architectures") &&
+         root.at("architectures") != nlohmann::json::array({"Qwen3_5MoeForConditionalGeneration"})))
+        throw std::runtime_error("ConfigLoader: unsupported MoE layout for " + model_type);
+    if (t.value("dtype", "") != "bfloat16" || root.contains("quantization_config") ||
+        t.contains("quantization_config") || t.value("hidden_act", "") != "silu")
+        throw std::runtime_error("ConfigLoader: Qwen MoE requires unquantized BF16 weights and SiLU");
+    if (!t.value("attn_output_gate", false) || t.value("attention_bias", false) ||
+        t.value("decoder_sparse_step", 1) != 1 ||
+        (t.contains("mlp_only_layers") && !t.at("mlp_only_layers").empty()))
+        throw std::runtime_error("ConfigLoader: expected gated, bias-free attention and MoE in every layer");
+
+    // JSON arithmetic conversions otherwise silently wrap negatives or truncate
+    // fractions. Each of these dimensions is passed to signed-int kernel APIs.
+    auto positive = [&t](const char* key) -> size_t {
+        const auto it = t.find(key);
+        if (it == t.end() || !it->is_number_unsigned() || *it == 0 ||
+            it->get<nlohmann::json::number_unsigned_t>() > INT_MAX)
+            throw std::runtime_error(std::string("ConfigLoader: expected positive int for ") + key);
+        return it->get<size_t>();
+    };
+    const ModelConfig::MoeConfig moe{
+        positive("num_experts"), positive("num_experts_per_tok"),
+        positive("moe_intermediate_size"), positive("shared_expert_intermediate_size")};
+    if (moe.top_k > moe.num_experts)
+        throw std::runtime_error("ConfigLoader: num_experts_per_tok exceeds num_experts");
+    const size_t hidden = positive("hidden_size");
+    // Fused BF16 gate/up tensor [experts, 2 * intermediate, hidden].
+    if (moe.intermediate_dim > INT_MAX / 2 ||
+        moe.num_experts > (std::numeric_limits<size_t>::max)() / 4 / hidden / moe.intermediate_dim)
+        throw std::runtime_error("ConfigLoader: MoE fused gate/up tensor size overflows");
+
+    positive("vocab_size");
+    positive("num_key_value_heads");
+    positive("linear_conv_kernel_dim");
+    const size_t q = positive("num_attention_heads") * positive("head_dim");
+    const size_t kh = positive("linear_num_key_heads"), vh = positive("linear_num_value_heads");
+    const size_t dk = positive("linear_key_head_dim"), dv = positive("linear_value_head_dim");
+    if (q > INT_MAX / 2 || dk != dv || vh % kh != 0 || 2 * kh * dk + vh * dv > INT_MAX)
+        throw std::runtime_error("ConfigLoader: invalid MoE attention projection geometry");
+
+    const size_t layers = positive("num_hidden_layers");
+    if (!t.contains("layer_types") || !t.at("layer_types").is_array() ||
+        t.at("layer_types").size() != layers)
+        throw std::runtime_error("ConfigLoader: MoE requires one layer_types entry per layer");
+    const size_t interval = t.contains("full_attention_interval") ? positive("full_attention_interval") : 0;
+    size_t index = 0;
+    for (const auto& kind : t.at("layer_types")) {
+        ++index;
+        if ((kind != "full_attention" && kind != "linear_attention") ||
+            (interval && (kind == "full_attention") != (index % interval == 0)))
+            throw std::runtime_error("ConfigLoader: invalid MoE attention kind or schedule at layer " +
+                                     std::to_string(index - 1));
+    }
+    return moe;
+}
+
 ModelConfig ConfigLoader::load_from_json(const std::string& json_path) {
     std::ifstream f(json_path);
     if (!f.is_open())
@@ -111,6 +187,7 @@ ModelConfig ConfigLoader::load_from_json(const std::string& json_path) {
             "transformers >= 4.46.");
 
     ModelConfig cfg{};
+    cfg.moe = parse_moe(j, t, model_type);
 
     // Required dimensions. Four of them have a THUDM spelling; the canonical key
     // always wins, and every supported non-GLM checkpoint carries only that one,
@@ -125,12 +202,12 @@ ModelConfig ConfigLoader::load_from_json(const std::string& json_path) {
 
     cfg.hidden_dim          = t.at("hidden_size").get<size_t>();
     cfg.num_attention_heads = t.at("num_attention_heads").get<size_t>();
-    cfg.intermediate_dim    = dim("intermediate_size",   "ffn_hidden_size");
+    cfg.intermediate_dim    = cfg.moe.enabled() ? 0 : dim("intermediate_size", "ffn_hidden_size");
     cfg.num_layers          = dim("num_hidden_layers",   "num_layers");
     cfg.num_key_value_heads = dim("num_key_value_heads", "multi_query_group_num");
     cfg.vocab_size          = dim("vocab_size",          "padded_vocab_size");
 
-    if (cfg.hidden_dim == 0 || cfg.intermediate_dim == 0 || cfg.num_layers == 0 ||
+    if (cfg.hidden_dim == 0 || (!cfg.moe.enabled() && cfg.intermediate_dim == 0) || cfg.num_layers == 0 ||
         cfg.num_attention_heads == 0 || cfg.num_key_value_heads == 0 || cfg.vocab_size == 0)
         throw std::runtime_error("ConfigLoader: " + json_path +
                                  " declares a zero-sized model dimension");
@@ -165,7 +242,7 @@ ModelConfig ConfigLoader::load_from_json(const std::string& json_path) {
 
     // Qwen3.5 uses zero-centered (1+weight) RMSNorm on its plain norms (NOT the
     // gated SSM norm). Key on the text model_type so other families keep plain weight.
-    cfg.norm_add_unit_offset = (t.value("model_type", std::string()) == "qwen3_5_text");
+    cfg.norm_add_unit_offset = (model_type == "qwen3_5_text" || model_type == "qwen3_5_moe_text");
 
     // RoPE. Qwen3.5 wraps the parameters in a "rope_parameters" object and applies a
     // PARTIAL rotary (only head_dim * partial_rotary_factor channels are rotated).
