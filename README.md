@@ -91,7 +91,7 @@ Record actual engine and Golden refs with results in `out/q4-dequant.log` (1 MiB
 [ModelOpt NVFP4](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/quantization/qtensor/nvfp4_tensor.py) defines even K in the low nibble, odd K in the high nibble and consecutive groups of 16 on the last axis. The [exporter](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/export/unified_export_hf.py) separates activation and weight scales. The independent CPU decoder uses ml_dtypes for both E2M1 and E4M3FN. It multiplies each E2M1 value by the FP32 product of its block scale and weight_scale_2. The CUDA test converts raw E4M3 through the CUDA SDK and sends identity tiles through the private GEMM. Exact numeric equality is required for every entry, including columns crossing block boundaries. A separate activation multiplier probe does not test activation quantization. Negative controls mutate only temporary output and must fail at a weight comparison.
 
 Recorded results in Golden are `out/q4-dequant.log` (9/9, 9,437,184 weights), `out/q4-regression.log` (3/3 synthetic) and `out/q4-negative.log` (range, digest and numerical rejection probes). No BF16 source checkpoint, original calibration data, or end-to-end logits were used.
-## Staged Q4 checkpoint gate (historical stages 1–2)
+## Staged Q4 checkpoint gate (historical stages 1-2)
 
 Requested baseline `(132c249, 658b5e5, 00b1f612ea8c24739c2fc38d010d92ce54349e22)`. Acquisition started at `(ff82405, f73397d)`. Verification code pair `(23491a2, 71c4d25)` at the same revision. The earlier baseline predates the real-data harness. Keep the read-only model directory separate from the ignored transient Golden probes.
 
@@ -206,7 +206,7 @@ uses six (layer, expert) pairs, including (33,48). Override with repeated
 gate and up rows as in Layer0. Independent operator checks use seed 417,
 BF16 parameters promoted to FP32, exact codes, hash rows, decoded values
 and causal sets. For continuous intermediates require relative L2 <1e-5
-and max error <2e-5 × reference peak + 1e-6. Bound rank inversions by
+and max error <2e-5 times reference peak + 1e-6. Bound rank inversions by
 overlapping score error intervals. No assertion of upstream tie stability.
 Temporary arrays stay under 64 MiB per probe. JSON plans stay below 2 MiB.
 Use the [Transformers reference](https://github.com/huggingface/transformers/blob/v5.27.0/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
