@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <stdexcept>
 
 struct ModelConfig;
 class SafetensorsLoader;
@@ -48,7 +49,11 @@ public:
         std::function<void(size_t, std::span<uint8_t>)> read;
     };
     ExpertCache(const Preload& source, size_t slots);
-    static size_t aligned_stride(size_t raw_bytes);
+    static constexpr size_t aligned_stride(size_t bytes) {
+        if (!bytes || bytes > kBudgetBytes / 2)
+            throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");
+        return (bytes + 15) & ~size_t(15);
+    }
     [[nodiscard]] const uint8_t* acquire_record(size_t layer, int expert);
     bool on_device(size_t layer, int expert) const;
     size_t pinned_bytes() const;
@@ -57,8 +62,8 @@ public:
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
 
-    // Enqueue all consumers on the default stream before release(). Its
-    // last-use event lets a later eviction proceed without a device-wide sync.
+    // Enqueue all consumers on the legacy default stream before release().
+    // Disk slots fence at release, exclusive slots only at eviction.
     [[nodiscard]] ExpertView acquire(size_t layer, int expert);
     void release();
 

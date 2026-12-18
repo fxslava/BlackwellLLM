@@ -144,7 +144,9 @@ namespace {
 using Q4CudaRouter = test_utils::CudaTest;
 TEST_F(Q4CudaRouter, ValidateEntireRowBeforeDispatchAndRecoverOnCancellation) {
     using blackwell::qwen4::ExclusiveExperts;
-    ExclusiveExperts cache(ExclusiveExperts::Bank(3, ExclusiveExperts::Payload(16)), 3, 1);
+    ExclusiveExperts cache({3, 3, 16, 48, [](size_t, std::span<uint8_t> dst) {
+        std::fill(dst.begin(), dst.end(), 0);
+    }}, 1);
     CudaVector<float> logits(6), scores(4);
     CudaVector<int> ids(4);
     logits.upload({1, 1, 1, 0, std::numeric_limits<float>::infinity(), 2});

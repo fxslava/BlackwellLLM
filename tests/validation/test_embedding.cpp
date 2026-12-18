@@ -83,27 +83,33 @@ namespace {
 using namespace blackwell::qwen4;
 
 TEST(Q4CpuNgram, UnalignedRowsAndBoundedParts) {
-    test_utils::MoeFixtureFile fixture;
+    test_utils::MoeFixtureFile fixture, other;
+    NgramReader reader;
     std::ofstream(fixture.path, std::ios::binary).write("_abcdefXYZ", 10);
     NgramPart parts[] = {{fixture.path, 1, 6, 3}, {fixture.path, 7, 3, 3}};
-    EXPECT_EQ(read_ngram_row(parts, 0, 0), (std::vector<uint8_t>{'a','b','c'}));
-    EXPECT_EQ(read_ngram_row(parts, 0, 1), (std::vector<uint8_t>{'d','e','f'}));
-    EXPECT_EQ(read_ngram_row(parts, 1, 0), (std::vector<uint8_t>{'X','Y','Z'}));
-    EXPECT_THROW(read_ngram_row(parts, 2, 0), std::out_of_range);
+    EXPECT_EQ(reader.read(parts, 0, 0), (std::vector<uint8_t>{'a','b','c'}));
+    EXPECT_EQ(reader.read(parts, 0, 1), (std::vector<uint8_t>{'d','e','f'}));
+    EXPECT_EQ(reader.read(parts, 1, 0), (std::vector<uint8_t>{'X','Y','Z'}));
+    parts[1] = {other.path, 0, 3, 3};
+    EXPECT_THROW(reader.read(parts, 1, 0), std::runtime_error);
+    std::ofstream(other.path, std::ios::binary).write("123", 3);
+    EXPECT_EQ(reader.read(parts, 1, 0), (std::vector<uint8_t>{'1','2','3'}));
+    EXPECT_EQ(reader.read(parts, 0, 0), (std::vector<uint8_t>{'a','b','c'}));
+    EXPECT_THROW(reader.read(parts, 2, 0), std::out_of_range);
     for (uint64_t bad : std::array<uint64_t, 2>{2, UINT64_MAX})
-        EXPECT_THROW(read_ngram_row(parts, 0, bad), std::out_of_range);
+        EXPECT_THROW(reader.read(parts, 0, bad), std::out_of_range);
 
     for (uint64_t bad : std::array<uint64_t, 3>{0, 4, UINT64_MAX}) {
         parts[0].row_bytes = bad;
-        EXPECT_THROW(read_ngram_row(parts, 0, 0), std::invalid_argument);
+        EXPECT_THROW(reader.read(parts, 0, 0), std::invalid_argument);
     }
     parts[0] = {fixture.path, UINT64_MAX, 6, 3};
-    EXPECT_THROW(read_ngram_row(parts, 0, 0), std::runtime_error);
+    EXPECT_THROW(reader.read(parts, 0, 0), std::runtime_error);
     parts[0] = {fixture.path, 1, UINT64_MAX, 1};
-    EXPECT_THROW(read_ngram_row(parts, 0, 0), std::runtime_error);
+    EXPECT_THROW(reader.read(parts, 0, 0), std::runtime_error);
     parts[0] = {fixture.path, 1, 6, 3};
     std::filesystem::resize_file(fixture.path, 6);
-    EXPECT_THROW(read_ngram_row(parts, 0, 0), std::runtime_error); // first row still fits
+    EXPECT_THROW(reader.read(parts, 0, 0), std::runtime_error); // first row still fits
 }
 
 TEST(Q4CpuNgram, HistoryIsSequenceLocalAcrossPrefillAndRewind) {

@@ -1,4 +1,5 @@
 #include "q4_gemm.cuh"
+#include <cuda_fp4.h>
 #include <cmath>
 
 namespace blackwell::qwen4 {
@@ -39,8 +40,10 @@ bool valid(const E2m1Gemm& op) {
 }
 
 constexpr unsigned threads = 256;
-unsigned blocks(size_t count) {
-    const size_t needed = (count + threads - 1) / threads;
+constexpr unsigned lanes = 32;
+constexpr unsigned warps = threads / lanes;
+unsigned blocks(size_t count, unsigned per_block) {
+    const size_t needed = (count + per_block - 1) / per_block;
     return static_cast<unsigned>(needed > 65535 ? 65535 : needed);
 }
 
@@ -51,25 +54,30 @@ __global__ void check_scales(const float* scales, size_t count, int* invalid) {
     }
 }
 
-__device__ float e2m1(unsigned code) {
-    constexpr float magnitude[] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
-    const float v = magnitude[code & 7];
-    return (code & 8) ? -v : v;
-}
-
 __global__ void gemm(E2m1Gemm op) {
     if (*op.invalid_scale.data) return;
     const size_t m = op.m, n = op.n, k = op.k;
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < m * n; i += gridDim.x * blockDim.x) {
+    const unsigned lane = threadIdx.x % lanes;
+    // One warp per dot. Adjacent lanes decode adjacent bytes, with one
+    // scale shared by eight lanes. No vector alignment required of X or W.
+    for (size_t i = blockIdx.x * warps + threadIdx.x / lanes; i < m * n; i += gridDim.x * warps) {
         const size_t row = i / n, col = i % n;
+        const auto* x = op.x.data + row * k;
+        const auto* weights = op.weights.data + col * (k / 2);
+        const auto* scales = op.block_scales.data + col * (k / 16);
         float sum = 0;
-        for (size_t j = 0; j < k; ++j) {
-            const unsigned packed = op.weights.data[(col * k + j) / 2];
-            const float w = e2m1(packed >> (4 * (j & 1)));
-            const float scale = op.block_scales.data[(col * k + j) / 16] * op.global_scale;
-            sum = fmaf(op.x.data[row * k + j] * op.input_scale, w * scale, sum);
+        for (size_t j = lane; j < k / 2; j += lanes) {
+            __nv_fp4x2_e2m1 pair;
+            pair.__x = weights[j];
+            const float2 w = static_cast<float2>(pair);
+            const float scale = scales[j / 8] * op.global_scale;
+            sum = fmaf(x[2*j] * op.input_scale, w.x * scale, sum);
+            sum = fmaf(x[2*j + 1] * op.input_scale, w.y * scale, sum);
         }
-        op.y.data[i] = sum;
+        // Even a short last group participates with zero in the unused lanes.
+        for (int delta = lanes / 2; delta; delta /= 2)
+            sum += __shfl_down_sync(0xffffffffu, sum, delta);
+        if (lane == 0) op.y.data[i] = sum;
     }
 }
 
@@ -80,10 +88,10 @@ cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream) noexcept {
     auto err = cudaMemsetAsync(op.invalid_scale.data, 0, sizeof(int), stream);
     if (err != cudaSuccess) return err;
     const size_t count = op.block_scales.bytes / sizeof(float);
-    check_scales<<<blocks(count), threads, 0, stream>>>(op.block_scales.data, count, op.invalid_scale.data);
+    check_scales<<<blocks(count, threads), threads, 0, stream>>>(op.block_scales.data, count, op.invalid_scale.data);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
-    gemm<<<blocks(op.y.bytes / sizeof(float)), threads, 0, stream>>>(op);
+    gemm<<<blocks(op.y.bytes / sizeof(float), warps), threads, 0, stream>>>(op);
     return cudaGetLastError();
 }
 

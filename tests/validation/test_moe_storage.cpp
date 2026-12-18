@@ -168,23 +168,20 @@ namespace {
 using blackwell::qwen4::ExclusiveExperts;
 using Q4CudaOffload = test_utils::CudaTest;
 
-ExclusiveExperts::Bank synthetic_bank() {
-    ExclusiveExperts::Bank bank;
-    for (uint8_t key = 0; key < 4; ++key) {
-        bank.emplace_back(64);
-        std::iota(bank.back().begin(), bank.back().end(), key * 64);
-    }
-    return bank;
+ExpertCache::Preload synthetic_bank(size_t experts = 2) {
+    return {4, experts, 64, 256, [](size_t key, std::span<uint8_t> dst) {
+        std::iota(dst.begin(), dst.end(), static_cast<uint8_t>(key * 64));
+    }};
 }
 
 TEST(Q4CpuOffload, RejectsInvalidGeometryBeforeAllocation) {
-    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), 0, 1), std::invalid_argument);
-    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), 3, 1), std::invalid_argument);
-    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), 2, 0), std::invalid_argument);
-    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), 2, size_t(-1)), std::invalid_argument);
-    auto bank = synthetic_bank();
-    bank.back().pop_back();
-    EXPECT_THROW(ExclusiveExperts(std::move(bank), 2, 1), std::invalid_argument);
+    EXPECT_THROW(ExclusiveExperts(synthetic_bank(0), 1), std::invalid_argument);
+    EXPECT_THROW(ExclusiveExperts(synthetic_bank(3), 1), std::invalid_argument);
+    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), 0), std::invalid_argument);
+    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), size_t(-1)), std::invalid_argument);
+    auto source = synthetic_bank();
+    source.read = {};
+    EXPECT_THROW(ExclusiveExperts(source, 1), std::invalid_argument);
 }
 
 TEST_F(Q4CudaOffload, PreloadPadsOnceAndNeverRereadsOnReset) {
@@ -217,7 +214,7 @@ TEST_F(Q4CudaOffload, PreloadPadsOnceAndNeverRereadsOnReset) {
 }
 
 TEST_F(Q4CudaOffload, ExclusiveOneSlotCancellationAndRetry) {
-    ExclusiveExperts cache(synthetic_bank(), 2, 1);
+    ExclusiveExperts cache(synthetic_bank(), 1);
     EXPECT_EQ(cache.pinned_bytes(), 128u);
     EXPECT_EQ(cache.device_bytes(), 64u);
     EXPECT_THROW(cache.release(), std::logic_error);
@@ -249,7 +246,7 @@ TEST_F(Q4CudaOffload, ExclusiveOneSlotCancellationAndRetry) {
 }
 
 TEST_F(Q4CudaOffload, RepeatedHitProtectsMostRecentlyUsedSlot) {
-    ExclusiveExperts cache(synthetic_bank(), 2, 2);
+    ExclusiveExperts cache(synthetic_bank(), 2);
     EXPECT_EQ(cache.pinned_bytes(), 128u);
     EXPECT_EQ(cache.device_bytes(), 128u);
     for (int key : {0, 1, 0, 2}) {
@@ -259,6 +256,22 @@ TEST_F(Q4CudaOffload, RepeatedHitProtectsMostRecentlyUsedSlot) {
     EXPECT_TRUE(cache.on_device(0, 0));
     EXPECT_FALSE(cache.on_device(0, 1));
     EXPECT_TRUE(cache.on_device(1, 0));
+
+    // Queue a consumer on a hit, then make that slot the victim.
+    CudaVector<uint8_t> captured(64);
+    ASSERT_EQ(cudaMemcpyAsync(captured.d_ptr, cache.acquire(0, 0), 64, cudaMemcpyDeviceToDevice),
+              cudaSuccess);
+    cache.release();
+    for (int id : {0, 1}) {
+        (void)cache.acquire(1, id);
+        cache.release();
+    }
+    EXPECT_FALSE(cache.on_device(0, 0));
+    EXPECT_EQ(cache.stats().hits, 3u);
+    EXPECT_EQ(cache.stats().evictions, 2u);
+    std::vector<uint8_t> got;
+    captured.download(got);
+    for (size_t i = 0; i < got.size(); ++i) EXPECT_EQ(got[i], i);
 }
 } // namespace
 #endif

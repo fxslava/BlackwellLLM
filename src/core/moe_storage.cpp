@@ -203,8 +203,13 @@ struct ExpertCache::Impl {
         if (!incoming) throw std::logic_error("MoE: missing host owner");
         auto* upload = static_cast<uint8_t*>(pinned.base());
         auto* download = upload + stride;
-        std::memcpy(upload, incoming.get(), stride);
         faulted = true;
+        // Exclusive hits enqueue no events. At eviction the legacy default
+        // stream covers every prior consumer, including repeated hits.
+        // Record before host staging so the two can still overlap.
+        if (slot.expert >= 0)
+            CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value, nullptr));
+        std::memcpy(upload, incoming.get(), stride);
         if (slot.expert >= 0) {
             CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer, slot.last_use.value, 0));
             CUDA_CHECK_THROW(cudaMemcpyAsync(download, dst, stride, cudaMemcpyDeviceToHost, transfer));
@@ -295,12 +300,6 @@ ExpertCache::ExpertCache(const ModelConfig& cfg, const SafetensorsLoader& expert
     impl_ = std::make_unique<Impl>(cfg, experts, slots);
 }
 
-size_t ExpertCache::aligned_stride(size_t bytes) {
-    if (!bytes || bytes > kBudgetBytes / 2)
-        throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");
-    return (bytes + 15) & ~size_t(15);
-}
-
 ExpertCache::ExpertCache(const Preload& source, size_t slots) {
     const auto stride = aligned_stride(source.raw_bytes);
     if (!source.read || !source.records || !source.experts_per_layer ||
@@ -380,7 +379,9 @@ const uint8_t* ExpertCache::acquire_bytes(size_t layer, int expert) {
 void ExpertCache::release() {
     auto& cache = *impl_;
     if (!cache.borrowed) throw std::logic_error("MoE: release without an acquired expert");
-    CUDA_CHECK_THROW(cudaEventRecord(cache.borrowed->last_use.value, nullptr));
+    // Keep per-slot fences for the asynchronous BF16 disk path.
+    if (cache.host.empty())
+        CUDA_CHECK_THROW(cudaEventRecord(cache.borrowed->last_use.value, nullptr));
     cache.borrowed = nullptr;
 }
 
