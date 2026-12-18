@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 #include <cuda_runtime.h>
@@ -411,18 +412,21 @@ INSTANTIATE_TEST_SUITE_P(Export, Q4RealWeights, ::testing::Values(0, 1, 2),
 #include <sstream>
 #include <chrono>
 #include <map>
+#include <optional>
 #include <nvtx3/nvToolsExt.h>
 #include "q4_ngram.h"
 #include "q4_offload.h"
 #include "q4_record.h"
 #include "kernels/q4_mix.cuh"
+#include "kernels/q4_ple.cuh"
+#include "kernels/q4_indexer.cuh"
+#include "kernels/moe_experts.cuh"
 
 namespace {
 using namespace blackwell::qwen4;
 using Probe = nlohmann::json;
 
-void compare_rows(std::span<const float> got, int p, const Probe& ref) {
-    constexpr size_t rows = 3;
+void compare_rows(std::span<const float> got, int p, const Probe& ref, size_t rows = 3) {
     const int n = p ? 512 : 2048;
     const auto expected = ref.get<std::vector<double>>();
     ASSERT_EQ(got.size(), expected.size());
@@ -480,14 +484,16 @@ void check_projection(const uint8_t* record, int p, const float* input, const Pr
     compare_rows(got, p, ref);
 }
 
-// Replay independent M=3 dots on a fixed route. Decode the eight experts'
-// scales once outside the trace. No activation quantization or FFN join.
+// Fixed route with scales expanded once outside timing. Isolated M=3 dots
+// or M=1 connected expert branches. Observe status before dependent work.
 void trace_route(const blackwell::moe::ExpertCache::Preload& source,
                  const std::vector<int>& ranks, const std::vector<float>& weights,
-                 const float* x, size_t slots, const Probe& refs) {
+                 const float* x, size_t slots, const Probe& refs, bool chain, bool reuse,
+                 std::vector<float>& output) {
+    const int rows = chain ? 1 : 3;
     constexpr size_t groups = Nvfp4Record::scales / 3;
     std::vector<float> decoded(ranks.size()*3*groups);
-    std::vector<float> globals(ranks.size()*3);
+    std::vector<float> globals(ranks.size()*3), inputs(globals.size());
     std::vector<uint8_t> bytes(source.raw_bytes);
     for (size_t i = 0; i < ranks.size(); ++i) {
         source.read(ranks[i], bytes);
@@ -496,10 +502,28 @@ void trace_route(const blackwell::moe::ExpertCache::Preload& source,
             v.__x = bytes[Nvfp4Record::packed+j];
             decoded[i*3*groups+j] = static_cast<float>(v);
         }
-        for (size_t p = 0; p < 3; ++p)
-            std::memcpy(&globals[i*3+p], bytes.data()+Nvfp4Record::pair_offset(p)+sizeof(float), 4);
+        for (size_t p = 0; p < 3; ++p) {
+            const auto* pair = bytes.data()+Nvfp4Record::pair_offset(p);
+            std::memcpy(&inputs[i*3+p], pair, 4);
+            std::memcpy(&globals[i*3+p], pair+sizeof(float), 4);
+        }
     }
-    CudaVector<float> scales(decoded.size()), y(ranks.size()*3*3072);
+    CudaVector<float> scales(decoded.size()), y(ranks.size()*rows*3072);
+    // Scratch stays outside timed regions, absent in the isolated benchmark.
+    std::optional<CudaVector<float>> restored, product;
+    std::optional<CudaVector<uint8_t>> codes, local;
+    if (chain) {
+        if (reuse) {
+            // Fixed row, same calibrated input scale for all selected gate/up
+            // projections. Keep its conversion live across all eight leases.
+            for (size_t j = 0; j < inputs.size(); ++j)
+                if (j%3) ASSERT_EQ(inputs[j], inputs.at(1));
+        }
+        restored.emplace(reuse ? 2048+512 : 2048);
+        product.emplace(512);
+        codes.emplace(1024);
+        local.emplace(128);
+    }
     scales.upload(decoded);
     CudaVector<int> flags(globals.size());
     size_t free, total;
@@ -512,22 +536,55 @@ void trace_route(const blackwell::moe::ExpertCache::Preload& source,
               << " total=" << total << "\n";
     ASSERT_GE(after, 1536ull << 20);
     std::vector<int> status;
+    const std::string label = std::string(reuse ? "reuse-" : chain ? "chain-" : "q4-")
+                              + (slots == 1 ? "cold" : "hot");
     for (int rep = 0; rep <= 7; ++rep) {
-        size_t i = 0, offset = 0;
+        size_t i = 0;
         const auto before = cache.stats();
-        if (rep) nvtxRangePushA(slots == 1 ? "q4-cold" : "q4-hot");
+        if (rep) nvtxRangePushA(label.c_str());
         const auto start = std::chrono::steady_clock::now();
         cache.dispatch(0, ranks, weights, [&](int id, float, const uint8_t* record) {
             ASSERT_EQ(id, ranks.at(i));
-            for (int p = 0; p < 3; ++p) {
+            float* out = y.d_ptr + i*rows*3072;
+            for (int step = 0; step < 3; ++step) {
+                const int p = chain ? (step+1)%3 : step;
                 const int k = p ? 2048 : 512, n = p ? 512 : 2048;
                 const auto j = i*3+p;
-                E2m1Gemm op{3,n,k,1,globals[j], {x,3ull*k*sizeof(float)},
+                const size_t count = size_t(rows)*k;
+                const float* input = x;
+                if (chain) {
+                    if (p == 0) {
+                        blackwell::moe::expert_swiglu(out+2048, out+2560, 512, 1, 512, product->d_ptr);
+                        ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+                        input = product->d_ptr;
+                    }
+                    float* converted = restored->d_ptr + (reuse && !p ? 2048 : 0);
+                    if (!reuse || !p || (i == 0 && step == 0)) {
+                        Nvfp4Activation q{1,k,inputs[j], {input,count*4}, {codes->d_ptr,count/2},
+                            {local->d_ptr,count/16}, {converted,count*4}, {flags.d_ptr+j,4}};
+                        ASSERT_EQ(launch_nvfp4_activation(q, nullptr), cudaSuccess);
+                        int invalid;
+                        ASSERT_EQ(cudaMemcpy(&invalid, flags.d_ptr+j, 4, cudaMemcpyDeviceToHost), cudaSuccess);
+                        ASSERT_EQ(invalid, 0);
+                    }
+                    input = converted;
+                }
+                const size_t offset = p ? size_t(rows)*(1536+p*512) : 0;
+                E2m1Gemm op{rows,n,k,1,globals[j], {input,count*sizeof(float)},
                     {record+Nvfp4Record::weight_offset(p),Nvfp4Record::packed/3},
                     {scales.d_ptr+j*groups,groups*sizeof(float)},
-                    {y.d_ptr+offset,3ull*n*sizeof(float)}, {flags.d_ptr+j,sizeof(int)}};
+                    {out+offset,size_t(rows)*n*sizeof(float)}, {flags.d_ptr+j,sizeof(int)}};
                 ASSERT_EQ(launch_e2m1_gemm(op, nullptr), cudaSuccess);
-                offset += 3*n;
+                if (chain && p && (!reuse || p == 2)) {
+                    // Neither gate nor up is consumed until SwiGLU. Check
+                    // both adjacent flags together before allowing that join.
+                    int invalid[2]{};
+                    const int extra = reuse ? 1 : 0;
+                    ASSERT_EQ(cudaMemcpy(invalid, flags.d_ptr+j-extra, (1+extra)*sizeof(int),
+                                         cudaMemcpyDeviceToHost), cudaSuccess);
+                    ASSERT_EQ(invalid[0], 0);
+                    ASSERT_EQ(invalid[1], 0);
+                }
             }
             ++i;
         });
@@ -540,18 +597,17 @@ void trace_route(const blackwell::moe::ExpertCache::Preload& source,
         ASSERT_EQ(cache.stats().misses-before.misses, hot ? 0u : ranks.size());
         ASSERT_EQ(cache.stats().hits-before.hits, hot ? ranks.size() : 0u);
         if (rep) ASSERT_EQ(cache.stats().evictions-before.evictions, hot ? 0u : ranks.size());
-        if (rep) std::cout << "slots=" << slots << " route_us="
+        if (rep) std::cout << label << " slots=" << slots << " route_us="
                            << std::chrono::duration<double,std::micro>(elapsed).count() << "\n";
     }
-    std::vector<float> output;
     y.download(output);
     std::span<const float> remaining(output);
     ASSERT_EQ(refs.size(), globals.size());
     for (size_t j = 0; j < refs.size(); ++j) {
         const int p = static_cast<int>(j % 3);
-        const size_t count = 3 * (p ? 512 : 2048);
+        const size_t count = rows * (p ? 512 : 2048);
         SCOPED_TRACE(ranks[j/3]);
-        compare_rows(remaining.first(count), p, refs.at(j));
+        compare_rows(remaining.first(count), p, refs.at(j), rows);
         remaining = remaining.subspan(count);
     }
 }
@@ -620,9 +676,19 @@ TEST(Q4Stage, Layer0) {
             Nvfp4Record::read(describe(key), dst);
             ++reads;
         }};
-    if (env_or("BLACKWELL_Q4_TRACE", "") == "1") {
-        for (size_t slots : {1, 8})
-            ASSERT_NO_FATAL_FAILURE(trace_route(source, ranks, weights, x.d_ptr, slots, data.at("matmul")));
+    const bool chain = data.contains("chain");
+    if (chain || env_or("BLACKWELL_Q4_TRACE", "") == "1") {
+        std::vector<float> original, optimized;
+        for (size_t slots : {1, 8}) {
+            const auto& refs = data.at(chain ? "chain" : "matmul");
+            ASSERT_NO_FATAL_FAILURE(trace_route(source, ranks, weights, x.d_ptr, slots, refs, chain, false, original));
+            if (chain) {
+                ASSERT_NO_FATAL_FAILURE(trace_route(source, ranks, weights, x.d_ptr, slots, refs, true, true, optimized));
+                ASSERT_EQ(original.size(), optimized.size());
+                ASSERT_EQ(std::memcmp(original.data(), optimized.data(), original.size()*sizeof(float)), 0);
+                std::cout << "conversion reuse bitwise equal slots=" << slots << "\n";
+            }
+        }
     }
     const auto reads_before = reads;
     ExclusiveExperts cache(source, 1);
@@ -731,5 +797,294 @@ TEST(Q4Stage, Ple) {
     EXPECT_THROW(reader.read(parts, 128, 0), std::out_of_range);
     EXPECT_THROW(reader.read(parts, 127, 1250028), std::out_of_range);
 }
+
+TEST(Q4Stage, Activation) {
+    const auto plan = env_or("BLACKWELL_Q4_STAGE", "");
+    if (plan.empty()) GTEST_SKIP() << "Use q4_semantics.py";
+    const Probe data = Probe::parse(std::ifstream(plan));
+    const auto input = data.at("x").get<std::vector<float>>();
+    const int k = data.at("k").get<int>();
+    ASSERT_TRUE(k == 512 || k == 2048);
+    ASSERT_EQ(input.size(), 3u*k);
+    const auto bytes = input.size()*sizeof(float);
+    CudaVector<float> x(input.size()), restored(input.size());
+    CudaVector<uint8_t> packed(input.size()/2), local(input.size()/16);
+    CudaVector<int> invalid(1);
+    x.upload(input);
+    const Nvfp4Activation op{3, k, data.at("scale").get<float>(), {x.d_ptr, bytes},
+        {packed.d_ptr, input.size()/2}, {local.d_ptr, input.size()/16},
+        {restored.d_ptr, bytes}, {invalid.d_ptr, sizeof(int)}};
+    ASSERT_EQ(launch_nvfp4_activation(op, nullptr), cudaSuccess);
+    std::vector<int> status;
+    invalid.download(status);
+    ASSERT_EQ(status.at(0), 0);
+    std::vector<uint8_t> codes;
+    local.download(codes);
+    ASSERT_EQ(codes, data.at("local").get<std::vector<uint8_t>>());
+    packed.download(codes);
+    ASSERT_EQ(codes, data.at("packed").get<std::vector<uint8_t>>());
+    std::vector<float> output;
+    restored.download(output);
+    ASSERT_EQ(output, data.at("restored").get<std::vector<float>>());
+    std::cout << "activation codes=" << input.size() << " exact, relative_l2=0 max_abs=0\n";
+}
+
+
+using Bf16 = __nv_bfloat16;
+
+void upload_weight(const Probe& data, const char* name, CudaVector<Bf16>& out) {
+    std::ifstream file(data.at("weights").get<std::string>(), std::ios::binary);
+    std::vector<Bf16> weight(out.num_elements);
+    ASSERT_TRUE(file.seekg(data.at("offsets").at(name).get<std::streamoff>())
+        .read(reinterpret_cast<char*>(weight.data()), weight.size()*sizeof(Bf16))) << name;
+    out.upload(weight);
+}
+
+void check_stage(std::span<const float> got, const Probe& data, const char* name) {
+    const auto ref = engine_test::load_golden_bin(data.at(name).get<std::string>(), got.size());
+    double err = 0, norm = 0, worst = 0, peak = 0;
+    size_t index = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double value = ref[i], diff = got[i] - value;
+        ASSERT_TRUE(std::isfinite(diff)) << name << " " << i;
+        err += diff*diff;
+        norm += value*value;
+        if (std::abs(diff) > worst) { worst = std::abs(diff); index = i; }
+        peak = (std::max)(peak, std::abs(value));
+    }
+    ASSERT_GT(norm, 0);
+    std::cout << name << " relative_l2=" << std::sqrt(err/norm) << " max_abs=" << worst
+              << " at=" << index << " GPU=" << got[index] << " CPU=" << ref[index] << "\n";
+    EXPECT_LT(std::sqrt(err/norm), 1e-5) << name;
+    EXPECT_LT(worst, 2e-5*peak + 1e-6) << name;
+}
+
+void check_device(const CudaVector<float>& device, const Probe& data, const char* name) {
+    std::vector<float> values;
+    device.download(values);
+    check_stage(values, data, name);
+}
+
+TEST(Q4Stage, Hyper) {
+    const auto plan = env_or("BLACKWELL_Q4_STAGE", "");
+    if (plan.empty()) GTEST_SKIP() << "Use q4_semantics.py";
+    const Probe data = Probe::parse(std::ifstream(plan));
+    constexpr size_t T=2, H=2048, D=4*H, R=256;
+    CudaVector<float> x(T*D), z(T*D), low(T*R), high(T*D), mixed(T*H), injection(T*4);
+    CudaVector<Bf16> norm(D), down(R*D), up(D*R), inject(4*D);
+    x.upload(engine_test::load_golden_bin(data.at("x").get<std::string>(), T*D));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "hc_norm", norm));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "input_mix_weight_down", down));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "input_mix_weight_up", up));
+    HcRead op{T,H,R,{x,T*D},{norm,D},{down,R*D},{up,D*R},{},
+              {z,T*D},{low,T*R},{high,T*D},{mixed,T*H},{}};
+    if (data.contains("inject")) {
+        ASSERT_NO_FATAL_FAILURE(upload_weight(data, "block_inject_weight", inject));
+        op.inject = {inject,4*D};
+        op.injection = {injection,T*4};
+    }
+    ASSERT_EQ(launch_hc_read(op, nullptr), cudaSuccess);
+    check_device(z, data, "z");
+    check_device(low, data, "low");
+    check_device(high, data, "high");
+    check_device(mixed, data, "mixed");
+    if (data.contains("inject")) {
+        check_device(injection, data, "inject");
+        CudaVector<float> block(T*H), joined(T*D);
+        block.upload(engine_test::load_golden_bin(data.at("block").get<std::string>(), T*H));
+        ASSERT_EQ(launch_hc_join({x,T*D},{block,T*H},{injection,T*4},{joined,T*D},T,H,nullptr), cudaSuccess);
+        check_device(joined, data, "joined");
+    }
+}
+
+
+TEST(Q4Stage, Ngram) {
+    const auto plan = env_or("BLACKWELL_Q4_STAGE", "");
+    if (plan.empty()) GTEST_SKIP() << "Use q4_semantics.py";
+    const Probe data = Probe::parse(std::ifstream(plan));
+    const auto tokens = data.at("ids").get<std::vector<uint32_t>>();
+    const size_t T=tokens.size(), H=2048, D=4*H;
+    ASSERT_GE(T, 10u);
+    ASSERT_LE(T, 64u);
+    const NgramHash hash{data.at("mult").get<std::array<int64_t,3>>(),
+        data.at("sizes").get<std::array<int64_t,16>>(),
+        data.at("head_offsets").get<std::array<int64_t,16>>()};
+    std::vector<NgramPart> parts;
+    for (const auto& t : data.at("parts"))
+        parts.push_back({data.at("path").get<std::string>(), t.at(0).get<uint64_t>(),
+                         t.at(1).get<uint64_t>(), 128});
+    ASSERT_EQ(parts.size(), 128u);
+    NgramReader reader;
+    NgramHistory previous;
+    std::vector<uint8_t> bytes(T*H);
+    for (size_t t = 0; t < T; ++t) {
+        const auto rows = hash.rows(tokens[t], previous);
+        ASSERT_EQ(rows, (data.at("hashes").at(t).get<std::array<uint64_t,16>>())) << t;
+        reader.gather(parts, rows, std::span<uint8_t>(bytes).subspan(t*H,H));
+        previous.append(std::span<const uint32_t>(tokens).subspan(t,1));
+    }
+    CudaVector<uint8_t> rows(T*H);
+    CudaVector<float> x(T*D), history(9*D), next(9*D), embedding(T*H), key(T*D), value(T*H),
+                      query(T*D), gated(T*D), normalized(T*D), y(T*D);
+    CudaVector<Bf16> kp(D*H), vp(H*H), nk(D), nq(D), nc(D), conv(D*4);
+    CudaVector<int> invalid(1);
+    rows.upload(bytes);
+    x.upload(engine_test::load_golden_bin(data.at("x").get<std::string>(), T*D));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "key_proj", kp));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "value_proj", vp));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "norm_key", nk));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "norm_query", nq));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "norm_conv", nc));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "conv1d", conv));
+    const Ple op{int(T),data.at("scale").get<float>(),{rows,T*H},{x,T*D},{history,9*D},
+        {kp,D*H},{vp,H*H},{nk,D},{nq,D},{nc,D},{conv,D*4},{embedding,T*H},{key,T*D},
+        {value,T*H},{query,T*D},{gated,T*D},{normalized,T*D},{y,T*D},{next,9*D},{invalid,1}};
+    ASSERT_EQ(launch_ple(op, nullptr), cudaSuccess);
+    std::vector<int> status;
+    invalid.download(status);
+    ASSERT_EQ(status.at(0), 0);
+    std::vector<float> decoded;
+    embedding.download(decoded);
+    ASSERT_EQ(decoded, engine_test::load_golden_bin(data.at("embedding").get<std::string>(), T*H));
+    std::cout << "Exact hashes=" << T*16 << " embedding values=" << T*H << "\n";
+    check_device(key, data, "key");
+    check_device(value, data, "value");
+    check_device(query, data, "query");
+    check_device(gated, data, "gated");
+    check_device(normalized, data, "normalized");
+    check_device(y, data, "y");
+    check_device(next, data, "next_history");
+
+    // Fill the complete dilation window, then continue with the committed
+    // history. Only the normalized convolution rows carry across the split.
+    std::vector<float> full_y, full_history;
+    y.download(full_y);
+    next.download(full_history);
+    CudaVector<float> split_y(T*D), carried(9*D);
+    constexpr size_t split = 9;
+    for (size_t start : {size_t(0), split}) {
+        const size_t n = start ? T-split : split;
+        Ple chunk = op;
+        chunk.tokens = int(n);
+        chunk.rows = {rows.d_ptr+start*H,n*H};
+        chunk.x = {x.d_ptr+start*D,n*D};
+        chunk.y = {split_y.d_ptr+start*D,n*D};
+        chunk.embedding.count = chunk.value.count = n*H;
+        chunk.key.count = chunk.query.count = chunk.gated.count = chunk.normalized.count = n*D;
+        chunk.history.data = start ? carried.d_ptr : history.d_ptr;
+        chunk.next_history.data = start ? history.d_ptr : carried.d_ptr;
+        ASSERT_EQ(launch_ple(chunk, nullptr), cudaSuccess);
+        invalid.download(status);
+        ASSERT_EQ(status.at(0), 0);
+        if (!start) {
+            carried.download(decoded);
+            ASSERT_TRUE(std::any_of(decoded.begin(), decoded.end(), [](float v) { return v != 0; }));
+        }
+    }
+    split_y.download(decoded);
+    ASSERT_EQ(std::memcmp(full_y.data(), decoded.data(), T*D*sizeof(float)), 0);
+    history.download(decoded);
+    ASSERT_EQ(std::memcmp(full_history.data(), decoded.data(), 9*D*sizeof(float)), 0);
+    std::cout << "Byte-exact PLE outputs and history across split=" << split << "\n";
+}
+
+
+TEST(Q4Stage, Indexer) {
+    const auto plan = env_or("BLACKWELL_Q4_STAGE", "");
+    if (plan.empty()) GTEST_SKIP() << "Use q4_semantics.py";
+    const Probe data = Probe::parse(std::ifstream(plan));
+    constexpr int C=2055, G=C/4;
+    const auto probes = data.at("probes").get<std::vector<int>>();
+    ASSERT_EQ(probes.size(), 12u);
+    ASSERT_EQ(probes.back(), C);
+    const auto expected = engine_test::load_golden_i32(data.at("expected").get<std::string>());
+    ASSERT_EQ(expected.size(), probes.size()*2051);
+    auto load = [&](const char* name, size_t count) {
+        return engine_test::load_golden_bin(data.at(name).get<std::string>(), count);
+    };
+    const auto host = load("projected", C*640);
+    CudaVector<float> projected(C*640), queries(C*512), keys(G*128), tail(3*128), scores(C*G);
+    CudaVector<int> ids(C*2051);
+    CudaVector<Bf16> qnorm(128), knorm(128);
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "q_layernorm", qnorm));
+    ASSERT_NO_FATAL_FAILURE(upload_weight(data, "k_layernorm", knorm));
+    projected.upload(host);
+    CudaVector<float> qa(probes.size()*4096), ka(C*512), va(C*512), output(probes.size()*4096);
+    qa.upload(load("qa", qa.num_elements));
+    ka.upload(load("ka", ka.num_elements));
+    va.upload(load("va", va.num_elements));
+    const auto cpu_scores = load("scores", probes.size()*G);
+    int matched = 0, compared = 0;
+    std::vector<float> visible;
+    int start = 0;
+    for (size_t i = 0; i < probes.size(); ++i) {
+        const int end = probes[i];
+        SCOPED_TRACE(end);
+        ASSERT_GT(end, start);
+        ASSERT_LE(end, C);
+        const size_t n = end-start;
+        const Indexer op{start,int(n),C,{projected.d_ptr+start*640,n*640},{qnorm,128},{knorm,128},
+            {queries.d_ptr+start*512,n*512},{keys,G*128},{tail,3*128},
+            {scores.d_ptr+start*G,n*G},{ids.d_ptr+start*2051,n*2051}};
+        ASSERT_EQ(launch_indexer(op, nullptr), cudaSuccess);
+        const int pos = end-1;
+        const SelectedAttention attn{pos,1,C,{qa.d_ptr+i*4096,4096},{ka,C*512},{va,C*512},
+            {ids.d_ptr+pos*2051,2051},{output.d_ptr+i*4096,4096}};
+        ASSERT_EQ(launch_selected_attention(attn, nullptr), cudaSuccess);
+        std::vector<float> raw;
+        tail.download(raw);
+        for (int j = 0; j < end%4; ++j)
+            ASSERT_TRUE(std::equal(raw.begin()+j*128, raw.begin()+(j+1)*128,
+                                   host.begin()+(end/4*4+j)*640+512));
+        std::array<float,G> row;
+        std::array<int,2051> selected;
+        ASSERT_EQ(cudaMemcpy(row.data(), scores.d_ptr+pos*G, sizeof(row), cudaMemcpyDeviceToHost), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(selected.data(), ids.d_ptr+pos*2051, sizeof(selected), cudaMemcpyDeviceToHost), cudaSuccess);
+        std::vector<int> order;
+        for (int g = 0; g < G; ++g) {
+            if (g < end/4) {
+                ASSERT_TRUE(std::isfinite(row[g]));
+                order.push_back(g);
+                visible.push_back(row[g]);
+            } else {
+                ASSERT_TRUE(std::isinf(row[g]) && row[g] < 0);
+                visible.push_back(0);
+            }
+        }
+        // Verify rank including ties against the device scores, then the
+        // physical selection mask independently against the CPU oracle.
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return row[a] > row[b]; });
+        for (int j = 0; j < 2048; ++j)
+            ASSERT_EQ(selected[j], j/4 < end/4 ? 4*order[j/4]+j%4 : -1);
+        for (int j = 0; j < 3; ++j)
+            ASSERT_EQ(selected[2048+j], j < end%4 ? end/4*4+j : -1);
+        const auto first = expected.begin()+i*2051;
+        std::vector<int> reference(first, first+2051);
+        // A rank inversion requires overlapping score error intervals.
+        // Track the lowest preceding CPU score to catch non-adjacent inversions.
+        const float* cpu = cpu_scores.data()+i*G;
+        const double bound = 2e-5 * *std::max_element(cpu, cpu+G) + 1e-6;
+        double lowest = (std::numeric_limits<double>::max)();
+        for (int j = 0; j < (std::min)(512, end/4); ++j) {
+            const int g = selected[4*j]/4;
+            ++compared;
+            matched += selected[4*j] == reference[4*j];
+            ASSERT_LT(std::abs(double(row[g])-cpu[g]), bound);
+            ASSERT_LT(cpu[g]-lowest, 2*bound) << "CPU rank inversion at group " << g;
+            lowest = (std::min)(lowest, double(cpu[g]));
+        }
+        std::sort(reference.begin(), reference.end());
+        std::sort(selected.begin(), selected.end());
+        ASSERT_TRUE(std::equal(reference.begin(), reference.end(), selected.begin()));
+        start = end;
+    }
+    std::cout << "CPU/GPU group ranks equal=" << matched << "/" << compared << "\n";
+    std::cout << "Exact selection sets, stable ordering and raw tails at " << probes.size() << " probes\n";
+    check_device(queries, data, "queries");
+    check_device(keys, data, "keys");
+    check_stage(visible, data, "scores");
+    check_device(output, data, "attended");
+}
+
 } // namespace
 #endif

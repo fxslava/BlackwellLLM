@@ -1,0 +1,280 @@
+"""Independent, offline Q4 operator oracles. No model initialization or remote code.
+
+See Transformers modeling_qwen4_moe.py (SHA256
+9ff17dd92320b081b148e2352faa71d75ced1ae7f091bd5929bbba84869bc947)
+and NVIDIA ModelOpt nvfp4_tensor.py (SHA256
+471ccaba79b27b9df0dc52b65a98430657d4e69e9cec7487470ff80edd4f846c).
+"""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+import ml_dtypes as ml
+import numpy as np
+
+from check_q4_stage import GOLDEN, L0, checkpoint, quantize, manifest, ple, read_at, run_case
+from q4_layout import PINS, digest, validate_header, REV, require, verified
+
+SEED = 417
+
+
+def tensor(file, origin, header, key, shape, dtype="BF16"):
+    t = header[key]
+    require((t["dtype"], t["shape"]) == (dtype, shape), key)
+    lo, hi = t["data_offsets"]
+    kind = {"BF16": ml.bfloat16, "I64": "<i8", "F32": "<f4"}[dtype]
+    data = np.frombuffer(read_at(file, origin + lo, hi - lo), kind).reshape(shape)
+    require(np.isfinite(data).all(), key)
+    return data.astype("f") if dtype == "BF16" else data
+
+
+def norm(x, weight):
+    return x / np.sqrt(np.mean(x*x, axis=-1, keepdims=True) + 1e-6) * (1 + weight)
+
+
+def sigmoid(x):
+    with np.errstate(over='ignore'):  # sigmoid saturates to zero
+        return 1 / (1 + np.exp(-x))
+
+
+def hyper(file, origin, header, rng):
+    # Qwen4MoeTextGatedResidual and the decoder's post-block injection.
+    x = rng.uniform(-1, 1, (2, 4, 2048)).astype("f")
+    block = rng.uniform(-1, 1, (2, 2048)).astype("f")
+    def compute(file, origin, header, prefix, collapse=False):
+        offsets = {}
+
+        def weight(name, shape):
+            key = prefix + name + ".weight"
+            offsets[name] = origin + header[key]["data_offsets"][0]
+            return tensor(file, origin, header, key, shape)
+
+        z = norm(x, weight("hc_norm", [8192]).reshape(4, 2048)).reshape(2, 8192)
+        d = z @ weight("input_mix_weight_down", [256, 8192]).T / 4
+        low = d * sigmoid(d)
+        high = low @ weight("input_mix_weight_up", [8192, 256]).T
+        mixed = (sigmoid(high) * z).reshape(x.shape).mean(axis=1)
+        plan = dict(weights=file.name, offsets=offsets, x=x, z=z, low=low, high=high, mixed=mixed)
+        if not collapse:
+            inject = 2 * sigmoid(z @ weight("block_inject_weight", [4, 8192]).T / 4)
+            plan.update(block=block, inject=inject, joined=x + inject[:, :, None] * block[:, None, :])
+        print(prefix, "T=2 H=2048 S=4", offsets, flush=True)
+        return plan
+
+    for branch in ("attn", "mlp"):
+        yield compute(file, origin, header, L0 + branch + "_hyper_connection.")
+    state, root = manifest()
+    name = "model-00004-of-00004.safetensors"
+    pin = PINS["files"][name]
+    require(state["files"][name]["sha256"] == pin["etag"] and (root/name).stat().st_size == pin["bytes"],
+            "Missing final HC weights")
+    info = PINS["files"]["model.safetensors.index.json"]
+    index = json.loads(verified(root/"model.safetensors.index.json", info["bytes"], info["sha256"]))["weight_map"]
+    with (root/name).open("rb") as f:
+        raw = f.read(pin["read"])
+        require(digest(raw) == pin["sha256"], "Unexpected final shard header")
+        start, h = validate_header(name, raw, pin["bytes"], index)
+        yield compute(f, start, h, "model.language_model.hyper_connection_mixer.", collapse=True)
+
+
+def activation(file, origin, header, rng):
+    # NVFP4QTensor.quantize portable path, using the calibrated scalar.
+    for proj, k in (("down", 512), ("gate", 2048), ("up", 2048)):
+        prefix = L0 + "mlp.experts.253." + proj + "_proj."
+        g = tensor(file, origin, header, prefix + "input_scale", [], "F32")[()]
+        require(g > 0, prefix)
+        x = rng.uniform(-1, 1, (3, k // 16, 16)).astype("f")
+        x[0, 0] = -0.
+        x[0, 1] *= 1e-6
+        x[0, 2] *= 128
+        local, packed, restored = quantize(x, g)
+        print(prefix, "M=3 K=", k, "global=", g, flush=True)
+        yield dict(x=x.ravel().tolist(), k=k, scale=float(g), local=local.view("u1").ravel().tolist(),
+                   packed=packed.ravel().tolist(), restored=restored.ravel().tolist())
+
+
+def ngram(file, origin, header, rng):
+    from tokenizers import Tokenizer
+    state, root = manifest()
+    name = "tokenizer-compat/tokenizer.json"
+    meta = state["files"][name]
+    tokenizer = Tokenizer.from_str(verified(root/name, meta["bytes"], meta["sha256"]).decode())
+    eos = 248044
+    ids = tokenizer.encode("Qwen4, привет!\n你好").ids + [eos] + tokenizer.encode("after EOS").ids
+    prefix = "model.language_model.layers.1.ple.ple_embedding."
+
+    def parameters(key, size):
+        return tensor(file, origin, header, prefix + key, [size], "I64")
+
+    mult = parameters("layer_multipliers", 3)
+    sizes = parameters("ngram_heads_vocab_sizes", 16)
+    offsets = parameters("ngram_heads_offsets", 16)
+    require(np.array_equal(offsets, np.cumsum(sizes) - sizes) and sizes.sum() <= 128*1250028, prefix)
+    # Qwen4MoeTextNGramEmbedding. Pad to previous EOS for each missing predecessor.
+    history = [eos, eos]
+    hashes = []
+    for token in ids:
+        a, b, c = mult * [token, *history]
+        hashes.append((np.repeat([a ^ b, a ^ b ^ c], 8) % sizes + offsets).tolist())
+        history = [eos, eos] if token == eos else [token, history[0]]
+    plan = ple(*checkpoint("Ple", False))
+    del plan["rows"]
+    with Path(plan["path"]).open("rb") as table:
+        values = bytearray()
+        for row in np.ravel(hashes):
+            part, pos = divmod(int(row), 1250028)
+            values.extend(read_at(table, plan["parts"][part][0] + pos * 128, 128))
+    emb = np.frombuffer(values, ml.float8_e4m3fn).astype("f") * np.float32(plan["scale"])
+    require(np.isfinite(emb).all(), "PLE embedding")
+    print(prefix, "tokens", ids, "heads=16 width=128", flush=True)
+    # Trained key/value projections, per-stream gate, and width-4 depthwise
+    # causal convolution with dilation 3, including the last nine state rows.
+    weight_offsets = {}
+    def weight(name, shape):
+        key = "model.language_model.layers.1.ple." + name + ".weight"
+        weight_offsets[name] = origin + header[key]["data_offsets"][0]
+        return tensor(file, origin, header, key, shape)
+
+    def normalize(x, name):
+        return norm(x.reshape(-1, 4, 2048), weight(name, [8192]).reshape(4, 2048))
+
+    emb = emb.reshape(-1, 2048)
+    x = rng.uniform(-1, 1, (len(ids), 4, 2048)).astype("f")
+    key = normalize(emb @ weight("key_proj", [8192, 2048]).T, "norm_key")
+    value = emb @ weight("value_proj", [2048, 2048]).T
+    query = normalize(x, "norm_query")
+    dot = (key * query).sum(axis=-1, keepdims=True) / np.float32(np.sqrt(2048))
+    gate = sigmoid(np.sign(dot) * np.sqrt(np.maximum(abs(dot), 1e-6)))
+    gated = gate * value[:, None]
+    normalized = normalize(gated, "norm_conv")
+    padded = np.pad(normalized, ((9, 0), (0, 0), (0, 0)))
+    taps = weight("conv1d", [8192, 1, 4]).reshape(4, 2048, 4)
+    conv = sum(padded[i:i+len(ids)] * taps[..., i//3] for i in range(0, 10, 3))
+    y = x + (gated + conv * sigmoid(conv))
+    yield dict(plan, ids=ids, mult=mult.tolist(), sizes=sizes.tolist(), head_offsets=offsets.tolist(),
+               hashes=hashes, embedding=emb, weights=file.name, offsets=weight_offsets,
+               x=x, key=key, value=value, query=query, gated=gated, normalized=normalized,
+               y=y, next_history=padded[-9:])
+
+
+def rotate(x, positions):
+    freq = 1 / np.float_power(1e7, np.arange(32) / 32).astype("f")
+    angles = positions.astype("f")[:, None, None] * freq
+    a, b = x[..., :32], x[..., 32:64]
+    c, s = np.cos(angles), np.sin(angles)
+    return np.concatenate([a*c - b*s, b*c + a*s, x[..., 64:]], axis=-1)
+
+
+def indexer(file, origin, header, rng):
+    # Qwen4MoeTextQSAIndexer, single unpadded sequence. Probe the transition
+    # to 513 complete groups without materializing a quadratic attention mask.
+    prefix = "model.language_model.layers.3.self_attn.indexer."
+    projection = tensor(file, origin, header, prefix + "index_qk_proj.weight", [640, 2048])
+    qw = tensor(file, origin, header, prefix + "q_layernorm.weight", [128])
+    kw = tensor(file, origin, header, prefix + "k_layernorm.weight", [128])
+    x = rng.uniform(-1, 1, (2055, 2048)).astype("f")
+    projected = (x @ projection.T).reshape(-1, 5, 128)
+    q = rotate(norm(projected[:, :4], qw), np.arange(len(x)))
+    raw = projected[:, 4]
+
+    def compress(keys, start):
+        means = keys.reshape(-1, 4, 128).mean(axis=1)
+        return rotate(norm(means, kw)[:, None], np.arange(start, start + len(keys), 4))[:, 0]
+
+    def select(keys, end):
+        scores = np.maximum(q[end-1] @ keys.T, 0).sum(axis=0) / np.float32(np.sqrt(128))
+        groups = np.argsort(-scores, kind="stable")[:512]
+        indices = np.full(2051, -1, dtype=np.int32)
+        indices[:4*len(groups)] = (4*groups[:, None] + np.arange(4)).ravel()
+        indices[2048:2048+end%4] = np.arange(4*(end//4), end)
+        valid = indices[indices >= 0]
+        require(len(np.unique(valid)) == min(end//4, 512)*4 + end%4 and (valid < end).all(), "Causality")
+        return indices
+
+    # Compare cached ragged chunks (tail carried over) against fresh prefixes.
+    cached, tail = raw[:0], raw[:0]
+    start = 0
+    probes = [3, 4, 5, *range(2047, 2056)]
+    expected = []
+    for end in probes:
+        window = np.concatenate((tail, raw[start:end]))
+        count = len(window)//4*4
+        cached = np.concatenate((cached, compress(window[:count], 4*len(cached))))
+        tail = window[count:]
+        fresh = compress(raw[:end//4*4], 0)
+        np.testing.assert_array_equal(tail, raw[end//4*4:end])
+        np.testing.assert_array_equal(cached, fresh)
+        np.testing.assert_array_equal(select(cached, end), select(fresh, end))
+        expected.append(select(fresh, end))
+        start = end
+    print(prefix, "T=2055 H=2048 FP32 ragged vs fresh exact keys, tails, selections at lengths", probes)
+
+
+    # Qwen4MoeTextAttention before the output gate. Compute only probe
+    # queries against all physical KV rows, selecting the CPU causal mask.
+    attention = prefix.removesuffix("indexer.")
+    def weight(name, shape):
+        return tensor(file, origin, header, attention + name + ".weight", shape)
+
+    positions = np.array(probes) - 1
+    qa = (x[positions] @ weight("q_proj", [8192, 2048]).T).reshape(-1, 16, 512)[..., :256]
+    qa = rotate(norm(qa, weight("q_norm", [256])), positions)
+    ka = (x @ weight("k_proj", [512, 2048]).T).reshape(-1, 2, 256)
+    ka = rotate(norm(ka, weight("k_norm", [256])), np.arange(len(x)))
+    va = (x @ weight("v_proj", [512, 2048]).T).reshape(-1, 2, 256)
+    attended = np.empty_like(qa)
+    for t, ids in enumerate(expected):
+        rows = np.sort(ids[ids >= 0])
+        for h in range(16):
+            logits = ka[rows, h//8] @ qa[t, h] / 16
+            probs = np.exp(logits - logits.max())
+            attended[t, h] = (probs / probs.sum()) @ va[rows, h//8]
+    scores = np.maximum(q[positions] @ cached.T, 0).sum(axis=1) / np.float32(np.sqrt(128))
+    scores[np.arange(len(cached)) >= (positions[:, None] + 1)//4] = 0
+    offsets = {n: origin + header[prefix + n + ".weight"]["data_offsets"][0]
+               for n in ("q_layernorm", "k_layernorm")}
+    yield dict(weights=file.name, offsets=offsets, projected=projected, queries=q, keys=cached,
+               probes=probes, expected=np.stack(expected), scores=scores, qa=qa, ka=ka, va=va,
+               attended=attended)
+
+
+def revision(root):
+    return subprocess.check_output(["git", "describe", "--always", "--dirty", "--abbrev=40"],
+                                   cwd=root, text=True).strip()
+
+
+MODES = {"Hyper": hyper, "Activation": activation, "Ngram": ngram, "Indexer": indexer}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=MODES, required=True)
+    parser.add_argument("--exe", type=Path, help="Omit only for CPU reference inspection")
+    args = parser.parse_args()
+    print("engine", revision(GOLDEN.parent / "BlackwellLLM-MoE"), "golden", revision(GOLDEN),
+          "model", REV, "seed", SEED, "mode", args.mode, "CPU FP32", "GPU parity" if args.exe else "oracle only",
+          "exact codes/IDs/decoded values, selection sets and GPU stable order, relative L2 <1e-5, max <2e-5*peak+1e-6", flush=True)
+    _, path, origin, header = checkpoint("Layer0", False)
+    with path.open("rb") as file:
+        for plan in MODES[args.mode](file, origin, header, np.random.default_rng(SEED)):
+            arrays = [v for v in plan.values() if isinstance(v, np.ndarray)]
+            require(sum(v.nbytes for v in arrays) <= 64 << 20 and
+                    all(v.dtype in ("float32", "int32") and np.isfinite(v).all() for v in arrays),
+                    "Invalid reference arrays")
+            if args.exe:
+                base = GOLDEN / "dumps/qwen4/stage"
+                base.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=base) as tmp:
+                    for key, value in plan.items():
+                        if isinstance(value, np.ndarray):
+                            plan[key] = str(Path(tmp) / (key + ".bin"))
+                            value.tofile(plan[key])
+                    run_case(args.mode, plan, args.exe)
+            else:
+                print("Reference arrays", {k: v.shape for k, v in plan.items() if isinstance(v, np.ndarray)})
+
+
+if __name__ == "__main__":
+    main()

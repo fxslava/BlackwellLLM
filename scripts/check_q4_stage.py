@@ -67,6 +67,35 @@ def read_at(f, start, size):
     return data
 
 
+def quantize(x, g):
+    scale = np.max(abs(x), axis=-1) / (np.float32(6) * g)
+    scale[scale == 0] = 1
+    local = scale.clip(2**-9, 448).astype(ml_dtypes.float8_e4m3fn)
+    factor = local.astype("f") * g
+    raw = x * np.reciprocal(factor)[..., None]
+    quant = raw.clip(-6, 6).astype(ml_dtypes.float4_e2m1fn)
+    codes = quant.view("u1")
+    packed = codes[..., ::2] | (codes[..., 1::2] << 4)
+    restored = quant.astype("f") * factor[..., None]
+    return local, packed, restored
+
+
+def expert_chain(x, blobs):
+    """Single routed row, FP32 portable activation casts, FP64 dots."""
+    g = np.frombuffer(blobs["scalars"], "<f4").reshape(3, 2)[:, 0]
+    weights = [np.frombuffer(w, "<f4").reshape(-1, k)
+               for k, w in zip((512, 2048, 2048), decode(blobs), strict=True)]
+
+    def project(p, v):
+        _, _, restored = quantize(v.reshape(-1, 16), g[p])
+        return (weights[p].astype("d") @ restored.ravel().astype("d")).astype("f")
+
+    gate = project(1, x)
+    up = project(2, x)
+    product = (gate / (1 + np.exp(-gate))) * up
+    return [project(0, product).tolist(), gate.tolist(), up.tolist()]
+
+
 def layer0(index, path, origin, h):
     runs = list(selections(index, {path.name: (origin, h)}, [(0, i) for i in range(256)]))
     require(len(runs) == 768 and sum(k.startswith(L0) for k in h) == 3094, "Layer coverage")
@@ -121,11 +150,18 @@ def layer0(index, path, origin, h):
         # oracle sees raw file bytes, independent of cache packing and CUDA.
         plan["matmul"] = []
         trace = os.environ.get("BLACKWELL_Q4_TRACE") == "1"
-        for expert in (ranks if trace else ranks[:1]):
+        chain = os.environ.get("BLACKWELL_Q4_CHAIN") == "1"
+        require(not (trace and chain), "Select isolated or connected replay separately")
+        if chain:
+            plan["chain"] = []
+        for expert in (ranks if trace or chain else ranks[:1]):
             first = 3 * int(expert)
             blobs = {Path(tag).stem.split("-")[-1]: read_at(f, offset, length)
                      for tag, _, offset, length in runs[first:first+3]}
-            plan["matmul"].extend(dots(x, blobs))
+            if trace or expert == ranks[0]:
+                plan["matmul"].extend(dots(x, blobs))
+            if chain:
+                plan["chain"].extend(expert_chain(x[:2048], blobs))
     print("Layer 0 router IDs", plan["ids"], "and 256 complete records")
     return plan
 

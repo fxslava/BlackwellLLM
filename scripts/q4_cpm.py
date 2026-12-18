@@ -5,7 +5,7 @@ import sqlite3
 from statistics import median
 
 
-def route(db, start, end, cold):
+def route(db, start, end, cold, chain=False, reuse=False):
     # The single slot waits on last_use before download. Both transfers
     # drain before the next consumer. Hot mode uses only the default stream.
     jobs = {}
@@ -15,21 +15,23 @@ def route(db, start, end, cold):
                 f"SELECT start,end,correlationId,{field} FROM CUPTI_ACTIVITY_KIND_{table} {join} "
                 "WHERE start BETWEEN ? AND ?", (start, end)):
             if table == "MEMCPY":
-                name = {1769504: "swap", 96: "status"}[name]
+                name = {1769504: "swap", 96: "status", 4: "flag", 8: "flag"}[name]
             if cid in jobs:
                 raise ValueError("ambiguous correlation")
             jobs[cid] = a, b, name
     counts = Counter(j[2] for j in jobs.values())
-    if (counts["swap"] != 16 * cold or counts["status"] != 1 or counts["reset"] != 24
-            or counts["check_scales"] != 24 or counts["gemm"] != 24
-            or sum(counts.values()) != 73 + 16 * cold):
+    expected = Counter(status=1, reset=24, check_scales=24, gemm=24, swap=16*cold)
+    if chain:
+        n = 9 if reuse else 24
+        expected.update(quantize=n, reset=n, swiglu_kernel=8, flag=17 if reuse else 40)
+    if counts != expected:
         raise ValueError(f"unexpected route: {counts}")
     calls = db.execute("SELECT start,end,correlationId,value FROM CUPTI_ACTIVITY_KIND_RUNTIME "
                        "JOIN StringIds ON nameId=id WHERE start BETWEEN ? AND ? ORDER BY start",
                        (start, end)).fetchall()
     totals = Counter()
     # Host and GPU clocks for observed work and counterfactual masks.
-    masks = ("full", "no_swap", "no_dot", "no_issue", "no_gap", "no_scale")
+    masks = ("full", "no_swap", "no_dot", "no_issue", "no_gap", "no_scale", "no_quant", "no_swiglu")
     host = dict.fromkeys(masks, start)
     gpu = host.copy()
     prev = start
@@ -66,6 +68,8 @@ def route(db, start, end, cold):
                 host[m] += a - prev
             if job:
                 masked = ((m == "no_dot" and kind == "gemm") or
+                          (m == "no_quant" and kind == "quantize") or
+                          (m == "no_swiglu" and kind == "swiglu_kernel") or
                           (m == "no_scale" and kind in ("reset", "check_scales")))
                 gpu[m] = (max(host[m], gpu[m]) + (0 if m == "no_gap" else gap)
                           + (0 if masked else y - x))
@@ -83,9 +87,12 @@ def route(db, start, end, cold):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace")
-    with sqlite3.connect(parser.parse_args().trace) as db:
-        for mode in ("q4-cold", "q4-hot"):
-            rows = [route(db, a, b, mode == "q4-cold") for a, b in db.execute(
+    parser.add_argument("--chain", action="store_true", help="M=1 activation, gate/up, SwiGLU, down")
+    args = parser.parse_args()
+    with sqlite3.connect(args.trace) as db:
+        for mode in (("chain-cold", "chain-hot", "reuse-cold", "reuse-hot")
+                     if args.chain else ("q4-cold", "q4-hot")):
+            rows = [route(db, a, b, mode.endswith("cold"), args.chain, mode.startswith("reuse")) for a, b in db.execute(
                 "SELECT start,end FROM NVTX_EVENTS WHERE text=?", (mode,))]
             if len(rows) != 7:
                 raise ValueError("expected seven warmed routes per mode")
