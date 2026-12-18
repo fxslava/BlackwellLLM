@@ -49,6 +49,10 @@ without a manual CMake re-run.
 
 ## Weight-free checks and external parity
 
+For the Q4 draft wave use [q4-test-maintenance](../q4-test-maintenance/SKILL.md)
+and [golden-dumps](../golden-dumps/SKILL.md#q4-orchestration-only).
+Baseline pair `(a8be937, 658b5e5)`. Keep both opt-ins off after checking.
+
 Use `cmake --preset core-release` then build `validation_tests integration_tests`
 in `out/build/core-Release` with `--config Release`. Use `ctest --test-dir
 out/build/core-Release -C Release -L '^integration$'` for synthetic cases.

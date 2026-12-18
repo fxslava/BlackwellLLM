@@ -26,3 +26,34 @@ The first command inspects local dumps only. Require `RealGateAndTopK` and `Offl
 - Record revision, config/index hashes, precision, versions, tokens and ordered layer types. Publish `meta.json` last. Match engine recurrent `[H,Dk,Dv]` and convolution `[channels,K-1]` history, removing the oldest HF window column. Recheck layouts after library upgrades. FP8 scaled-MM hooks also require byte-count validation.
 - Keep BF16 weights and CPU FP32 activations, routing and accumulation. Compare exact expert IDs away from ties, scores, routed/shared contributions, hidden rows, recurrent state, convolution and KV. Test sequential, reset, chunked prefill and forced decode with 16 and one effective slot. Compare against G's recorded thresholds. Trace the first mismatch before altering any tolerance.
 - For geometry changes update the generator, manifest contract, docs and reader together. Regenerate in G, compare both versions and record pass/skip counts. Never commit new binaries to the engine. A new family requires verified metadata, tensor layouts and independent reference semantics.
+
+## Q4 orchestration only
+
+Baseline pair `(a8be937, 658b5e5)`. The external `tests/integration/test_qwen36_moe.cpp` also hosts the gated `Synthetic/Q4Projection` cases. Extend the layer, first expert, count and M/N/K parameter table. Keep the arithmetic CPU decoder independent of the CUDA lookup table. Check the completion flag before each comparison. These bounded inputs allow exact equality. Do not extrapolate to ModelOpt or set tolerances for real weights from this suite.
+
+Use PowerShell from the MoE tree with the populated offline cache. Serialize GPU runs. Preserve 1,536 MiB free. No network, downloads, benchmark or autotune loops, PTX tuning, real models or fixture generation during this orchestration pass. Never stage unrelated scripts. Record actual pairs, pass counts, and any local changes. Keep each text log below 1 MiB.
+
+```powershell
+$env:VCToolsVersion = '14.43.34808'
+$env:HF_HUB_OFFLINE = '1'
+$g = 'D:/Projects/BlackwellLLM-Golden'
+$b = 'out/build/core-Release'
+if (!(Test-Path "$b/CMakeCache.txt")) { throw 'Missing local dependency cache' }
+try {
+    cmake --preset core-release -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DFETCHCONTENT_UPDATES_DISCONNECTED=ON -DBLACKWELL_Q4_DRAFTS=ON "-DBLACKWELL_GOLDEN_DIR:PATH=$g"
+    if ($LASTEXITCODE) { throw 'Configure failed' }
+    cmake --build $b --config Release --target golden_tests --parallel 4
+    if ($LASTEXITCODE) { throw 'Build failed' }
+    "($(git rev-parse --short HEAD), $(git -C $g rev-parse --short HEAD))" > out/q4-golden.log
+    & "$b/tests/Release/golden_tests.exe" '--gtest_filter=Synthetic/Q4Projection.*' >> out/q4-golden.log
+    if ($LASTEXITCODE) { throw 'Projection failed' }
+    Get-Content out/q4-golden.log
+} finally {
+    cmake --preset core-release -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DFETCHCONTENT_UPDATES_DISCONNECTED=ON -DBLACKWELL_Q4_DRAFTS=OFF
+    if ($LASTEXITCODE) { throw 'Restore failed' }
+    cmake --build $b --config Release --target validation_tests integration_tests --parallel 4
+    if ($LASTEXITCODE) { throw 'Default build failed' }
+}
+```
+
+Require every parameter to pass (three at baseline), no skips. Verify Golden path empty and drafts off after restoration. Keep future approved draft fixture sets under G's ignored `dumps/qwen4/<slice>/`, at most 64 MiB total per slice including manifest. Reduce rows or expert count before generation if necessary. Require revision, metadata hashes, tensor byte ranges and scale axes, independent PLE/indexer and history evidence, Unicode and stop-token vectors before advancing real support.
