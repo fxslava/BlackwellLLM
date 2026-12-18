@@ -173,7 +173,7 @@ const IChatTemplate& ITokenizer::require_chat_template() const {
     const IChatTemplate* tmpl = chat_template();
     if (!tmpl)
         throw std::runtime_error(
-            "ITokenizer: checkpoint ships no chat_template in tokenizer_config.json; "
+            "ITokenizer: checkpoint has no supported embedded or standalone chat template; "
             "chat-style encoding is unavailable for this model");
     return *tmpl;
 }

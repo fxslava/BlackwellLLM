@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "blackwell/tokenizer.h"
+#include "tokenizer/qwen_chat.h"
 
 using blackwell::ChatMessage;
 using blackwell::ITokenizer;
@@ -229,5 +230,51 @@ TEST(TokenizerGoldenQwen, SpecialTokensResolvedFromConfigs) {
     EXPECT_EQ(ids.front(), tok->token_to_id("<|im_start|>"));
     EXPECT_EQ(ids.back(), tok->token_to_id("<|im_end|>"));
 }
+
+// CPU-only. IDs from local AutoTokenizer.apply_chat_template, Transformers
+// 5.8.1. Both checkpoints render identical text for these two modes.
+class QwenHybridChat : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(QwenHybridChat, UnicodeHistoryAndGenerationCues) {
+    const auto dir = env_or("BLACKWELL_MODELS_DIR", "F:/AI/models") + "/" + GetParam();
+    if (!has_tokenizer(dir) && !std::getenv("BLACKWELL_MODELS_DIR"))
+        GTEST_SKIP() << "Missing optional local tokenizer under " << dir;
+    const auto tokenizer = TokenizerFactory::create(dir);
+    ASSERT_NE(tokenizer->chat_template(), nullptr);
+    ASSERT_EQ(tokenizer->chat_template()->name(), "qwen_thinking");
+    EXPECT_TRUE(tokenizer->is_stop(248046));
+    EXPECT_TRUE(tokenizer->is_stop(248044));
+    EXPECT_FALSE(tokenizer->is_stop(248068));
+
+    std::vector<ChatMessage> turns = {
+        {"system", "  Help.  "}, {"user", "  Привет!  "},
+        {"assistant", "<think>\nhidden\n</think>\n\nHi!"}, {"user", "  你好?  "}
+    };
+    std::vector<int> expected = {
+        248045, 8678, 198, 12325, 13, 248046, 198, 248045, 846, 198, 51844, 26125,
+        7921, 0, 248046, 198, 248045, 74455, 198, 12675, 0, 248046, 198, 248045,
+        846, 198, 109266, 30, 248046, 198, 248045, 74455, 198, 248068, 198
+    };
+    EXPECT_EQ(tokenizer->apply_chat_template(turns, true), expected);
+    auto incremental = tokenizer->encode_chat_prelude(turns[0].content);
+    const auto append = [&](const std::vector<int>& ids) {
+        incremental.insert(incremental.end(), ids.begin(), ids.end());
+    };
+    for (size_t i = 1; i < turns.size(); ++i) append(tokenizer->encode_chat_message(turns[i]));
+    append(tokenizer->encode_generation_prompt());
+    EXPECT_EQ(incremental, expected);
+
+    expected.pop_back();
+    expected.insert(expected.end(), {271, 248069, 271});
+    const auto direct = blackwell::qwen_direct_chat().render_conversation(turns, true);
+    EXPECT_EQ(tokenizer->encode(direct, false), expected);
+    turns.pop_back();
+    EXPECT_EQ(tokenizer->chat_template()->render_conversation(turns, false),
+        "<|im_start|>system\nHelp.<|im_end|>\n<|im_start|>user\nПривет!<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nhidden\n</think>\n\nHi!<|im_end|>\n");
+}
+
+INSTANTIATE_TEST_SUITE_P(Local, QwenHybridChat,
+    ::testing::Values("Qwen3.5-9B-AWQ-4bit", "Qwen3.6-35B-A3B"));
 
 } // namespace

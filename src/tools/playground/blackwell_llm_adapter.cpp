@@ -12,6 +12,7 @@
 // it) for prefill_driver().set_tokenizer(). Pulls the paging substrate headers,
 // which is why this target needs the CUDA include directories.
 #include "engine_prefill_coordinator.h"
+#include "tokenizer/qwen_chat.h"
 
 namespace playground {
 namespace {
@@ -35,10 +36,7 @@ const char* canonical_role(const std::string& header) {
     return nullptr;  // not a recognised header line
 }
 
-struct Block {
-    std::string role;     // canonical chat role: system / user / assistant
-    std::string content;  // raw body, trailing blank lines trimmed
-};
+using Block = blackwell::ChatMessage;
 
 // Split a role-tagged transcript into blocks. A header is a line that is exactly
 // one of "[SYSTEM]" / "[USER]" / "[ASSISTANT]" / "[OBSERVATION]"; everything up
@@ -122,7 +120,11 @@ std::string render_llama3(const std::vector<Block>& blocks) {
 
 std::string BlackwellLLMAdapter::apply_chat_template(const std::string& role_transcript,
                                                      ChatTemplate tmpl) {
-    const std::vector<Block> blocks = parse_blocks(role_transcript);
+    auto blocks = parse_blocks(role_transcript);
+    if (tmpl == ChatTemplate::QwenDirect) {
+        if (!blocks.empty() && is_trailing_cue(blocks, blocks.size() - 1)) blocks.pop_back();
+        return blackwell::qwen_direct_chat().render_conversation(blocks, true);
+    }
     return tmpl == ChatTemplate::Llama3 ? render_llama3(blocks) : render_chatml(blocks);
 }
 
@@ -176,7 +178,9 @@ void BlackwellLLMAdapter::load_chat_config() {
 
     // Heuristic router: pick the formatting routine by the marker tokens the
     // template references. Llama-3's header tokens are unambiguous, so they win.
-    if (chat_template.find("<|start_header_id|>") != std::string::npos)
+    if (tokenizer_->chat_template() && tokenizer_->chat_template()->name() == "qwen_thinking")
+        template_kind_ = ChatTemplate::QwenDirect;
+    else if (chat_template.find("<|start_header_id|>") != std::string::npos)
         template_kind_ = ChatTemplate::Llama3;
     else if (chat_template.find("<|im_start|>") != std::string::npos)
         template_kind_ = ChatTemplate::ChatML;

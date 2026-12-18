@@ -358,6 +358,21 @@ std::unique_ptr<ITokenizer> TokenizerFactory::create(const std::string& model_di
 
     // BOS/EOS fallback for checkpoints whose names did not resolve: config.json ids.
     if (const auto cfg = load_json_if_present(dir / "config.json")) {
+        // Standalone Jinja is a fallback. Only read the supported Qwen text
+        // family and bound the read, since this is metadata, never executable code.
+        const auto type = cfg->find("model_type");
+        const auto path = dir / "chat_template.jinja";
+        if (chat_template_src.empty() && type != cfg->end() &&
+            (*type == "qwen3_5_moe" || *type == "qwen3_5") &&
+            std::filesystem::exists(path)) {
+            std::ifstream input(path, std::ios::binary | std::ios::ate);
+            const auto bytes = static_cast<std::streamoff>(input.tellg());
+            if (bytes <= 0 || bytes > 1024 * 1024)
+                throw std::runtime_error("TokenizerFactory: invalid template size in " + path.string());
+            chat_template_src.resize(static_cast<size_t>(bytes));
+            if (!input.seekg(0).read(chat_template_src.data(), bytes))
+                throw std::runtime_error("TokenizerFactory: failed to read " + path.string());
+        }
         if (data.special_tokens.bos < 0 && cfg->contains("bos_token_id") &&
             (*cfg)["bos_token_id"].is_number_integer())
             data.special_tokens.bos = (*cfg)["bos_token_id"].get<int>();
@@ -366,6 +381,13 @@ std::unique_ptr<ITokenizer> TokenizerFactory::create(const std::string& model_di
     }
 
     auto tmpl = ChatTemplateFactory::from_jinja_source(chat_template_src, bos_name);
+    // Some Qwen3.5 generation configs list only end-of-text. A completed
+    // assistant turn must also stop at the tokenizer's own EOS (im_end).
+    if (tmpl && tmpl->name() == "qwen_thinking") {
+        auto& ids = data.special_tokens.stop_ids;
+        const auto eos = data.special_tokens.eos;
+        if (eos >= 0 && std::find(ids.begin(), ids.end(), eos) == ids.end()) ids.push_back(eos);
+    }
 
     std::cout << "[Tokenizer] " << data.vocab.size() << " BPE tokens + "
               << data.added_tokens.size() << " added, " << data.merge_ranks.size()

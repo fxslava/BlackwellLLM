@@ -61,7 +61,7 @@ public:
     // Which native formatting routine a checkpoint maps to. Chosen at load time by
     // a lightweight heuristic over tokenizer_config.json's chat_template -- no
     // Jinja engine, no new dependencies.
-    enum class ChatTemplate { ChatML, Llama3 };
+    enum class ChatTemplate { ChatML, Llama3, QwenDirect };
 
     // Invoked once per freshly decoded token, with the *incremental* piece of
     // text (not the running total). Returning false is a cooperative "stop"

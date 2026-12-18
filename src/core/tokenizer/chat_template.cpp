@@ -5,7 +5,7 @@
 // extracts the family's variable parts (default system prompt, knowledge
 // cutoff, date default) from the template's string literals. Token ids never
 // appear here: templates render text, the tokenizer resolves ids.
-#include "blackwell/chat_template.h"
+#include "tokenizer/qwen_chat.h"
 
 #include <stdexcept>
 
@@ -59,6 +59,70 @@ public:
 
 private:
     std::string default_system_;
+};
+
+// Qwen3.5/3.6 textual turns. These checkpoints use a different assistant
+// history after the last user query and a generation cue that opens <think>.
+// No template code is evaluated and tools/vision are outside this adapter.
+class QwenChatTemplate final : public IChatTemplate {
+public:
+    explicit QwenChatTemplate(bool thinking) : thinking_(thinking) {}
+    std::string name() const override { return "qwen_thinking"; }
+    const std::string& default_system_prompt() const override { return empty_; }
+
+    std::string render_prelude(const std::string& prompt) const override {
+        return prompt.empty() ? "" : frame("system", trim_copy(prompt));
+    }
+
+    std::string render_generation_prompt() const override {
+        return thinking_ ? "<|im_start|>assistant\n<think>\n"
+                         : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    }
+
+    // Incremental history is normally followed by another user turn.
+    std::string render_message(const ChatMessage& msg) const override {
+        return turn(msg, false);
+    }
+
+    std::string conversation(const std::vector<ChatMessage>& messages, bool generate) const {
+        size_t last_user = messages.size();
+        for (size_t i = 0; i < messages.size(); ++i)
+            if (messages[i].role == "user") last_user = i;
+        if (last_user == messages.size())
+            throw std::invalid_argument("Qwen chat requires a user turn");
+        std::string text;
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const auto& msg = messages[i];
+            if (i == 0 && msg.role == "system") text += frame("system", trim_copy(msg.content));
+            else text += turn(msg, i > last_user);
+        }
+        if (generate) text += render_generation_prompt();
+        return text;
+    }
+
+private:
+    static std::string frame(const std::string& role, const std::string& text) {
+        return "<|im_start|>" + role + "\n" + text + "<|im_end|>\n";
+    }
+    static std::string turn(const ChatMessage& msg, bool keep_reasoning) {
+        auto text = trim_copy(msg.content);
+        if (msg.role == "user") return frame(msg.role, text);
+        if (msg.role != "assistant")
+            throw std::invalid_argument("Qwen text chat supports an initial system, user and assistant turns");
+        std::string reasoning;
+        const auto close = text.find("</think>");
+        if (close != std::string::npos) {
+            const auto open = text.rfind("<think>", close);
+            const size_t from = open == std::string::npos ? 0 : open + 7;
+            reasoning = trim_copy(text.substr(from, close - from));
+            text.erase(0, text.rfind("</think>") + 8);
+            text.erase(0, text.find_first_not_of('\n'));
+        }
+        if (keep_reasoning) text = "<think>\n" + reasoning + "\n</think>\n\n" + text;
+        return frame(msg.role, text);
+    }
+    bool thinking_;
+    const std::string empty_;
 };
 
 // ---- Llama-3 instruct header format -----------------------------------------
@@ -176,8 +240,15 @@ std::string extract_llama3_system_preamble(const std::string& src) {
 
 } // namespace
 
+const IChatTemplate& qwen_direct_chat() {
+    static const QwenChatTemplate direct(false);
+    return direct;
+}
+
 std::string IChatTemplate::render_conversation(const std::vector<ChatMessage>& messages,
                                                bool add_generation_prompt) const {
+    if (const auto* qwen = dynamic_cast<const QwenChatTemplate*>(this))
+        return qwen->conversation(messages, add_generation_prompt);
     size_t first = 0;
     std::string system_prompt = default_system_prompt();
     if (!messages.empty() && messages.front().role == "system") {
@@ -196,6 +267,13 @@ std::string IChatTemplate::render_conversation(const std::vector<ChatMessage>& m
 std::unique_ptr<IChatTemplate> ChatTemplateFactory::from_jinja_source(
     const std::string& jinja_source, const std::string& bos_token) {
     if (jinja_source.empty()) return nullptr;
+
+    if (jinja_source.find("<|im_start|>assistant\\n") != std::string::npos &&
+        jinja_source.find("ns.last_query_index") != std::string::npos &&
+        jinja_source.find("enable_thinking is false") != std::string::npos &&
+        jinja_source.find("<think>\\n\\n</think>\\n\\n") != std::string::npos &&
+        jinja_source.find("'<think>\\n'") != std::string::npos)
+        return std::make_unique<QwenChatTemplate>(true);
 
     if (jinja_source.find("<|im_start|>") != std::string::npos)
         return std::make_unique<ChatMLTemplate>(
