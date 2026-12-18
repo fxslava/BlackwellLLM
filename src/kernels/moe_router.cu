@@ -1,5 +1,6 @@
 #include "moe_router.cuh"
 #include <math_constants.h>
+#include <cstdint>
 
 namespace blackwell::moe {
 namespace {
@@ -92,6 +93,22 @@ cudaError_t launch_router_topk(const float* logits, int* expert_ids, float* scor
     if (!logits || !expert_ids || !scores || num_tokens <= 0 ||
         top_k <= 0 || top_k > num_experts || num_experts > kMaxRouterExperts)
         return cudaErrorInvalidValue;
+
+    // Three restricted buffers. Reject overlapping or wrapped half-open
+    // ranges before enqueue, including a partial overlap in a later row.
+    const uintptr_t start[] = {reinterpret_cast<uintptr_t>(logits),
+                               reinterpret_cast<uintptr_t>(expert_ids),
+                               reinterpret_cast<uintptr_t>(scores)};
+    static_assert(sizeof(uintptr_t) == 8 && sizeof(float) == sizeof(int));
+    const size_t row = size_t(num_tokens) * sizeof(float);
+    const size_t bytes[] = {row * num_experts, row * top_k, row * top_k};
+    for (int i = 0; i < 3; ++i) {
+        if (start[i] % alignof(float) || bytes[i] > UINTPTR_MAX - start[i])
+            return cudaErrorInvalidValue;
+        for (int j = 0; j < i; ++j)
+            if (start[i] < start[j] + bytes[j] && start[j] < start[i] + bytes[i])
+                return cudaErrorInvalidValue;
+    }
 
     if (num_experts <= 8 * kWarp)
         router_topk<8><<<num_tokens, kWarp, 0, stream>>>(

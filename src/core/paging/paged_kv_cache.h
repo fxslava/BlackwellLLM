@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstring>
 #include <vector>
-#include <stack>
 #include <limits>
 #include <unordered_map>
 #include <stdexcept>
@@ -48,19 +47,20 @@ struct AppendSlot { PageId page; int slot; };
 class PageAllocator {
 public:
     explicit PageAllocator(int total_pages) : m_pages(total_pages) {
-        for (PageId p = total_pages - 1; p >= 0; --p) m_free.push(p);
+        m_free.reserve(total_pages); // rollback must never allocate
+        for (PageId p = total_pages - 1; p >= 0; --p) m_free.push_back(p);
     }
     PageId allocate() {
         if (m_free.empty())
             throw std::runtime_error("PagedKVCache: out of physical pages (OOM)");
-        PageId p = m_free.top(); m_free.pop();
+        PageId p = m_free.back(); m_free.pop_back();
         m_pages[p].ref_count = 1;
         return p;
     }
     void incref(PageId p) { ++m_pages[p].ref_count; }
     // Returns true if the page was freed (ref hit zero).
     bool decref(PageId p) {
-        if (--m_pages[p].ref_count == 0) { m_free.push(p); return true; }
+        if (--m_pages[p].ref_count == 0) { m_free.push_back(p); return true; }
         return false;
     }
     int  ref_count(PageId p) const { return m_pages[p].ref_count; }
@@ -68,7 +68,7 @@ public:
 
 private:
     std::vector<PhysicalPage> m_pages;
-    std::stack<PageId>        m_free;
+    std::vector<PageId>        m_free;
 };
 
 // ---------------------------------------------------------------------------
@@ -153,7 +153,10 @@ public:
                 throw std::overflow_error("PagedKVCache: pool size overflow");
             return a * b;
         };
-        m_slab_elems = product(product(total_pages, num_kv_heads), product(PAGE_SIZE, head_dim));
+        const auto page = product(num_kv_heads, product(PAGE_SIZE, head_dim));
+        if (page > (std::numeric_limits<int>::max)() || m_resident > 65535)
+            throw std::invalid_argument("PagedKVCache: unsupported copy geometry");
+        m_slab_elems = product(total_pages, page);
         const size_t slab_bytes = product(m_slab_elems, sizeof(kv_t));
         const size_t device_slabs = size_t(m_resident) + (m_offloaded ? kNumSlots : 0);
         initialize(product(device_slabs, slab_bytes), product(max_blocks_per_seq, sizeof(int32_t)),
@@ -182,23 +185,33 @@ public:
         const int pos   = bt.length;
         const int block = pos / PAGE_SIZE;
         const int slot  = pos % PAGE_SIZE;
+        if (block >= m_max_blocks || pos == (std::numeric_limits<int>::max)())
+            throw std::length_error("PagedKVCache: block table full");
         if ((int)bt.pages.size() == block) {
-            bt.pages.push_back(m_alloc.allocate());          // fresh page, ref==1
+            bt.pages.push_back(kNullPage); // vector growth before acquiring a page
+            try {
+                bt.pages.back() = m_alloc.allocate();
+            } catch (...) {
+                bt.pages.pop_back();
+                throw;
+            }
         } else {
             PageId pid = bt.pages[block];
             if (m_alloc.ref_count(pid) > 1) {                // shared -> CoW
                 PageId np = m_alloc.allocate();
-                // Resident layers occupy the first m_resident device slabs in the
-                // SAME [layer][page] layout the kernel expects, so the device copy
-                // runs over exactly those layers. (m_resident == m_num_layers in
-                // the all-resident default -> identical to the original call.)
-                if (m_resident > 0)
-                    launch_cow_copy_page(m_d_k_pool, m_d_v_pool, pid, np,
-                                         m_resident, m_total_pages,
-                                         m_num_kv_heads, m_head_dim, stream);
-                // Offloaded layers live in the host mirror; duplicate the page there
-                // too so the forked child carries their full history when re-staged.
-                cow_copy_page_host(pid, np, stream);
+                try {
+                    // Drain any pending spill before submitting a device copy.
+                    cow_copy_page_host(pid, np, stream);
+                    if (m_resident > 0) {
+                        launch_cow_copy_page(m_d_k_pool, m_d_v_pool, pid, np,
+                                             m_resident, m_total_pages,
+                                             m_num_kv_heads, m_head_dim, stream);
+                        CUDA_CHECK_THROW(cudaGetLastError());
+                    }
+                } catch (...) {
+                    m_alloc.decref(np);
+                    throw;
+                }
                 m_alloc.decref(pid);
                 bt.pages[block] = np;
             }
@@ -209,13 +222,8 @@ public:
 
     // Branch: child shares all of parent's pages (ref++). O(num_blocks), no copy.
     SeqId fork(SeqId parent) {
-        SeqId child = create_sequence();
-        BlockTable& c = seq(child);
         const BlockTable& p = seq(parent);
-        c.pages = p.pages;
-        c.length = p.length;
-        for (PageId pg : c.pages) m_alloc.incref(pg);
-        return child;
+        return create_sequence_with_pages(p.pages, p.length);
     }
 
     // -- micro-rewind (Continuous Speculative Tracking) ----------------------
@@ -232,7 +240,7 @@ public:
         BlockTable& bt = seq(s);
         if (keep_tokens < 0) keep_tokens = 0;
         if (keep_tokens >= bt.length) return 0;
-        const int keep_blocks = (keep_tokens + PAGE_SIZE - 1) / PAGE_SIZE;
+        const int keep_blocks = keep_tokens / PAGE_SIZE + (keep_tokens % PAGE_SIZE != 0);
         int freed = 0;
         while ((int)bt.pages.size() > keep_blocks) {
             if (m_alloc.decref(bt.pages.back())) ++freed;
@@ -268,11 +276,16 @@ public:
     // owns its reference exactly as if it had been fork()ed. `length` must be
     // <= pages.size() * PAGE_SIZE; appends past it CoW shared pages as usual.
     SeqId create_sequence_with_pages(const std::vector<PageId>& pages, int length) {
+        if (pages.size() > size_t(m_max_blocks) || length < 0 ||
+            size_t(length) > pages.size() * PAGE_SIZE)
+            throw std::length_error("PagedKVCache: invalid prefix extent");
+        for (PageId p : pages)
+            if (p < 0 || p >= m_total_pages || m_alloc.ref_count(p) <= 0)
+                throw std::invalid_argument("PagedKVCache: invalid prefix page");
+        BlockTable copy{pages, length};
         SeqId id = create_sequence();
-        BlockTable& bt = seq(id);
-        bt.pages  = pages;
-        bt.length = length;
-        for (PageId p : bt.pages) m_alloc.incref(p);
+        seq(id) = std::move(copy);
+        for (PageId p : pages) m_alloc.incref(p);
         return id;
     }
 
@@ -323,6 +336,8 @@ public:
     // the next call (single reusable scratch buffer — fine for one active seq).
     const int32_t* device_block_table(SeqId s, cudaStream_t stream = 0) {
         const BlockTable& bt = seq(s);
+        if (bt.pages.size() > size_t(m_max_blocks))
+            throw std::length_error("PagedKVCache: oversized upload");
         CUDA_CHECK_THROW(cudaMemcpyAsync(m_d_block_scratch, bt.pages.data(),
                                    bt.pages.size() * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream));

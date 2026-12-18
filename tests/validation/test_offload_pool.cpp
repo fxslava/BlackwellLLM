@@ -220,3 +220,33 @@ TEST(Q4CpuPagedKV, ConstructorRollsBackAtEveryAllocationAndClear) {
     }
 }
 } // namespace
+
+TEST(Q4CudaPagedKV, CapacityAndExhaustionLeaveSequenceRetryable) {
+    using namespace blackwell::paging;
+    SequenceManager pools(2, 1, 16, 2, 1, 1);
+    const auto parent = pools.create_sequence();
+    const auto page = pools.reserve_append_slot(parent).page;
+    EXPECT_THROW(pools.create_sequence_with_pages({page,page}, 1), std::length_error);
+    EXPECT_THROW(pools.create_sequence_with_pages({page}, PAGE_SIZE+1), std::length_error);
+    EXPECT_THROW(pools.create_sequence_with_pages({-1}, 1), std::invalid_argument);
+    EXPECT_EQ(pools.page_ref_count(page), 1);
+    const auto child = pools.fork(parent);
+    const auto held = pools.allocate_raw_page();
+    EXPECT_THROW(pools.reserve_append_slot(child), std::runtime_error);
+    EXPECT_EQ(pools.page_ref_count(page), 2);
+    EXPECT_EQ(pools.length(child), 1);
+    const auto fresh = pools.create_sequence();
+    EXPECT_THROW(pools.reserve_append_slot(fresh), std::runtime_error);
+    EXPECT_EQ(pools.num_blocks(fresh), 0);
+    pools.release_page(held);
+    EXPECT_EQ(pools.reserve_append_slot(child).page, held);
+    for (int i = 2; i < PAGE_SIZE; ++i) pools.reserve_append_slot(child);
+    pools.destroy_sequence(parent);
+    EXPECT_THROW(pools.reserve_append_slot(child), std::length_error);
+    EXPECT_EQ(pools.length(child), PAGE_SIZE);
+    EXPECT_EQ(pools.free_pages(), 1);
+    EXPECT_NE(pools.device_block_table(child), nullptr);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    pools.destroy_sequence(child);
+    EXPECT_EQ(pools.free_pages(), 2);
+}
