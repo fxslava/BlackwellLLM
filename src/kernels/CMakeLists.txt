@@ -15,6 +15,7 @@ set(SOURCES
     full_attention.cu
     kv_evict.cu
     moe_router.cu
+    moe_experts.cu
     paged_flash_attention.cu
     rmsnorm.cu
     rope.cu

@@ -25,6 +25,7 @@ public:
     SafetensorsLoader(const std::string& index_path, const Selection& required);
 
     SafetensorsLoader(const SafetensorsLoader&) = delete;
+    SafetensorsLoader(SafetensorsLoader&&) noexcept = default;
     SafetensorsLoader& operator=(const SafetensorsLoader&) = delete;
 
     const TensorEntry& get_tensor(const std::string& name) const;

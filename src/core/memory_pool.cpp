@@ -261,7 +261,9 @@ void VRAMArena::allocate_weights_pool(const std::string& safetensors_path, const
     report_progress();  // 0% -- the HUD can show the bar immediately
 
     // 🎯 5. Создаем наш полиморфный загрузчик
-    auto io_loader = IWeightLoader::create();
+    // The MoE expert cache owns the pinned budget. Avoid another pair of
+    // DirectStorage staging arenas even temporarily during slice startup.
+    auto io_loader = m_config.moe.enabled() ? create_standard_loader() : IWeightLoader::create();
 
     uint8_t* d_base = reinterpret_cast<uint8_t*>(d_weights_arena);
 
@@ -270,7 +272,15 @@ void VRAMArena::allocate_weights_pool(const std::string& safetensors_path, const
         void* d_dest = d_base + vram_offset;
 
         // 🚀 ИДЕАЛЬНЫЙ LSP: Передаем путь к конкретному шарду и смещение
-        io_loader->load_to_vram(entry.file_path, entry.file_offset, entry.byte_size, d_dest);
+        if (m_config.moe.enabled()) {
+            // Bound pageable scratch even for the vocabulary embedding.
+            constexpr size_t chunk = 16u << 20;
+            for (size_t off = 0; off < entry.byte_size; off += chunk)
+                io_loader->load_to_vram(entry.file_path, entry.file_offset + off,
+                    std::min(chunk, entry.byte_size - off), d_base + vram_offset + off);
+        } else {
+            io_loader->load_to_vram(entry.file_path, entry.file_offset, entry.byte_size, d_dest);
+        }
 
         weight_pointers[name] = d_dest;
         progress_done += entry.byte_size;

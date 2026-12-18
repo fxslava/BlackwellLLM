@@ -23,6 +23,9 @@ set(CORE_SOURCES
     ops_dispatcher.cpp
     safetensors.cpp
     memory_pool.cpp
+    moe_storage.cpp
+    moe_ffn.cpp
+    moe_slice.cpp
     kv_cache/continuous_kv_manager.cpp
     kv_cache/paged_kv_manager.cpp
     tokenizer/unicode.cpp
