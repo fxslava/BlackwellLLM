@@ -6,13 +6,29 @@
 
 namespace blackwell::qwen4 {
 
-// Synthetic only. No ModelOpt layout, activation quantizer or export semantics.
 // All device views are contiguous, naturally aligned, disjoint and exact size.
 template<class T>
 struct GemmView {
     T* data;
     size_t bytes;
 };
+
+// ModelOpt FP32 dynamic blocks. One global input_scale per projection.
+// Require normal block multipliers and finite reconstruction at every code
+// (512*FLT_MIN <= input_scale, finite (input_scale*448)*6).
+struct Nvfp4Activation {
+    int m, k;                              // positive, k divisible by 16
+    float input_scale;
+    GemmView<const float> x;              // [m,k]
+    GemmView<uint8_t> packed;             // [m,k/2], low nibble first
+    GemmView<uint8_t> scales;             // [m,k/16], E4M3FN
+    GemmView<float> restored;             // [m,k], pass to GEMM with input_scale=1
+    GemmView<int> invalid;                // [1], overwritten on each launch
+};
+
+// Caller owns views through stream completion. Success means queued.
+// Nonfinite X sets invalid=1. Discard all outputs unless invalid=0.
+[[nodiscard]] cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream) noexcept;
 
 struct E2m1Gemm {
     int m, n, k;                           // positive, k divisible by 16

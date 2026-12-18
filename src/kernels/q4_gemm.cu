@@ -1,5 +1,7 @@
 #include "q4_gemm.cuh"
 #include <cuda_fp4.h>
+#include <cuda_fp8.h>
+#include <cfloat>
 #include <cmath>
 
 namespace blackwell::qwen4 {
@@ -22,6 +24,24 @@ bool checked(GemmView<T> view, size_t count, Range& out) {
     return true;
 }
 
+bool disjoint(const Range (&r)[5]) {
+    for (int i = 0; i < 5; ++i)
+        for (int j = 0; j < i; ++j)
+            if (r[i].begin < r[j].end && r[j].begin < r[i].end) return false;
+    return true;
+}
+
+bool valid(const Nvfp4Activation& op) {
+    if (op.m <= 0 || op.k <= 0 || op.k % 16 || op.input_scale < 512 * FLT_MIN ||
+        !std::isfinite((op.input_scale * 448.0f) * 6.0f))
+        return false;
+    const size_t count = size_t(op.m) * op.k;
+    Range r[5];
+    return checked(op.x, count, r[0]) && checked(op.packed, count / 2, r[1]) &&
+           checked(op.scales, count / 16, r[2]) && checked(op.restored, count, r[3]) &&
+           checked(op.invalid, 1, r[4]) && disjoint(r);
+}
+
 bool valid(const E2m1Gemm& op) {
     if (op.m <= 0 || op.n <= 0 || op.k <= 0 || op.k % 16 ||
         !std::isfinite(op.input_scale) || op.input_scale <= 0 ||
@@ -33,10 +53,7 @@ bool valid(const E2m1Gemm& op) {
         !checked(op.block_scales, n * (k / 16), r[2]) || !checked(op.y, m * n, r[3]) ||
         !checked(op.invalid_scale, 1, r[4]))
         return false;
-    for (int i = 0; i < 5; ++i)
-        for (int j = 0; j < i; ++j)
-            if (r[i].begin < r[j].end && r[j].begin < r[i].end) return false;
-    return true;
+    return disjoint(r);
 }
 
 constexpr unsigned threads = 256;
@@ -45,6 +62,50 @@ constexpr unsigned warps = threads / lanes;
 unsigned blocks(size_t count, unsigned per_block) {
     const size_t needed = (count + per_block - 1) / per_block;
     return static_cast<unsigned>(needed > 65535 ? 65535 : needed);
+}
+
+// Fast math flushes denormals. Use IEEE multiply for data and preserve -0.
+__device__ float product(float x, float y) {
+    return __fmaf_ieee_rn(x, y, -0.0f);
+}
+
+__device__ float local_scale(float peak, float global) {
+    const float denominator = 6.0f * global;
+    float local = __fdiv_rn(peak, denominator);
+    if (local == 0) {
+        // ModelOpt replaces an exactly rounded zero by one. A flushed
+        // nonzero quotient instead clamps to the smallest E4M3FN scale.
+        // Test peak <= denominator * 2^-150 without underflowing peak.
+        if (product(peak, 0x1p126f) <= denominator * 0x1p-24f) return 1.0f;
+    }
+    return fminf(448.0f, fmaxf(0x1p-9f, local));
+}
+
+__global__ void quantize(Nvfp4Activation op) {
+    // Eight lanes per block of 16. The loop bound is a multiple of eight
+    // even for the final partial warp, so every subgroup has all its peers.
+    const size_t pairs = op.packed.bytes;
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pairs; i += gridDim.x * blockDim.x) {
+        const float x = op.x.data[2*i], y = op.x.data[2*i + 1];
+        // Positive IEEE bit patterns order magnitudes including subnormals.
+        unsigned peak = max(__float_as_uint(x) & 0x7fffffffu, __float_as_uint(y) & 0x7fffffffu);
+        const unsigned mask = 0xffu << (threadIdx.x & 24u);
+        for (int delta = 4; delta; delta /= 2)
+            peak = max(peak, __shfl_xor_sync(mask, peak, delta, 8));
+        if (peak >= 0x7f800000u) {
+            if (i % 8 == 0) atomicExch(op.invalid.data, 1);
+            continue;
+        }
+        const __nv_fp8_e4m3 local(local_scale(__uint_as_float(peak), op.input_scale));
+        if (i % 8 == 0) op.scales.data[i / 8] = local.__x;
+        const float scale = static_cast<float>(local) * op.input_scale;
+        const float inv = __frcp_rn(scale);
+        const __nv_fp4x2_e2m1 codes(make_float2(product(x, inv), product(y, inv)));
+        op.packed.data[i] = codes.__x;
+        const float2 values = static_cast<float2>(codes);
+        op.restored.data[2*i] = product(values.x, scale);
+        op.restored.data[2*i + 1] = product(values.y, scale);
+    }
 }
 
 __global__ void check_scales(const float* scales, size_t count, int* invalid) {
@@ -82,6 +143,14 @@ __global__ void gemm(E2m1Gemm op) {
 }
 
 } // namespace
+
+cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream) noexcept {
+    if (!valid(op)) return cudaErrorInvalidValue;
+    auto err = cudaMemsetAsync(op.invalid.data, 0, sizeof(int), stream);
+    if (err != cudaSuccess) return err;
+    quantize<<<blocks(op.packed.bytes, threads), threads, 0, stream>>>(op);
+    return cudaGetLastError();
+}
 
 cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream) noexcept {
     if (!valid(op)) return cudaErrorInvalidValue;
