@@ -1,0 +1,57 @@
+{
+  "revision": "00b1f612ea8c24739c2fc38d010d92ce54349e22",
+  "files": {
+    "config.json": {
+      "bytes": 26082,
+      "etag": "814d462781c8e3947c162f79da8e64bd13985556",
+      "read": 26082,
+      "sha256": "1066b73057d266cc59c722ba2c0372f79c9928e9a0b95d15c91bdf78e9ad4e79"
+    },
+    "model.safetensors.index.json": {
+      "bytes": 13708861,
+      "etag": "9e6f00c4c192b22d7afefff639fd8cbe6d55d4f8d7585aad53f8759778c01b52",
+      "read": 13708861,
+      "sha256": "9e6f00c4c192b22d7afefff639fd8cbe6d55d4f8d7585aad53f8759778c01b52"
+    },
+    "model-00001-of-00004.safetensors": {
+      "bytes": 20480479940,
+      "etag": "18e032207305f8b8c5f544c29edc2d9d239d0aa043a46d50b7ce3529690307d7",
+      "read": 21184,
+      "sha256": "1a1df2d8f2ee58a590775c891bfb55e04a79ad5a0a61b64a83b5d69470689c3f"
+    },
+    "model-00002-of-00004.safetensors": {
+      "bytes": 10006116632,
+      "etag": "861eff72c0a56f389155d972b44a24337f25bff458db29ab03739c0a418c2d27",
+      "read": 6212040,
+      "sha256": "5a8ef0f8c27f34706831593b53c0ab2c2ce642803a405f7de52cc309e6295f18"
+    },
+    "model-00003-of-00004.safetensors": {
+      "bytes": 10007327728,
+      "etag": "b5ae34bb832c9dce29e84f21fff93959dbf67bb6e5c7e595cecbca303c625a7e",
+      "read": 7674048,
+      "sha256": "bea7119465d8ad0b258662e5147afacc91e8c36e0721cda6e486995cbe100501"
+    },
+    "model-00004-of-00004.safetensors": {
+      "bytes": 6384025288,
+      "etag": "0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33",
+      "read": 2847568,
+      "sha256": "777f41bc9c1536f17c34760745208dd41fabfb6f9f91978173f3942002ca9dbb"
+    }
+  },
+  "samples": {
+    "L0-E0-packed.bin": "72e13ad8589143ad6b2852c4d368e63384e128f7b2a066e35fe011f5f7223770",
+    "L0-E0-scalars.bin": "545395d63ac6fd90c4330cfe716037821802e371a232c4a35c6231e8562082ef",
+    "L0-E0-scales.bin": "4a6e0ae9d669e262fbdc098a7e88c1cf172450ac45cb25c91769cf372cd4afb8",
+    "L20-E127-packed.bin": "c03963d5589f67778c0891895bcbe86f930539211b2cfc82198dfafc63c38089",
+    "L20-E127-scalars.bin": "32ce6aeb65fd6bd2b8d2165ed2706a0fff411b941a96168506c344ec1aaaf483",
+    "L20-E127-scales.bin": "f711368d02a6f9e82e121f8888141a621084537eb797011f8f9381de8bb7728a",
+    "L39-E255-packed.bin": "a0d4f72ebf8fb50c0de96b88c78e04dc1029b00475c60d54adefd6f74fe22bca",
+    "L39-E255-scalars.bin": "21e70930bac4ec55e6c5fb204a5081b7f811a2fe0db9bd2d6724934697b366d4",
+    "L39-E255-scales.bin": "136ca1299d987b8210786a39974cfb19c582a01e499169a52b6e4067f007f2ba"
+  },
+  "fp32_sha256": {
+    "L0-E0": "7ad6e4c4336929a24ec18a376742c8d1546783768a938fdc22106fa4c71d7c7e",
+    "L20-E127": "6f1090f9f557d0d3bbd44f488bcc4d452edbe52dc5a17f4088133b9d559dca98",
+    "L39-E255": "6ce7dedd3594bcd001d8bfab6af7d79452842938457be302c002e4394c963aee"
+  }
+}

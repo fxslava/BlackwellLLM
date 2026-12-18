@@ -325,3 +325,85 @@ INSTANTIATE_TEST_SUITE_P(Synthetic, Q4Projection, ::testing::Values(
     ProjectionCase{3,254,2,3,9,512}));
 } // namespace
 #endif
+#ifdef BLACKWELL_Q4_DRAFTS
+#include <cuda_fp8.h>
+
+namespace {
+// Offline only. check_q4.py verifies pinned raw ranges and generates an
+// independent, temporary FP32 oracle for one expert. No model initialization.
+template<class T>
+std::vector<T> q4_slice(const std::string& path, int projection, size_t count) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const auto bytes = static_cast<std::streamoff>(count * sizeof(T));
+    if (in.tellg() != 3 * bytes)
+        throw std::runtime_error("Wrong Q4 fixture length: " + path);
+    std::vector<T> data(count);
+    if (!in.seekg(projection * bytes).read(reinterpret_cast<char*>(data.data()), bytes))
+        throw std::runtime_error("Short Q4 fixture: " + path);
+    return data;
+}
+
+class Q4RealWeights : public ::testing::TestWithParam<int> {};
+
+TEST_P(Q4RealWeights, EveryPackedPairAndBlock) {
+    const auto prefix = env_or("BLACKWELL_Q4_SLICE", "");
+    const auto oracle = env_or("BLACKWELL_Q4_ORACLE", "");
+    if (prefix.empty() && oracle.empty()) GTEST_SKIP() << "Select a verified slice via check_q4.py";
+    ASSERT_FALSE(prefix.empty());
+    ASSERT_FALSE(oracle.empty());
+    const int projection = GetParam(); // down, gate, up
+    const int k = projection == 0 ? 512 : 2048;
+    const int n = projection == 0 ? 2048 : 512;
+    const auto pairs = q4_slice<uint8_t>(prefix + "-packed.bin", projection, n*k/2);
+    const auto raw = q4_slice<uint8_t>(prefix + "-scales.bin", projection, n*k/16);
+    const auto scalars = q4_slice<float>(prefix + "-scalars.bin", projection, 2);
+    const auto expected = q4_slice<float>(oracle, projection, n*k);
+    for (float s : scalars) ASSERT_TRUE(std::isfinite(s) && s > 0);
+    std::vector<float> scales(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        __nv_fp8_e4m3 e;
+        e.__x = raw[i];
+        scales[i] = static_cast<float>(e);
+        ASSERT_TRUE(std::isfinite(scales[i]) && scales[i] > 0);
+    }
+
+    // X is a tile of the identity. Y exposes every dequantized weight
+    // directly, without cancellation between neighboring input columns.
+    constexpr int tile = 32;
+    CudaVector<uint8_t> weights(pairs.size());
+    CudaVector<float> blocks(scales.size()), x(tile*k), y(tile*n);
+    CudaVector<int> status(1);
+    weights.upload(pairs);
+    blocks.upload(scales);
+    std::vector<float> basis(tile*k), got;
+    std::vector<int> invalid;
+    for (int col = 0; col <= k; col += tile) {
+        // The extra tile is an activation-scale probe, not an activation quantizer.
+        const int base = col == k ? 0 : col;
+        const float input = col == k ? scalars[0] : 1.0f;
+        std::fill(basis.begin(), basis.end(), 0.0f);
+        for (int t = 0; t < tile; ++t) basis[t*k + base + t] = 1.0f;
+        x.upload(basis);
+        const blackwell::qwen4::E2m1Gemm op{
+            tile,n,k,input,scalars[1], {x.d_ptr,basis.size()*sizeof(float)},
+            {weights.d_ptr,pairs.size()}, {blocks.d_ptr,scales.size()*sizeof(float)},
+            {y.d_ptr,size_t(tile*n)*sizeof(float)}, {status.d_ptr,sizeof(int)}};
+        ASSERT_EQ(blackwell::qwen4::launch_e2m1_gemm(op, nullptr), cudaSuccess);
+        status.download(invalid);
+        ASSERT_EQ(invalid.at(0), 0);
+        y.download(got);
+        for (int t = 0; t < tile; ++t)
+            for (int row = 0; row < n; ++row) {
+                const float want = expected[row*k + base + t] * input;
+                ASSERT_EQ(got[t*n+row], want) << "row=" << row << " column=" << base+t
+                                             << " activation probe=" << (col == k);
+            }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Export, Q4RealWeights, ::testing::Values(0, 1, 2),
+    [](const ::testing::TestParamInfo<int>& p) {
+        return p.param == 0 ? "Down" : p.param == 1 ? "Gate" : "Up";
+    });
+} // namespace
+#endif
