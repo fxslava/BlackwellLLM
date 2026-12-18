@@ -102,6 +102,50 @@ void check_result(const Ffn& ffn, const std::vector<float>& x, const std::vector
 
 class MoeFfn : public test_utils::CudaTest {};
 
+TEST_F(MoeFfn, SplitE4M3ScalesSurviveEvictionWithoutRenormalizing) {
+    auto c = config();
+    c.moe.layout = ModelConfig::MoeConfig::Layout::SplitE4M3Tensorwise;
+    c.moe.normalize_topk = c.moe.gated_shared = false;
+    c.moe.dense_prefix = 1;
+    c.num_layers = 2;
+    test_utils::MoeFixtureFile resident, banks;
+    const auto base = c.weight_prefix + "layers.1.mlp.";
+    resident.add(base + "gate.weight", {E, H}, std::vector<uint16_t>(E * H));
+    for (const char* proj : {"gate","up","down"}) {
+        const auto key = std::string(proj) + "_proj.weight";
+        std::vector<uint16_t> identity(H * H);
+        for (size_t j = 0; j < H; ++j) identity[j * H + j] = bf16(1);
+        resident.add(base + "shared_experts." + key, {H,H}, identity);
+        for (size_t id = 0; id < E; ++id) {
+            const auto name = base + "experts." + std::to_string(id) + "." + key;
+            const bool down = key[0] == 'd';
+            const float scale = down ? 0.125f : key[0] == 'u' ? 0.5f : float(id + 1) / H;
+            // Each uint16 holds two E4M3 values of +1 (0x38) or -1 (0xb8).
+            banks.add(name, {down ? H : I, down ? I : H},
+                      std::vector<uint16_t>(H * I / 2, key[0] == 'u' ? 0xb8b8 : 0x3838), "F8_E4M3");
+            banks.add(name + "_scale_inv", {1,1}, {0, bf16(scale)}, "F32");
+        }
+    }
+    resident.write();
+    banks.write();
+    SafetensorsLoader loader(resident.path.string()), experts(banks.path.string());
+    VRAMArena arena(resident.path.string(), loader, c, 2);
+    ExpertCache cache(c, experts, 1, ExpertCache::host_bytes(c));
+    EXPECT_THROW((void)cache.acquire(0, 0), std::invalid_argument);
+    Ffn ffn(c, 2);
+    CudaVector<float> x(2*H), y(2*H);
+    x.upload(std::vector<float>(2*H, 1));
+    for (int pass = 0; pass < 3; ++pass) {
+        y.upload(std::vector<float>(2*H, 0));
+        ffn.forward(arena, cache, 1, 2, x, y);
+        std::vector<float> result;
+        y.download(result);
+        const double ref = silu(1) - 8 * (silu(1) + silu(2)) / E;
+        for (float v : result) EXPECT_NEAR(v, ref, 2e-6);
+    }
+    EXPECT_EQ(cache.stats().writebacks, 5u);
+}
+
 TEST_F(MoeFfn, GroupedDispatchMatchesScalarReferenceAndSingleRows) {
     auto cfg = config();
     test_utils::MoeFixtureFile resident, banks;

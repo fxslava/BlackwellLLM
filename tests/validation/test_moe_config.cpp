@@ -56,6 +56,53 @@ protected:
     }
 };
 
+TEST_F(MoEConfig, DeepseekLiteRequiresTensorwiseManifestAndGreedyRouting) {
+    const auto dir = path;
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    path /= "config.json";
+    const auto manifest = dir / "runtime_fp8.json";
+    struct Cleanup {
+        std::filesystem::path cfg, manifest, dir;
+        ~Cleanup() {
+            std::error_code ec;
+            for (const auto& p : {cfg, manifest, dir}) std::filesystem::remove(p, ec);
+        }
+    } cleanup{path, manifest, dir};
+    std::string body = R"({
+        "model_type":"deepseek_v2","architectures":["DeepseekV2ForCausalLM"],
+        "vocab_size":102400,"hidden_size":2048,"intermediate_size":10944,
+        "num_hidden_layers":27,"num_attention_heads":16,"num_key_value_heads":16,
+        "kv_lora_rank":512,"q_lora_rank":null,"qk_nope_head_dim":128,
+        "qk_rope_head_dim":64,"v_head_dim":128,"rope_theta":10000,
+        "attention_bias":false,"rms_norm_eps":1e-6,"tie_word_embeddings":false,
+        "torch_dtype":"bfloat16","hidden_act":"silu","max_position_embeddings":163840,
+        "rope_scaling":{"type":"yarn","factor":40,"original_max_position_embeddings":4096,
+                        "mscale":0.707,"mscale_all_dim":0.707,"beta_fast":32,"beta_slow":1},
+        "bos_token_id":100000,"eos_token_id":100001,"n_routed_experts":64,
+        "n_shared_experts":2,"moe_intermediate_size":1408,"num_experts_per_tok":6,
+        "first_k_dense_replace":1,"moe_layer_freq":1,"n_group":1,"topk_group":1,
+        "scoring_func":"softmax","topk_method":"greedy","routed_scaling_factor":1.0,
+        "norm_topk_prob":false
+    })";
+    EXPECT_THROW(parse(body), std::runtime_error);
+    std::ofstream(manifest) << R"({"format":"routed_e4m3fn_tensorwise",
+        "quantized_tensors":4992,"tensor_bytes":17018137088})";
+    const auto model = parse(body);
+    EXPECT_EQ(model.moe.layout, ModelConfig::MoeConfig::Layout::SplitE4M3Tensorwise);
+    EXPECT_EQ(model.moe.dense_prefix, 1u);
+    EXPECT_EQ(model.moe.shared_intermediate_dim, 2816u);
+    EXPECT_FALSE(model.moe.normalize_topk);
+    EXPECT_FALSE(model.moe.gated_shared);
+    EXPECT_EQ(model.head_dim, 192u);
+    EXPECT_EQ(model.rotary_dim, 64u);
+    EXPECT_EQ(model.mla.kv_rank, 512u);
+    EXPECT_EQ(model.mla.yarn_factor, 40);
+    EXPECT_THROW(blackwell::build_and_validate_runtime(
+        model, blackwell::derive_capabilities(model), blackwell::InferenceConfig{}), std::runtime_error);
+    body.replace(body.rfind("false"), 5, "true");
+    EXPECT_THROW(parse(body), std::runtime_error);
+}
+
 TEST_F(MoEConfig, ParsesHybridGeometryWithoutDenseWidth) {
     const auto model = parse();
     ASSERT_TRUE(model.moe.enabled());

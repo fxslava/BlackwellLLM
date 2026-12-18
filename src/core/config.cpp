@@ -1,6 +1,7 @@
 #include "blackwell/config.h"
 #include <nlohmann/json.hpp>
 #include <climits>
+#include <filesystem>
 #include <limits>
 #include <fstream>
 #include <iostream>
@@ -139,6 +140,65 @@ static ModelConfig::MoeConfig parse_moe(const nlohmann::json& root, const nlohma
     return moe;
 }
 
+// Only the local Lite tensorwise export is understood. Its BF16 sibling
+// shares config.json, so the sidecar is mandatory before selecting E4M3.
+static ModelConfig parse_dsv2(const nlohmann::json& j, const std::string& path) {
+    using json = nlohmann::json;
+    static const json expected = json::parse(R"({
+        "architectures":["DeepseekV2ForCausalLM"], "torch_dtype":"bfloat16",
+        "hidden_size":2048, "intermediate_size":10944, "num_hidden_layers":27,
+        "vocab_size":102400, "tie_word_embeddings":false, "hidden_act":"silu",
+        "num_attention_heads":16, "num_key_value_heads":16, "attention_bias":false,
+        "q_lora_rank":null, "kv_lora_rank":512, "qk_nope_head_dim":128,
+        "qk_rope_head_dim":64, "v_head_dim":128, "rope_theta":10000,
+        "moe_intermediate_size":1408, "n_routed_experts":64, "n_shared_experts":2,
+        "first_k_dense_replace":1, "moe_layer_freq":1, "num_experts_per_tok":6,
+        "scoring_func":"softmax", "topk_method":"greedy", "norm_topk_prob":false,
+        "n_group":1, "topk_group":1, "routed_scaling_factor":1,
+        "bos_token_id":100000, "eos_token_id":100001, "rms_norm_eps":0.000001,
+        "max_position_embeddings":163840,
+        "rope_scaling":{"type":"yarn","factor":40,"beta_fast":32,"beta_slow":1,
+                        "mscale":0.707,"mscale_all_dim":0.707,"original_max_position_embeddings":4096}
+    })");
+    for (const auto& [key, value] : expected.items())
+        if (!j.contains(key) || j.at(key) != value)
+            throw std::runtime_error("ConfigLoader: unsupported DeepSeek V2 Lite field " + key);
+    std::ifstream sidecar(std::filesystem::path(path).parent_path() / "runtime_fp8.json");
+    json fp8;
+    if (!sidecar || j.contains("quantization_config") || j.contains("text_config"))
+        throw std::runtime_error("ConfigLoader: require routed-only runtime_fp8.json");
+    sidecar >> fp8;
+    if (fp8.value("format", "") != "routed_e4m3fn_tensorwise" ||
+        fp8.at("quantized_tensors") != 4992 || fp8.at("tensor_bytes") != 17018137088ull)
+        throw std::runtime_error("ConfigLoader: unsupported DeepSeek V2 FP8 manifest");
+
+    ModelConfig c{};
+    c.weight_prefix = "model.";
+    c.hidden_dim = j.at("hidden_size");
+    c.intermediate_dim = j.at("intermediate_size");
+    c.num_layers = j.at("num_hidden_layers");
+    c.num_attention_heads = j.at("num_attention_heads");
+    c.num_key_value_heads = j.at("num_key_value_heads");
+    c.vocab_size = j.at("vocab_size");
+    c.max_position_embeddings = j.at("max_position_embeddings");
+    c.rms_norm_eps = j.at("rms_norm_eps");
+    c.rope_theta = j.at("rope_theta");
+    c.rotary_dim = j.at("qk_rope_head_dim");
+    const auto& r = j.at("rope_scaling");
+    c.mla = {j.at("kv_lora_rank"), j.at("qk_nope_head_dim"), j.at("v_head_dim"),
+             r.at("factor"), r.at("beta_fast"), r.at("beta_slow"), r.at("mscale"),
+             r.at("mscale_all_dim"), r.at("original_max_position_embeddings")};
+    c.head_dim = c.mla.non_rotary_dim + c.rotary_dim;
+    c.moe = {j.at("n_routed_experts"), j.at("num_experts_per_tok"), j.at("moe_intermediate_size"),
+             j.at("moe_intermediate_size").get<size_t>() * j.at("n_shared_experts").get<size_t>(),
+             ModelConfig::MoeConfig::Layout::SplitE4M3Tensorwise, j.at("first_k_dense_replace"),
+             j.at("norm_topk_prob"), false};
+    c.quant_strategy = QuantStrategy::NONE; // resident BF16 weights only
+    c.quant_method = "none";
+    c.quant_bits = 16;
+    return c;
+}
+
 ModelConfig ConfigLoader::load_from_json(const std::string& json_path) {
     std::ifstream f(json_path);
     if (!f.is_open())
@@ -155,6 +215,8 @@ ModelConfig ConfigLoader::load_from_json(const std::string& json_path) {
         (j.contains("text_config") && j.at("text_config").is_object()) ? j.at("text_config") : j;
 
     const std::string model_type = t.value("model_type", j.value("model_type", std::string("unknown")));
+
+    if (model_type == "deepseek_v2") return parse_dsv2(j, json_path);
 
     // ----- Checkpoint family ------------------------------------------------
     // GLM-4 ships under three spellings: "glm" (GLM-4-9B-Chat-hf, HF-native

@@ -53,6 +53,8 @@
 #include "blackwell/config.h"
 #include "engine_impl.h"
 #include "moe_slice.h"
+#include "blackwell/tokenizer.h"
+#include <filesystem>
 #include "moe_ffn.h"
 #include "hybrid_snapshot_ring.h"
 
@@ -849,6 +851,81 @@ protected:
                       cfg.layer_types.at(i) == AttnKind::Full ? "full_attention" : "linear_attention");
     }
 };
+
+// On demand only. Real checkpoint FFNs on a fixed normalized probe, not
+// decoder hidden states. No MLA, KV update, logits or generation is implied.
+TEST(MoeCheckpointSmoke, Dsv2Exclusive) {
+    using namespace blackwell::moe;
+    const auto index = env_or("BLACKWELL_DSV2_INDEX", "");
+    if (index.empty()) GTEST_SKIP() << "Set BLACKWELL_DSV2_INDEX to the complete local index";
+    Dsv2Checkpoint model(index);
+    const auto& c = model.config;
+    ASSERT_EQ(model.resident.list_tensors().size(), 299u);
+    ASSERT_EQ(model.experts.list_tensors().size(), 9984u);
+    ASSERT_EQ(model.resident_bytes + ExpertCache::host_bytes(c), 17018137088ull);
+    auto tokenizer = blackwell::TokenizerFactory::create(std::filesystem::path(index).parent_path().string());
+    ASSERT_NE(tokenizer->chat_template(), nullptr);
+    EXPECT_EQ(tokenizer->special_tokens().stop_ids, std::vector<int>{100001});
+    // Local tokenizer.json via tokenizers.Tokenizer, including history and cue.
+    EXPECT_EQ(tokenizer->apply_chat_template({{"system","Be brief."},{"user","Hello"},
+              {"assistant","Hi"},{"user","42"}}, true),
+              (std::vector<int>{100000,4677,8749,13,185,185,5726,25,37727,185,185,77398,
+                                25,11598,100001,5726,25,207,19,17,185,185,77398,25}));
+
+    // UTF-8 "Privet" in Cyrillic, full-width comma, CJK, punctuation and digits.
+    const std::string mixed = "\320\237\321\200\320\270\320\262\320\265\321\202"
+                              "\357\274\214\344\270\226\347\225\214! 123.";
+    EXPECT_EQ(tokenizer->apply_chat_template({{"user", mixed}}, true),
+              (std::vector<int>{100000,5726,25,15733,9207,19304,4997,0,207,16,17,18,13,185,185,77398,25}));
+    size_t available, total;
+    ASSERT_EQ(cudaMemGetInfo(&available, &total), cudaSuccess);
+    const size_t plan = model.resident_bytes + ExpertCache::bytes_per_expert(c) +
+                        Ffn::scratch_bytes(c, 1) + (64ull << 20);
+    ASSERT_LE(plan, 9ull << 30);
+    ASSERT_GE(available, plan + (1536ull << 20));
+    VRAMArena arena(index, model.resident, c, 1);
+    ExpertCache cache(c, model.experts, 1, 16ull << 30);
+    Ffn ffn(c, 1);
+    const auto h = c.hidden_dim;
+    CudaVector<float> x(h), y(h);
+    std::vector<float> probe(h), zero(h), result, first;
+    for (size_t j = 0; j < h; ++j) probe[j] = (int(j % 17) - 8) / 8.0f;
+    x.upload(probe);
+    for (size_t layer = 1; layer <= c.num_layers; ++layer) {
+        const size_t selected = layer == c.num_layers ? 1 : layer;
+        SCOPED_TRACE(selected);
+        y.upload(zero);
+        ffn.forward(arena, cache, selected, 1, x, y);
+        y.download(result);
+        double norm2 = 0;
+        for (double v : result) norm2 += v * v;
+        ASSERT_TRUE(std::isfinite(norm2) && norm2 > 0);
+        if (layer == 1) {
+            // Independent NumPy float64 reference. Decode E4M3FN bytes,
+            // multiply each matrix by its own scalar, then compute SwiGLU.
+            int ids[6];
+            float scores[6];
+            ASSERT_EQ(cudaMemcpy(ids, ffn.ids(), sizeof(ids), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(scores, ffn.scores(), sizeof(scores), cudaMemcpyDeviceToHost), cudaSuccess);
+            EXPECT_EQ(std::vector<int>(ids, ids + 6), (std::vector<int>{5,46,27,55,43,4}));
+            const double expected[] = {0.2295858,0.03852764,0.03768692,0.03446744,0.03196149,0.03062453};
+            for (int j = 0; j < 6; ++j) EXPECT_NEAR(scores[j], expected[j], 2e-6);
+            EXPECT_NEAR(std::sqrt(norm2), 3.760386491, 2e-5);
+            EXPECT_NEAR(result[0], 0.07652169, 2e-6);
+            first = result;
+        } else if (selected == 1) EXPECT_EQ(result, first);
+    }
+    const auto stats = cache.stats();
+    EXPECT_EQ(stats.host_experts, 1663u);
+    EXPECT_EQ(stats.device_experts, 1u);
+    EXPECT_EQ(stats.misses, 162u);
+    EXPECT_EQ(stats.writebacks, 161u);
+    EXPECT_EQ(stats.bytes_read, ExpertCache::host_bytes(c));
+    ASSERT_EQ(cudaMemGetInfo(&available, &total), cudaSuccess);
+    EXPECT_GE(available, 1536ull << 20);
+    std::cout << "[DSV2] resident=" << model.resident_bytes << " read=" << stats.bytes_read
+              << " swaps=" << stats.writebacks << " free MiB=" << (available >> 20) << "\n";
+}
 
 TEST_P(QwenMoePrefix, RealGateAndTopK) {
     const size_t n = tokens.size(), h = cfg.hidden_dim;

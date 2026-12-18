@@ -111,6 +111,15 @@ struct ModelConfig {
     // lm_head is always top-level "lm_head.weight".
     std::string weight_prefix;
 
+    // MLA metadata for checkpoint inspection only. The dense attention
+    // kernels cannot express latent KV, a rotary suffix or YaRN.
+    struct MlaConfig {
+        size_t kv_rank = 0, non_rotary_dim = 0, value_dim = 0;
+        float yarn_factor = 0, beta_fast = 0, beta_slow = 0;
+        float mscale = 0, mscale_all_dim = 0;
+        size_t original_context = 0;
+    } mla;
+
     // Independent of attention kind. A dense decoder has no routed experts.
     struct MoeConfig {
         size_t num_experts = 0;

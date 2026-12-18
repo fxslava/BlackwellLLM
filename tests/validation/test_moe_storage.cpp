@@ -133,6 +133,26 @@ TEST_F(MoeStorage, ExclusiveOneSlotNoRereadAndColdReset) {
     EXPECT_EQ(cache.stats().bytes_read, budget);
 }
 
+TEST_F(MoeStorage, ExclusiveTwoSlotLruAndReset) {
+    MoeFixtureFile fixture;
+    write_banks(fixture);
+    const auto cfg = geometry();
+    ExpertCache cache(cfg, SafetensorsLoader(fixture.path.string()), 2, ExpertCache::host_bytes(cfg));
+    for (int id : {0, 1, 0, 2, 0, 1}) {
+        const auto view = cache.acquire(0, id);
+        std::vector<uint16_t> bytes(3 * kMatrix);
+        ASSERT_EQ(cudaMemcpy(bytes.data(), view.gate_up, 6*kMatrix, cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(bytes, expected(0, id));
+        cache.release();
+    }
+    EXPECT_EQ(cache.stats().hits, 2u);
+    EXPECT_EQ(cache.stats().writebacks, 2u);
+    EXPECT_EQ(cache.stats().host_experts, 2*kE - 2);
+    cache.clear();
+    EXPECT_EQ(cache.stats().writebacks, 4u);
+    EXPECT_EQ(cache.stats().host_experts, 2*kE);
+}
+
 TEST_F(MoeStorage, OneSlotReusedOnlyAfterLastConsumer) {
     MoeFixtureFile fixture;
     write_banks(fixture);

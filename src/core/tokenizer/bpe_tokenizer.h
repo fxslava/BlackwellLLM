@@ -28,6 +28,8 @@ struct BpeModelData {
     // Pre-tokenizer split regex parameter: longest digit run kept together
     // (\p{N}{1,3} for Llama-3 -> 3, bare \p{N} for Qwen2 -> 1).
     int max_digit_run = 3;
+    // DeepSeek V2's ordered Split classes, indexed by Unicode code point.
+    std::vector<unsigned char> deepseek_classes;
     // model.ignore_merges: pre-tokens found verbatim in the vocab skip BPE.
     bool ignore_merges = false;
     // Ids the post-processor template inserts around a single sequence

@@ -19,7 +19,7 @@ __device__ float warp_max(float x) {
 template<int Items>
 __global__ void router_topk(const float* __restrict__ logits,
                             int* __restrict__ ids, float* __restrict__ scores,
-                            int experts, int k) {
+                            int experts, int k, bool normalize_topk) {
     const int lane = threadIdx.x;
     logits += size_t(blockIdx.x) * experts;
     ids += size_t(blockIdx.x) * k;
@@ -79,6 +79,7 @@ __global__ void router_topk(const float* __restrict__ logits,
                 values[i] = -CUDART_INF_F;
     }
 
+    if (!normalize_topk) return;
     // Each lane reads only the ranks it just wrote.
     for (int r = lane; r < k; r += kWarp)
         scores[r] /= selected;
@@ -88,17 +89,17 @@ __global__ void router_topk(const float* __restrict__ logits,
 
 cudaError_t launch_router_topk(const float* logits, int* expert_ids, float* scores,
                                int num_tokens, int num_experts, int top_k,
-                               cudaStream_t stream) noexcept {
+                               cudaStream_t stream, bool normalize_topk) noexcept {
     if (!logits || !expert_ids || !scores || num_tokens <= 0 ||
         top_k <= 0 || top_k > num_experts || num_experts > kMaxRouterExperts)
         return cudaErrorInvalidValue;
 
     if (num_experts <= 8 * kWarp)
         router_topk<8><<<num_tokens, kWarp, 0, stream>>>(
-            logits, expert_ids, scores, num_experts, top_k);
+            logits, expert_ids, scores, num_experts, top_k, normalize_topk);
     else
         router_topk<kMaxRouterExperts / kWarp><<<num_tokens, kWarp, 0, stream>>>(
-            logits, expert_ids, scores, num_experts, top_k);
+            logits, expert_ids, scores, num_experts, top_k, normalize_topk);
     return cudaGetLastError();
 }
 

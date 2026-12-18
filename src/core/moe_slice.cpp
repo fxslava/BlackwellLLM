@@ -46,6 +46,23 @@ void visit_resident(const ModelConfig& c, Add add) {
         const auto p = c.weight_prefix + "layers." + std::to_string(i) + ".";
         add(p + "input_layernorm.weight", {h});
         add(p + "post_attention_layernorm.weight", {h});
+        if (c.mla.kv_rank) {
+            const auto a = p + "self_attn.";
+            const auto rank = c.mla.kv_rank, vdim = c.mla.value_dim;
+            add(a + "q_proj.weight", {q, h});
+            add(a + "kv_a_proj_with_mqa.weight", {rank + c.rotary_dim, h});
+            add(a + "kv_a_layernorm.weight", {rank});
+            add(a + "kv_b_proj.weight", {c.num_attention_heads * (c.mla.non_rotary_dim + vdim), rank});
+            add(a + "o_proj.weight", {h, c.num_attention_heads * vdim});
+            const bool dense = i < c.moe.dense_prefix;
+            const size_t width = dense ? c.intermediate_dim : s;
+            if (!dense) add(p + "mlp.gate.weight", {c.moe.num_experts, h});
+            const auto base = p + (dense ? "mlp." : "mlp.shared_experts.");
+            add(base + "gate_proj.weight", {width, h});
+            add(base + "up_proj.weight", {width, h});
+            add(base + "down_proj.weight", {h, width});
+            continue;
+        }
         add(p + "mlp.gate.weight", {c.moe.num_experts, h});
         add(p + "mlp.shared_expert_gate.weight", {1, h});
         add(p + "mlp.shared_expert.gate_proj.weight", {s, h});
@@ -72,6 +89,10 @@ void visit_resident(const ModelConfig& c, Add add) {
             add(a + "o_proj.weight", {h, q});
         }
     }
+    if (c.mla.kv_rank) {
+        add(c.weight_prefix + "norm.weight", {h});
+        add("lm_head.weight", {c.vocab_size, h});
+    }
 }
 
 SafetensorsLoader::Selection resident_keys(const ModelConfig& c) {
@@ -84,23 +105,25 @@ SafetensorsLoader::Selection resident_keys(const ModelConfig& c) {
 
 SafetensorsLoader::Selection expert_keys(const ModelConfig& c) {
     SafetensorsLoader::Selection keys;
-    for (size_t i = 0; i < c.num_layers; ++i) {
+    for (size_t i = c.moe.dense_prefix; i < c.num_layers; ++i) {
         const auto p = c.weight_prefix + "layers." + std::to_string(i) + ".mlp.experts.";
+        if (c.moe.layout == ModelConfig::MoeConfig::Layout::SplitE4M3Tensorwise) {
+            for (size_t e = 0; e < c.moe.num_experts; ++e)
+                for (const char* proj : {"gate", "up", "down"}) {
+                    const auto name = p + std::to_string(e) + "." + proj + "_proj.weight";
+                    keys.insert(name);
+                    keys.insert(name + "_scale_inv");
+                }
+            continue;
+        }
         keys.insert(p + "gate_up_proj");
         keys.insert(p + "down_proj");
     }
     return keys;
 }
 
-} // namespace
-
-DecoderSlice::DecoderSlice(const std::string& index, size_t depth, size_t requested_slots, size_t ram_budget)
-    : index_path(index), config(prefix(index, depth)),
-      resident(index, resident_keys(config)), experts(index, expert_keys(config)),
-      slots(requested_slots), planned_bytes(0), host_budget(ram_budget) {
-    if (host_budget && ExpertCache::host_bytes(config) > host_budget)
-        throw std::invalid_argument("MoE prefix exceeds exclusive host budget");
-    const auto& c = config;
+size_t validate_weights(const ModelConfig& c, const SafetensorsLoader& resident,
+                        const SafetensorsLoader& experts) {
     size_t weights = 0;
     visit_resident(c, [&](const std::string& name, std::initializer_list<size_t> shape) {
         const auto& w = resident.get_tensor(name);
@@ -111,6 +134,31 @@ DecoderSlice::DecoderSlice(const std::string& index, size_t depth, size_t reques
         weights += (bytes + 15) & ~size_t(15);
     });
     ExpertCache::validate(c, experts);
+    return weights;
+}
+
+ModelConfig dsv2_config(const std::string& index) {
+    auto c = ConfigLoader::load_from_json(
+        (std::filesystem::path(index).parent_path() / "config.json").string());
+    if (!c.mla.kv_rank) throw std::invalid_argument("Expected DeepSeek V2 Lite FP8");
+    return c;
+}
+
+} // namespace
+
+Dsv2Checkpoint::Dsv2Checkpoint(const std::string& index)
+    : config(dsv2_config(index)), resident(index, resident_keys(config)),
+      experts(index, expert_keys(config)),
+      resident_bytes(validate_weights(config, resident, experts)) {}
+
+DecoderSlice::DecoderSlice(const std::string& index, size_t depth, size_t requested_slots, size_t ram_budget)
+    : index_path(index), config(prefix(index, depth)),
+      resident(index, resident_keys(config)), experts(index, expert_keys(config)),
+      slots(requested_slots), planned_bytes(0), host_budget(ram_budget) {
+    if (host_budget && ExpertCache::host_bytes(config) > host_budget)
+        throw std::invalid_argument("MoE prefix exceeds exclusive host budget");
+    const auto& c = config;
+    const size_t weights = validate_weights(c, resident, experts);
     const auto per_expert = ExpertCache::bytes_per_expert(c);
     if (!slots || slots > ExpertCache::kDefaultSlots || slots > ExpertCache::kBudgetBytes / per_expert ||
         2 * std::min<size_t>(slots, 8) > ExpertCache::kBudgetBytes / per_expert)

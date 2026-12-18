@@ -13,6 +13,26 @@ namespace blackwell {
 
 namespace {
 
+class DeepseekV2Chat final : public IChatTemplate {
+public:
+    explicit DeepseekV2Chat(const std::string& bos) : bos_(bos) {}
+    std::string name() const override { return "deepseek_v2"; }
+    const std::string& default_system_prompt() const override { return empty_; }
+    std::string render_prelude(const std::string& system) const override {
+        return bos_ + (system.empty() ? "" : system + "\n\n");
+    }
+    std::string render_message(const ChatMessage& msg) const override {
+        if (msg.role == "user") return "User: " + msg.content + "\n\n";
+        if (msg.role == "assistant")
+            return "Assistant: " + msg.content + "<\357\275\234end\342\226\201of\342\226\201sentence\357\275\234>";
+        if (msg.role == "system") return msg.content + "\n\n";
+        throw std::invalid_argument("Unsupported DeepSeek V2 chat role");
+    }
+    std::string render_generation_prompt() const override { return "Assistant:"; }
+private:
+    std::string bos_, empty_;
+};
+
 std::string trim_copy(const std::string& s) {
     const char* ws = " \t\r\n\f\v";
     const size_t b = s.find_first_not_of(ws);
@@ -249,6 +269,13 @@ std::string IChatTemplate::render_conversation(const std::vector<ChatMessage>& m
                                                bool add_generation_prompt) const {
     if (const auto* qwen = dynamic_cast<const QwenChatTemplate*>(this))
         return qwen->conversation(messages, add_generation_prompt);
+    if (dynamic_cast<const DeepseekV2Chat*>(this)) {
+        // An explicitly empty system message still contributes two newlines.
+        std::string out = render_prelude("");
+        for (const auto& msg : messages) out += render_message(msg);
+        if (add_generation_prompt) out += render_generation_prompt();
+        return out;
+    }
     size_t first = 0;
     std::string system_prompt = default_system_prompt();
     if (!messages.empty() && messages.front().role == "system") {
@@ -267,6 +294,15 @@ std::string IChatTemplate::render_conversation(const std::vector<ChatMessage>& m
 std::unique_ptr<IChatTemplate> ChatTemplateFactory::from_jinja_source(
     const std::string& jinja_source, const std::string& bos_token) {
     if (jinja_source.empty()) return nullptr;
+
+    if (bos_token == "<\357\275\234begin\342\226\201of\342\226\201sentence\357\275\234>" &&
+        jinja_source == "{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}"
+                        "{% endif %}{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' %}"
+                        "{{ 'User: ' + message['content'] + '\n\n' }}{% elif message['role'] == 'assistant' %}"
+                        "{{ 'Assistant: ' + message['content'] + eos_token }}{% elif message['role'] == 'system' %}"
+                        "{{ message['content'] + '\n\n' }}{% endif %}{% endfor %}{% if add_generation_prompt %}"
+                        "{{ 'Assistant:' }}{% endif %}")
+        return std::make_unique<DeepseekV2Chat>(bos_token);
 
     if (jinja_source.find("<|im_start|>assistant\\n") != std::string::npos &&
         jinja_source.find("ns.last_query_index") != std::string::npos &&

@@ -1,5 +1,6 @@
 #include "moe_experts.cuh"
 #include <cuda_runtime.h>
+#include <cuda_fp8.h>
 
 namespace blackwell::moe {
 namespace {
@@ -47,13 +48,35 @@ __global__ void finish_kernel(const float* routed, float* shared,
     const size_t j = column();
     if (j >= h) return;
     const size_t dst = blockIdx.y * h + j;
-    const float scale = 1.0f / (1.0f + expf(-logits[blockIdx.y]));
+    const float scale = logits ? 1.0f / (1.0f + expf(-logits[blockIdx.y])) : 1.0f;
     const float gated = scale * shared[dst];
     shared[dst] = gated;
     residual[dst] += routed[dst] + gated;
 }
 
+// A warp per output keeps dequantization in registers. Applying a single
+// tensor multiplier after reduction preserves FP32 accumulation.
+__global__ void e4m3_kernel(const __nv_fp8_e4m3* weights, const float* scales,
+                            const float* x, float* y, size_t outputs, size_t inputs,
+                            size_t projection_rows) {
+    const size_t row = column() / 32;
+    if (row >= outputs) return;
+    const unsigned lane = threadIdx.x % 32;
+    float sum = 0;
+    for (size_t j = lane; j < inputs; j += 32)
+        sum += static_cast<float>(weights[row * inputs + j]) * x[blockIdx.y * inputs + j];
+    for (int delta = 16; delta; delta /= 2)
+        sum += __shfl_down_sync(0xffffffffu, sum, delta);
+    if (!lane) y[blockIdx.y * outputs + row] = sum * scales[row / projection_rows];
+}
+
 } // namespace
+
+void expert_e4m3_gemv(const void* weights, const float* scales, const float* x, float* y,
+                      size_t rows, size_t outputs, size_t inputs, size_t projection_rows) {
+    e4m3_kernel<<<grid(rows, 32 * outputs), kThreads>>>(
+        static_cast<const __nv_fp8_e4m3*>(weights), scales, x, y, outputs, inputs, projection_rows);
+}
 
 void gather_rows(const float* normalized, const int* routes, size_t count,
                  size_t hidden, size_t k, float* packed) {

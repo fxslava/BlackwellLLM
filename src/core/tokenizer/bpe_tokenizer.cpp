@@ -14,10 +14,65 @@ ByteLevelBpeTokenizer::ByteLevelBpeTokenizer(BpeModelData data,
         throw std::runtime_error("ByteLevelBpeTokenizer: empty vocabulary");
 }
 
+// Apply the checkpoint's isolated splits in order. Later passes can split
+// a previous match but never join across a boundary (notably CR/LF).
+static std::vector<std::string> deepseek_pieces(const std::string& text,
+        const std::vector<uint32_t>& cp, const std::vector<size_t>& off,
+        const std::vector<unsigned char>& classes) {
+    // The byte-level decoder can also return out-of-range code points for
+    // malformed four-byte input. Keep their original bytes for BPE.
+    auto matches = [&](size_t i, unsigned mask) {
+        return cp[i] < classes.size() && (classes[cp[i]] & mask);
+    };
+    std::vector<bool> cut(cp.size() + 1);
+    cut.front() = cut.back() = true;
+    for (size_t i = 0; i < cp.size(); ++i)
+        if (cp[i] == '\r' || cp[i] == '\n') cut[i] = cut[i+1] = true;
+    auto isolate = [&](unsigned mask, bool leading_space) {
+        for (size_t i = 0; i < cp.size();) {
+            size_t end = i;
+            if (leading_space && unicode::is_whitespace(cp[i]) && !cut[i+1]) ++end;
+            if (!matches(end, mask)) {
+                ++i;
+                continue;
+            }
+            do { ++end; } while (!cut[end] && matches(end, mask));
+            cut[i] = cut[end] = true;
+            i = end;
+        }
+    };
+    isolate(1, true);
+    isolate(2, true);
+    // Split trailing whitespace within each current piece.
+    for (size_t i = 0; i < cp.size(); ++i) {
+        if (!cut[i+1]) continue;
+        size_t start = i + 1;
+        while (start && unicode::is_whitespace(cp[start-1])) {
+            --start;
+            if (cut[start]) break;
+        }
+        cut[start] = true;
+    }
+    isolate(4, false);
+    std::vector<std::string> result;
+    size_t start = 0;
+    for (size_t i = 0; i < cp.size(); ++i) {
+        if (unicode::is_number(cp[i])) cut[i] = cut[i+1] = true;
+        if (cut[i] && i > start) {
+            result.push_back(text.substr(off[start], off[i] - off[start]));
+            start = i;
+        }
+    }
+    if (start < cp.size()) result.push_back(text.substr(off[start]));
+    return result;
+}
+
 std::vector<std::string> ByteLevelBpeTokenizer::pre_tokenize(const std::string& text) const {
     std::vector<size_t> off;
     const std::vector<uint32_t> cps = unicode::decode_utf8(text, &off);
     off.push_back(text.size());
+    if (!data_.deepseek_classes.empty())
+        return deepseek_pieces(text, cps, off, data_.deepseek_classes);
 
     std::vector<std::string> pieces;
     size_t i = 0;

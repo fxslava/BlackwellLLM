@@ -20,6 +20,7 @@
 
 #include "blackwell/tokenizer.h"
 #include "tokenizer/bpe_tokenizer.h"
+#include "tokenizer/unicode.h"
 #include "tokenizer/tiktoken_tokenizer.h"
 
 namespace blackwell {
@@ -27,6 +28,42 @@ namespace blackwell {
 namespace {
 
 using nlohmann::json;
+
+// Read the Lite tokenizer's literal character ranges. No general regex
+// execution. The three classes include supplementary-plane letters.
+std::vector<unsigned char> deepseek_classes(const json& tokenizer) {
+    const auto& seq = tokenizer.at("pre_tokenizer").at("pretokenizers");
+    const auto pattern = [&](size_t i) {
+        const auto& step = seq.at(i);
+        if (step.at("type") != "Split" || step.at("behavior") != "Isolated" || step.at("invert") != false)
+            throw std::runtime_error("DeepSeek V2: expected isolated splits");
+        return step.at("pattern").at("Regex").get<std::string>();
+    };
+    if (seq.size() != 7 || pattern(0) != "[\r\n]" || pattern(3) != "\\s+$" ||
+        seq.at(5).at("type") != "Digits" || seq.at(5).at("individual_digits") != true ||
+        seq.at(6).at("type") != "ByteLevel" || seq.at(6).at("use_regex") != false)
+        throw std::runtime_error("DeepSeek V2: unexpected pre-tokenizer");
+    std::vector<unsigned char> classes(0x110000);
+    for (size_t n : {1u, 2u, 4u}) {
+        const auto re = pattern(n);
+        const std::string prefix = n == 4 ? "[" : "\\s?[";
+        if (!re.starts_with(prefix) || !re.ends_with("]+") || re.size() > 4096)
+            throw std::runtime_error("DeepSeek V2: unsupported character class");
+        const auto chars = unicode::decode_utf8(re.substr(prefix.size(), re.size() - prefix.size() - 2));
+        for (size_t i = 0; i < chars.size(); ++i) {
+            const auto first = chars[i];
+            auto last = first;
+            if (i + 2 < chars.size() && chars[i+1] == '-') {
+                i += 2;
+                last = chars[i];
+            }
+            if (last < first || last >= classes.size())
+                throw std::runtime_error("DeepSeek V2: bad character range");
+            for (auto c = first; c <= last; ++c) classes[c] |= static_cast<unsigned char>(n);
+        }
+    }
+    return classes;
+}
 
 std::optional<json> load_json_if_present(const std::filesystem::path& path) {
     std::ifstream f(path);
@@ -381,6 +418,13 @@ std::unique_ptr<ITokenizer> TokenizerFactory::create(const std::string& model_di
     }
 
     auto tmpl = ChatTemplateFactory::from_jinja_source(chat_template_src, bos_name);
+    if (tmpl && tmpl->name() == "deepseek_v2") {
+        if (eos_name != "<\357\275\234end\342\226\201of\342\226\201sentence\357\275\234>" ||
+            data.special_tokens.bos < 0 || data.special_tokens.eos < 0)
+            throw std::runtime_error("DeepSeek V2: missing BOS/EOS");
+        data.deepseek_classes = deepseek_classes(tj);
+        data.max_digit_run = 1;
+    }
     // Some Qwen3.5 generation configs list only end-of-text. A completed
     // assistant turn must also stop at the tokenizer's own EOS (im_end).
     if (tmpl && tmpl->name() == "qwen_thinking") {

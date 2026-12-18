@@ -16,7 +16,11 @@ void scatter_add(const float* packed, const int* routes, const float* scores,
 void expert_swiglu(const float* gate, const float* up, size_t stride,
                    size_t rows, size_t width, float* activated);
 
-// Gate the shared branch in place and add the combined FFN to residual once.
+// Row-major E4M3, one scale per projection. Gate/up share a stacked GEMV.
+void expert_e4m3_gemv(const void* weights, const float* scales, const float* x, float* y,
+                      size_t rows, size_t outputs, size_t inputs, size_t projection_rows);
+
+// Null logits mean an unconditional shared branch.
 void finish_ffn(const float* routed, float* shared, const float* gate_logits,
                 size_t rows, size_t hidden, float* residual);
 

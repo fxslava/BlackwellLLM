@@ -46,13 +46,14 @@ public:
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
 
-    // Enqueue all consumers on the default stream before release(). Its
+    // A view expires at release() or clear(). Enqueue all consumers on
+    // the default stream before release(). Its
     // last-use event lets a later eviction proceed without a device-wide sync.
     [[nodiscard]] ExpertView acquire(size_t layer, int expert);
     void release();
 
     // Drain both streams and discard all views, including an outstanding view
-    // on cancellation. Retains allocated buffers and lifetime statistics.
+    // on cancellation. Returns exclusive GPU owners to RAM, retaining stats.
     void clear();
     CacheStats stats() const noexcept;
 

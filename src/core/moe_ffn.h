@@ -12,7 +12,7 @@ namespace blackwell::moe {
 
 class ExpertCache;
 
-// Reusable BF16 expert execution for one token or a whole prefill tile.
+// Reusable BF16 or tensorwise E4M3 expert execution for one token or a whole prefill tile.
 // The engine owns arena and cache. No weight pointers survive a call.
 class Ffn {
 public:

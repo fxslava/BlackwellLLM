@@ -47,7 +47,7 @@ Ffn::Ffn(const ModelConfig& cfg, size_t capacity)
 }
 
 void Ffn::group_routes(size_t rows) {
-    // The disk cache needs the selected IDs on the host. A stable counting
+    // The expert cache needs the selected IDs on the host. A stable counting
     // sort is O(rows*k + experts). Only route indices cross back to the GPU.
     const size_t pairs = rows * moe_.top_k;
     auto* ids = static_cast<int*>(host_routes_.base());
@@ -69,7 +69,7 @@ void Ffn::group_routes(size_t rows) {
 
 void Ffn::forward(VRAMArena& arena, ExpertCache& cache, size_t layer, size_t rows,
                   const float* normalized, float* residual) {
-    if (!normalized || !residual || !rows || rows > capacity_ || layer >= layers_)
+    if (!normalized || !residual || !rows || rows > capacity_ || layer < moe_.dense_prefix || layer >= layers_)
         throw std::invalid_argument("MoE FFN input, layer, or token count out of range");
 
     const size_t h = hidden_, k = moe_.top_k, e = moe_.num_experts;
@@ -77,15 +77,16 @@ void Ffn::forward(VRAMArena& arena, ExpertCache& cache, size_t layer, size_t row
     arena.ensure_layer_ready(static_cast<int>(layer));
     const auto base = prefix_ + std::to_string(layer) + ".mlp.";
     const auto* gate = arena.get_weight_ptr(base + "gate.weight");
-    const auto* shared_gate = arena.get_weight_ptr(base + "shared_expert.gate_proj.weight");
-    const auto* shared_up = arena.get_weight_ptr(base + "shared_expert.up_proj.weight");
-    const auto* shared_down = arena.get_weight_ptr(base + "shared_expert.down_proj.weight");
-    const auto* shared_scale = arena.get_weight_ptr(base + "shared_expert_gate.weight");
+    const auto shared = base + (moe_.gated_shared ? "shared_expert." : "shared_experts.");
+    const auto* shared_gate = arena.get_weight_ptr(shared + "gate_proj.weight");
+    const auto* shared_up = arena.get_weight_ptr(shared + "up_proj.weight");
+    const auto* shared_down = arena.get_weight_ptr(shared + "down_proj.weight");
+    const auto* shared_scale = moe_.gated_shared ? arena.get_weight_ptr(base + "shared_expert_gate.weight") : nullptr;
 
     launch_bf16_gemv_batched(gate, normalized, logits_, e, h, rows);
     CUDA_CHECK_THROW(cudaGetLastError());
     CUDA_CHECK_THROW(launch_router_topk(logits_, ids_, scores_, static_cast<int>(rows),
-                                        static_cast<int>(e), static_cast<int>(k)));
+                                        static_cast<int>(e), static_cast<int>(k), nullptr, moe_.normalize_topk));
     group_routes(rows);
     CUDA_CHECK_THROW(cudaMemsetAsync(routed_.get(), 0, rows * h * sizeof(float)));
 
@@ -100,9 +101,15 @@ void Ffn::forward(VRAMArena& arena, ExpertCache& cache, size_t layer, size_t row
         CUDA_CHECK_THROW(cudaGetLastError());
         const auto weights = cache.acquire(layer, static_cast<int>(id));
         // No throwing calls between acquisition and recording last use.
-        launch_bf16_gemv_batched(weights.gate_up, packed_, gate_up_, 2 * width, h, count);
+        if (weights.scales)
+            expert_e4m3_gemv(weights.gate_up, weights.scales, packed_, gate_up_, count, 2 * width, h, width);
+        else
+            launch_bf16_gemv_batched(weights.gate_up, packed_, gate_up_, 2 * width, h, count);
         expert_swiglu(gate_up_, gate_up_.get() + width, 2 * width, count, width, activated_);
-        launch_bf16_gemv_batched(weights.down, activated_, shared_, h, width, count);
+        if (weights.scales)
+            expert_e4m3_gemv(weights.down, weights.scales + 2, activated_, shared_, count, h, width, h);
+        else
+            launch_bf16_gemv_batched(weights.down, activated_, shared_, h, width, count);
         cache.release();
         CUDA_CHECK_THROW(cudaGetLastError());
         scatter_add(shared_, group, scores_, count, h, k, routed_);
@@ -114,9 +121,9 @@ void Ffn::forward(VRAMArena& arena, ExpertCache& cache, size_t layer, size_t row
     launch_bf16_gemv_batched(shared_up, normalized, up, shared_width, h, rows);
     expert_swiglu(gate_up_, up, shared_width, rows, shared_width, activated_);
     launch_bf16_gemv_batched(shared_down, activated_, shared_, h, shared_width, rows);
-    launch_bf16_gemv_batched(shared_scale, normalized, shared_logits_, 1, h, rows);
+    if (shared_scale) launch_bf16_gemv_batched(shared_scale, normalized, shared_logits_, 1, h, rows);
     CUDA_CHECK_THROW(cudaGetLastError());
-    finish_ffn(routed_, shared_, shared_logits_, rows, h, residual);
+    finish_ffn(routed_, shared_, shared_scale ? shared_logits_.get() : nullptr, rows, h, residual);
     CUDA_CHECK_THROW(cudaGetLastError());
 }
 

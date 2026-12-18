@@ -348,10 +348,10 @@ void ExpertCache::release() {
 void ExpertCache::clear() {
     auto& cache = *impl_;
     cache.faulted = true;
+    cache.borrowed = nullptr;
     CUDA_CHECK_THROW(cudaStreamSynchronize(cache.transfer));
     CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
     for (auto& slot : cache.slots) cache.retire(slot);
-    cache.borrowed = nullptr;
     cache.faulted = false;
 }
 

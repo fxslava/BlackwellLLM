@@ -6,6 +6,16 @@
 
 namespace blackwell::moe {
 
+// Complete checkpoint schema, separate from the Qwen hybrid decoder.
+// Only resident may be handed to VRAMArena.
+struct Dsv2Checkpoint {
+    explicit Dsv2Checkpoint(const std::string& index);
+    ModelConfig config;
+    SafetensorsLoader resident;
+    SafetensorsLoader experts;
+    size_t resident_bytes = 0;
+};
+
 // Internal test-only prefix. Construction checks the entire expected tensor
 // contract before any engine buffer is allocated. No generation head exists.
 struct DecoderSlice {
