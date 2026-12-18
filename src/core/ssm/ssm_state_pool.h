@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include "common.h"          // CUDA_CHECK
+#include "../device_buffer.h"
 #include "blackwell/config.h"   // ModelConfig::LinearAttnConfig
 
 // ============================================================================
@@ -73,19 +74,12 @@ public:
         if (max_sequences <= 0) throw std::invalid_argument("SsmStatePool: max_sequences must be > 0");
         m_rec_stride  = m_geo.rec_elems_per_seq();
         m_conv_stride = m_geo.conv_elems_per_seq();
-        const size_t rec_bytes  = (size_t)m_max_seqs * m_rec_stride  * sizeof(float);
-        const size_t conv_bytes = (size_t)m_max_seqs * m_conv_stride * sizeof(float);
-        // One allocation per sub-arena; zero-init == empty history for every seq.
-        if (rec_bytes) {
-            CUDA_CHECK_THROW(cudaMalloc(&m_d_rec, rec_bytes));
-            CUDA_CHECK_THROW(cudaMemset(m_d_rec, 0, rec_bytes));
-        }
-        if (conv_bytes) {
-            CUDA_CHECK_THROW(cudaMalloc(&m_d_conv, conv_bytes));
-            CUDA_CHECK_THROW(cudaMemset(m_d_conv, 0, conv_bytes));
-        }
+        // The first allocation must unwind even when the second fails.
+        m_d_rec.allocate(static_cast<size_t>(max_sequences) * m_rec_stride);
+        m_d_conv.allocate(static_cast<size_t>(max_sequences) * m_conv_stride);
+        m_d_rec.zero();
+        m_d_conv.zero();
     }
-    ~SsmStatePool() { cudaFree(m_d_rec); cudaFree(m_d_conv); }
     SsmStatePool(const SsmStatePool&) = delete;
     SsmStatePool& operator=(const SsmStatePool&) = delete;
 
@@ -156,8 +150,7 @@ private:
     SsmGeometry m_geo;
     int    m_max_seqs;
     size_t m_rec_stride = 0, m_conv_stride = 0;
-    float* m_d_rec  = nullptr;
-    float* m_d_conv = nullptr;
+    DeviceBuffer<float> m_d_rec, m_d_conv;
 };
 
 }} // namespace blackwell::ssm

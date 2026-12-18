@@ -10,13 +10,14 @@ void launch_rmsnorm_residual_kernel(float* d_x,
 
 // add_unit_offset: when true, multiply by (1 + weight) in fp32 and latch once
 // (Qwen3.5 zero-centered RMSNorm). When false, legacy Llama/Qwen2.5 semantics.
+// fp32_activations keeps the normalized result in FP32 for the sparse reference path.
 void launch_rmsnorm_kernel(const float* d_input,
                            float* d_output,
                            const void* d_weight,
                            size_t seq_len,
                            size_t hidden_dim,
                            float eps = 1e-5f,
-                           bool add_unit_offset = false);
+                           bool add_unit_offset = false, bool fp32_activations = false);
 
 // GLM-4-0414 sandwich norms: normalize the sub-layer output and ACCUMULATE it
 // into the residual stream (d_accum += norm(d_input) * w, fp32 add, exactly like

@@ -8,6 +8,9 @@
 #include "ops_dispatcher.h"
 #include "kv_cache/ikv_cache_manager.h"
 #include "ssm/ssm_state_pool.h"
+#include "moe_slice.h"
+#include "moe_ffn.h"
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -162,6 +165,14 @@ struct BlackwellEngine::Impl {
     size_t m_tq_scale_layer_stride  = 0;   // floats per layer, each scale plane
     size_t m_tq_exact_layer_stride  = 0;   // floats per layer, each exact plane
 
+    // White-box prefixes only. Destroy the cache first so its copy and
+    // last-use events drain before FFN scratch and resident weights go away.
+    std::unique_ptr<blackwell::moe::Ffn> m_moe_ffn;
+    std::unique_ptr<blackwell::moe::ExpertCache> m_moe_cache;
+    std::function<void(size_t layer, size_t pos, size_t rows)> m_moe_probe;
+    explicit Impl(blackwell::moe::DecoderSlice&& slice);
+    void reset_slice();
+
     Impl(const std::string& index_path, const blackwell::InferenceConfig& request,
          const blackwell::RuntimeOverrides& overrides);
     // Device buffers release themselves (DeviceBuffer RAII); the out-of-line
@@ -273,4 +284,12 @@ struct BlackwellEngine::Impl {
     blackwell::EngineStatus step_mlp_projections(int layer_idx);
     blackwell::EngineStatus step_mlp_out(int layer_idx);
     blackwell::EngineStatus step_final_ops();
+
+private:
+    Impl(const std::string& index_path, const blackwell::InferenceConfig& request,
+         const blackwell::RuntimeOverrides& overrides, blackwell::moe::DecoderSlice* slice);
+    int m_slice_next = 0;  // -1 after a partial pass, until reset_slice()
+    blackwell::EngineStatus begin_slice(const int* tokens, int pos, int rows,
+                                        int seq_id, bool want_logits);
+    blackwell::EngineStatus step_moe(int layer, int pos, int rows);
 };

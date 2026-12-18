@@ -107,7 +107,8 @@ void launch_kv_append_batched(const float* d_K, const float* d_V,
 void launch_full_attention_decode(const float* d_Q, const float* d_K_cache,
                                   const float* d_V_cache, float* d_O, int pos,
                                   int q_heads, int kv_heads, int head_dim,
-                                  int max_seq_len);
+                                  int max_seq_len,
+                                  bool fp32_activations = false);
 
 // Token-batched sibling over d_Q / d_O [num_tokens, q_heads, head_dim]: block
 // (head, t) runs the same online softmax over 0..start_pos+t, which IS the causal
@@ -119,7 +120,8 @@ void launch_full_attention_decode_batched(const float* d_Q, const float* d_K_cac
                                           const float* d_V_cache, float* d_O,
                                           int start_pos, int q_heads, int kv_heads,
                                           int head_dim, int max_seq_len,
-                                          int num_tokens, cudaStream_t stream = 0);
+                                          int num_tokens, cudaStream_t stream = 0,
+                                          bool fp32_activations = false);
 
 // Gate the attention context: d_O[i] *= sigmoid(d_gate[i]) over `n` elements.
 void launch_gate_sigmoid_mul(float* d_O, const float* d_gate, int n);

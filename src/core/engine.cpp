@@ -32,6 +32,8 @@
 
 using blackwell::EngineStatus;
 
+static EngineStatus status_from_current_exception(const char* op) noexcept;
+
 // RUNTIME-tier CUDA check (Hybrid error doctrine, Roadmap #2): the decode hot
 // loop never throws -- a CUDA failure is logged once and becomes an
 // EngineStatus that ripples up by return value (ENGINE_TRY), translated to an
@@ -103,18 +105,44 @@ static size_t resolve_token_capacity(const ModelConfig& config,
     return std::max(rt.max_sequences, std::min(rt.max_seq_len, kPrefillTile));
 }
 
+// The prefix has passed DecoderSlice's tensor and budget checks. Keep its
+// fixed plan independent of CLI/environment residency and KV overrides.
+static blackwell::RuntimeConfig slice_runtime(const ModelConfig& config) {
+    using blackwell::moe::DecoderSlice;
+    if (!config.moe.enabled() || !config.attn_output_gate ||
+        (config.max_position_embeddings && config.max_position_embeddings < DecoderSlice::context))
+        throw std::invalid_argument("Unsupported MoE decoder slice or context");
+    blackwell::RuntimeConfig rt;
+    rt.max_seq_len = DecoderSlice::context;
+    rt.kv_mode = BlackwellEngine::KVCacheMode::Paged;
+    rt.paged_branch_factor = 1;
+    rt.uses_dedicated_full_attention = true;
+    rt.num_gpu_layers = config.num_layers; // only non-routed weights enter the arena
+    rt.batched_gemm_threshold = DecoderSlice::tile + 1; // keep FP32 GEMV on prefill
+    return rt;
+}
+
+BlackwellEngine::Impl::Impl(blackwell::moe::DecoderSlice&& slice)
+    : Impl(slice.index_path, {}, {}, &slice) {}
+
+BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::InferenceConfig& request,
+                            const blackwell::RuntimeOverrides& overrides)
+    : Impl(index_path, request, overrides, nullptr) {}
+
 // Initializer list mirrors the declaration order in engine_impl.h: members are
 // constructed in declaration order regardless of the list. The tier-3 RuntimeConfig
 // (m_runtime) is built and validated FIRST so `arena` and the KV manager can size
 // themselves from a single resolved plan instead of loose ad-hoc args.
 BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::InferenceConfig& request,
-                            const blackwell::RuntimeOverrides& overrides)
-    : m_config(ConfigLoader::load_from_json(
+                            const blackwell::RuntimeOverrides& overrides,
+                            blackwell::moe::DecoderSlice* slice)
+    : m_config(slice ? std::move(slice->config) : ConfigLoader::load_from_json(
           (std::filesystem::path(index_path).parent_path() / "config.json").string())),
       m_caps(blackwell::derive_capabilities(m_config)),
-      m_runtime(blackwell::build_and_validate_runtime(m_config, m_caps, request, overrides)),
+      m_runtime(slice ? slice_runtime(m_config)
+                      : blackwell::build_and_validate_runtime(m_config, m_caps, request, overrides)),
       m_token_capacity(resolve_token_capacity(m_config, m_caps, m_runtime)),
-      loader(index_path),
+      loader(slice ? std::move(slice->resident) : SafetensorsLoader(index_path)),
       arena(index_path, loader, m_config, m_runtime.max_seq_len, m_runtime.num_gpu_layers,
             overrides.load_progress, m_token_capacity),
       dispatcher(arena, m_config, m_runtime.batched_gemm_threshold)
@@ -155,7 +183,7 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
     // One logits row per active token: batched decode leaves [batch, vocab] here
     // and samples each row; every single-row path (run_token, run_chunk,
     // last_token_probability) uses row 0, so widening is transparent to them.
-    d_logits.allocate(tc * m_config.vocab_size);
+    if (!slice) d_logits.allocate(tc * m_config.vocab_size);
     d_next_token.allocate(tc);
 
     // Resident pool may be empty when every layer is offloaded to host RAM.
@@ -195,7 +223,7 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
     // compress_kv; this closes the remaining door, where a kv_mode override alone
     // makes the cache branching-capable.
     m_caps.supports_cow_branching =
-        kv_mgr->supports_branching() && !m_runtime.compressed_kv;
+        !slice && kv_mgr->supports_branching() && !m_runtime.compressed_kv;
 
     // Concurrent-branch capacity for the physically-snapshotted hybrid state
     // stores (the SSM recurrent/conv pool + the gated full-attention cache).
@@ -385,11 +413,54 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
             d_full_v_cache.zero();
         }
     }
+    if (slice) {
+        m_moe_ffn = std::make_unique<blackwell::moe::Ffn>(m_config, tc);
+        m_moe_cache = std::make_unique<blackwell::moe::ExpertCache>(
+            m_config, slice->experts, slice->slots);
+    }
 }
 
 // Every owned device buffer is a DeviceBuffer member: they free themselves in
 // reverse declaration order. d_X_accum / d_X_norm are non-owning arena views.
 BlackwellEngine::Impl::~Impl() = default;
+
+void BlackwellEngine::Impl::reset_slice() {
+    if (!m_moe_cache) throw std::logic_error("reset_slice requires a decoder prefix");
+    m_slice_next = -1;
+    m_moe_cache->clear();
+    kv_mgr->rewind(0, 0);
+    if (ssm_state) ssm_state->reset(0);
+    d_full_k_cache.zero();
+    d_full_v_cache.zero();
+    m_slice_next = 0;
+}
+
+EngineStatus BlackwellEngine::Impl::begin_slice(const int* tokens, int pos, int rows,
+                                                int seq_id, bool want_logits) {
+    if (want_logits) return EngineStatus::InvalidConfig;
+    if (!tokens || seq_id != 0 || pos < 0 || rows < 1 ||
+        static_cast<size_t>(rows) > m_token_capacity ||
+        static_cast<size_t>(pos) + rows > m_runtime.max_seq_len)
+        return EngineStatus::InvalidArgument;
+    for (int t = 0; t < rows; ++t)
+        if (tokens[t] < 0 || static_cast<size_t>(tokens[t]) >= m_config.vocab_size)
+            return EngineStatus::InvalidArgument;
+    if (pos != m_slice_next) return EngineStatus::StateMismatch;
+    // Attention mutates state before the first expert read. A failed pass
+    // must not be resumed on top of partially advanced SSM/KV.
+    m_slice_next = -1;
+    return EngineStatus::Success;
+}
+
+EngineStatus BlackwellEngine::Impl::step_moe(int layer, int pos, int rows) {
+    try {
+        m_moe_ffn->forward(arena, *m_moe_cache, layer, rows, d_X_norm, d_X_accum);
+    } catch (...) {
+        return status_from_current_exception("MoE FFN");
+    }
+    if (m_moe_probe) m_moe_probe(layer, pos, rows);
+    return EngineStatus::Success;
+}
 
 // ============================================================================
 // STAGE 1: Embedding
@@ -562,7 +633,7 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention(int layer_idx, int pos
     { PROF_SCOPE("dec la.norm");
     launch_rmsnorm_kernel(d_X_accum, d_X_norm,
                           arena.get_weight_ptr(base + "input_layernorm.weight"),
-                          1, m_config.hidden_dim, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+                          1, m_config.hidden_dim, m_config.rms_norm_eps, m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
     }
 
     // 2. in-projections. qkv/z are symmetric int4 (dispatcher); a/b are bf16 GEMVs
@@ -688,7 +759,7 @@ EngineStatus BlackwellEngine::Impl::step_full_attention(int layer_idx, int pos, 
     { PROF_SCOPE("dec fa.norm");
     launch_rmsnorm_kernel(d_X_accum, d_X_norm,
                           arena.get_weight_ptr(base + "input_layernorm.weight"),
-                          1, m_config.hidden_dim, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+                          1, m_config.hidden_dim, m_config.rms_norm_eps, m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
     }
 
     // 2. projections. q_proj emits [Hq, 2*Dh] (query|gate); k/v emit [Hkv, Dh].
@@ -704,9 +775,9 @@ EngineStatus BlackwellEngine::Impl::step_full_attention(int layer_idx, int pos, 
 
     // 4. per-head q_norm / k_norm (RMSNorm over head_dim, same 1+weight offset).
     launch_rmsnorm_kernel(d_Q, d_Q, arena.get_weight_ptr(sa + "q_norm.weight"),
-                          Hq, Dh, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+                          Hq, Dh, m_config.rms_norm_eps, m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
     launch_rmsnorm_kernel(d_K, d_K, arena.get_weight_ptr(sa + "k_norm.weight"),
-                          Hkv, Dh, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+                          Hkv, Dh, m_config.rms_norm_eps, m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
 
     // 5. partial rotate_half RoPE on Q and K (identity at pos 0). NOTE: the config
     //    requests interleaved M-RoPE, which this 1D kernel does not implement, so
@@ -732,7 +803,7 @@ EngineStatus BlackwellEngine::Impl::step_full_attention(int layer_idx, int pos, 
         const int msl = (int)arena.get_max_seq_len();
         launch_kv_append(d_K, d_V, d_k_cache, d_v_cache, pos, Hkv, Dh, msl);
         launch_full_attention_decode(d_Q, d_k_cache, d_v_cache, d_Attn_out, pos,
-                                     Hq, Hkv, Dh, msl);
+                                     Hq, Hkv, Dh, msl, m_moe_ffn != nullptr);
     }
     }
 
@@ -755,7 +826,7 @@ EngineStatus BlackwellEngine::Impl::step_mlp_norm(int layer_idx) {
     if (half_weights_are_fp16(m_config)) {
         launch_rmsnorm_fp16_kernel(d_X_accum, d_X_norm, d_w, 1, m_config.hidden_dim, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
     } else {
-        launch_rmsnorm_kernel(d_X_accum, d_X_norm, d_w, 1, m_config.hidden_dim, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+        launch_rmsnorm_kernel(d_X_accum, d_X_norm, d_w, 1, m_config.hidden_dim, m_config.rms_norm_eps, m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
     }
     return EngineStatus::Success;
 }
@@ -811,6 +882,7 @@ EngineStatus BlackwellEngine::Impl::step_mlp_out(int layer_idx) {
 // STAGE 4: Final Operations
 // ============================================================================
 EngineStatus BlackwellEngine::Impl::step_final_ops() {
+    if (m_moe_ffn) return EngineStatus::InvalidConfig;
     PROF_SCOPE("lm_head + final norm");
     const void* d_w = arena.get_weight_ptr(m_config.weight_prefix + "norm.weight");
     const bool fp16_w = half_weights_are_fp16(m_config);
@@ -979,6 +1051,7 @@ int BlackwellEngine::branch_capacity() const noexcept { return pImpl->m_branch_c
 // (the single largest GEMV in the model) is skipped per prompt token.
 // ============================================================================
 EngineStatus BlackwellEngine::Impl::run_token(int token_id, int pos, int seq_id, bool want_logits) {
+    if (m_moe_ffn) ENGINE_TRY(begin_slice(&token_id, pos, 1, seq_id, want_logits));
     auto* impl = this;
     const size_t max_seq_len = impl->arena.get_max_seq_len();
     if (pos < 0 || static_cast<size_t>(pos) >= max_seq_len) {
@@ -1026,10 +1099,15 @@ EngineStatus BlackwellEngine::Impl::run_token(int token_id, int pos, int seq_id,
 
         // The MLP block is identical for both layer kinds.
         ENGINE_TRY(impl->step_mlp_norm(i));
+        if (m_moe_ffn) {
+            ENGINE_TRY(step_moe(i, pos, 1));
+            continue;
+        }
         ENGINE_TRY(impl->step_mlp_projections(i));
         ENGINE_TRY(impl->step_mlp_out(i));
     }
 
+    if (m_moe_ffn) m_slice_next = pos + 1;
     if (want_logits)
         ENGINE_TRY(impl->step_final_ops());
     return EngineStatus::Success;
@@ -1063,9 +1141,9 @@ EngineStatus BlackwellEngine::Impl::run_chunk(const int* token_ids, int start_po
                   << " (caller must tile the delta)\n";
         return EngineStatus::InvalidArgument;
     }
-    if (start_pos < 0 || static_cast<size_t>(start_pos + num_tokens) > msl) {
+    if (start_pos < 0 || static_cast<size_t>(start_pos) + num_tokens > msl) {
         std::cerr << "[blackwell_core] run_chunk: positions [" << start_pos << ", "
-                  << (start_pos + num_tokens) << ") exceed KV capacity " << msl << "\n";
+                  << (static_cast<int64_t>(start_pos) + num_tokens) << ") exceed KV capacity " << msl << "\n";
         return EngineStatus::InvalidArgument;
     }
     // Hybrid (SSM / gated full-attention) models take the dedicated chunked path:
@@ -1214,6 +1292,7 @@ EngineStatus BlackwellEngine::Impl::run_chunk(const int* token_ids, int start_po
 EngineStatus BlackwellEngine::Impl::run_chunk_hybrid(const int* token_ids, int start_pos,
                                                      int num_tokens, int seq_id,
                                                      bool want_logits) {
+    if (m_moe_ffn) ENGINE_TRY(begin_slice(token_ids, start_pos, num_tokens, seq_id, want_logits));
     const size_t H = m_config.hidden_dim;
     const bool fp16_w = half_weights_are_fp16(m_config);
     const int N = num_tokens;
@@ -1256,14 +1335,18 @@ EngineStatus BlackwellEngine::Impl::run_chunk_hybrid(const int* token_ids, int s
             return EngineStatus::InvalidConfig;
         }
 
-        // --- MLP (batched), byte-for-byte the dense run_chunk MLP block ---
+        // Normalize once before dispatching either FFN.
         {
             PROF_SCOPE("pf mlp.norm");
             const void* w = arena.get_weight_ptr(lp + "post_attention_layernorm.weight");
             if (fp16_w) launch_rmsnorm_fp16_kernel(d_X_accum, d_X_norm, w, N, H,
                                                    m_config.rms_norm_eps, m_config.norm_add_unit_offset);
             else        launch_rmsnorm_kernel(d_X_accum, d_X_norm, w, N, H,
-                                              m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+                                              m_config.rms_norm_eps, m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
+        }
+        if (m_moe_ffn) {
+            ENGINE_TRY(step_moe(i, start_pos, N));
+            continue;
         }
         { PROF_SCOPE("pf mlp.gate_up");
         dispatcher.forward(lp + "mlp.gate_proj", d_X_norm, d_Gate, m_config.intermediate_dim, H,
@@ -1279,6 +1362,7 @@ EngineStatus BlackwellEngine::Impl::run_chunk_hybrid(const int* token_ids, int s
         }
     }
 
+    if (m_moe_ffn) m_slice_next = start_pos + N;
     // 3. Final norm + lm_head for the LAST token only (its logits drive sampling).
     if (want_logits) {
         float* last_hidden = d_X_accum + static_cast<size_t>(N - 1) * H;
@@ -1330,7 +1414,7 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention_chunk(int layer_idx, i
     { PROF_SCOPE("pf la.norm");
     launch_rmsnorm_kernel(d_X_accum, d_X_norm,
                           arena.get_weight_ptr(base + "input_layernorm.weight"),
-                          N, hidden, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+                          N, hidden, m_config.rms_norm_eps, m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
     }
 
     // 2. batched in-projections (qkv/z via the dispatcher; a/b are small bf16 GEMVs
@@ -1436,7 +1520,7 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
     { PROF_SCOPE("pf fa.norm");
     launch_rmsnorm_kernel(d_X_accum, d_X_norm,
                           arena.get_weight_ptr(base + "input_layernorm.weight"),
-                          N, hidden, m_config.rms_norm_eps, m_config.norm_add_unit_offset);
+                          N, hidden, m_config.rms_norm_eps, m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
     }
 
     // 2. batched projections. q_proj emits [N, 2*q_dim] (query|gate); k/v [N, kv_dim].
@@ -1468,10 +1552,10 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
     launch_qg_split_batched(d_QG, d_Q, d_gate, Hq, Dh, N);
     launch_rmsnorm_kernel(d_Q, d_Q, arena.get_weight_ptr(sa + "q_norm.weight"),
                           (size_t)N * Hq, Dh, m_config.rms_norm_eps,
-                          m_config.norm_add_unit_offset);
+                          m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
     launch_rmsnorm_kernel(d_K, d_K, arena.get_weight_ptr(sa + "k_norm.weight"),
                           (size_t)N * Hkv, Dh, m_config.rms_norm_eps,
-                          m_config.norm_add_unit_offset);
+                          m_config.norm_add_unit_offset, m_moe_ffn != nullptr);
     launch_rope_partial_inplace_batched(d_Q, start_pos, N, Hq,  Dh, rot,
                                         m_config.rope_theta, rope_scaling_from(m_config));
     launch_rope_partial_inplace_batched(d_K, start_pos, N, Hkv, Dh, rot,
@@ -1501,7 +1585,7 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
         launch_kv_append_batched(d_K, d_V, d_k_cache, d_v_cache, start_pos,
                                  Hkv, Dh, msl, N);
         launch_full_attention_decode_batched(d_Q, d_k_cache, d_v_cache, d_Attn_out,
-                                             start_pos, Hq, Hkv, Dh, msl, N);
+                                             start_pos, Hq, Hkv, Dh, msl, N, 0, m_moe_ffn != nullptr);
     }
     launch_gate_sigmoid_mul(d_Attn_out, d_gate, (int)((size_t)N * q_dim));
     }

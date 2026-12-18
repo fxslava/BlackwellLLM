@@ -266,7 +266,7 @@ __global__ void full_attention_decode_kernel(const float* __restrict__ Q,
                                              const float* __restrict__ V_cache,
                                              float* __restrict__ O, int pos,
                                              int kv_heads, int head_dim,
-                                             int max_seq_len, float scale) {
+                                             int max_seq_len, float scale, bool fp32_activations) {
     const int qh = blockIdx.x;
     const int tid = threadIdx.x;
     const int nwarp = blockDim.x >> 5;
@@ -300,30 +300,32 @@ __global__ void full_attention_decode_kernel(const float* __restrict__ Q,
         acc = acc * exp_prev + exp_score * V_cache[koff];
     }
 
-    O[qh * head_dim + tid] = fa_cast_bf16(acc / l);
+    O[qh * head_dim + tid] = fp32_activations ? acc / l : fa_cast_bf16(acc / l);
 }
 
 void launch_full_attention_decode(const float* d_Q, const float* d_K_cache,
                                   const float* d_V_cache, float* d_O, int pos,
                                   int q_heads, int kv_heads, int head_dim,
-                                  int max_seq_len) {
+                                  int max_seq_len,
+                                  bool fp32_activations) {
     const float scale = 1.0f / std::sqrt((float)head_dim);
     const int nwarp = head_dim >> 5;
     full_attention_decode_kernel<<<q_heads, head_dim, nwarp * sizeof(float)>>>(
-        d_Q, d_K_cache, d_V_cache, d_O, pos, kv_heads, head_dim, max_seq_len, scale);
+        d_Q, d_K_cache, d_V_cache, d_O, pos, kv_heads, head_dim, max_seq_len, scale, fp32_activations);
 }
 
 void launch_full_attention_decode_batched(const float* d_Q, const float* d_K_cache,
                                           const float* d_V_cache, float* d_O,
                                           int start_pos, int q_heads, int kv_heads,
                                           int head_dim, int max_seq_len,
-                                          int num_tokens, cudaStream_t stream) {
+                                          int num_tokens, cudaStream_t stream,
+                                          bool fp32_activations) {
     if (q_heads <= 0 || num_tokens <= 0) return;
     const float scale = 1.0f / std::sqrt((float)head_dim);
     const int nwarp = head_dim >> 5;
     const dim3 grid(static_cast<unsigned>(q_heads), static_cast<unsigned>(num_tokens));
     full_attention_decode_kernel<<<grid, head_dim, nwarp * sizeof(float), stream>>>(
-        d_Q, d_K_cache, d_V_cache, d_O, start_pos, kv_heads, head_dim, max_seq_len, scale);
+        d_Q, d_K_cache, d_V_cache, d_O, start_pos, kv_heads, head_dim, max_seq_len, scale, fp32_activations);
 }
 
 // ---------------------------------------------------------------------------

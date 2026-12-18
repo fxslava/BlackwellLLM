@@ -91,7 +91,7 @@ __global__ void rmsnorm_residual_bf16_weight_kernel(float* x,
 // like the GEMV kernels' residual epilogue). That is the GLM-4-0414 sandwich norm:
 // the sub-layer output is normalized and then JOINS the residual stream, so the
 // projection kernels' fused residual-accumulate cannot be used for those layers.
-template <typename WT, bool ACCUM = false>
+template <typename WT, bool ACCUM = false, bool FP32 = false>
 __global__ void rmsnorm_half_weight_kernel(const float* __restrict__ input,
                                            float* __restrict__ output,
                                            const WT* __restrict__ weight,
@@ -124,7 +124,9 @@ __global__ void rmsnorm_half_weight_kernel(const float* __restrict__ input,
     for (size_t idx = threadIdx.x; idx < hidden_dim; idx += blockDim.x) {
         float norm_val = cur_input[idx] * rsqrt;
         float out_val;
-        if (add_unit_offset) {
+        if (FP32) {
+            out_val = norm_val * (rms_to_fp32(weight[idx]) + (add_unit_offset ? 1.0f : 0.0f));
+        } else if (add_unit_offset) {
             // Qwen3_5RMSNorm: (x * (1 + w)).to(dtype) -- multiply in fp32, latch once
             // at the end (zero-centered weight). See modeling_qwen3_5.Qwen3_5RMSNorm.
             float mul_val = norm_val * (1.0f + rms_to_fp32(weight[idx]));
@@ -159,9 +161,14 @@ void launch_rmsnorm_kernel(const float* d_input,
                            size_t seq_len,
                            size_t hidden_dim,
                            float eps,
-                           bool add_unit_offset)
+                           bool add_unit_offset, bool fp32_activations)
 {
     const __nv_bfloat16* bf16_w = reinterpret_cast<const __nv_bfloat16*>(d_weight);
+    if (fp32_activations) {
+        rmsnorm_half_weight_kernel<__nv_bfloat16, false, true><<<seq_len, RMSNORM_BLOCK_SIZE>>>(
+            d_input, d_output, bf16_w, hidden_dim, eps, add_unit_offset);
+        return;
+    }
     rmsnorm_half_weight_kernel<__nv_bfloat16><<<seq_len, RMSNORM_BLOCK_SIZE>>>(d_input, d_output, bf16_w, hidden_dim, eps, add_unit_offset);
 }
 
