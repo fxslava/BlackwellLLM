@@ -42,8 +42,11 @@ __global__ void index_rope(float* rows, int first, int step) {
     const int pos = first + step * blockIdx.y;
     float* row = rows + (blockIdx.y * gridDim.x + blockIdx.x) * 128;
     const float freq = __frcp_rn(static_cast<float>(pow(1.0e7, double(d)/32.0)));
-    float s, c;
-    sincosf(pos * freq, &s, &c);
+    // Round the angle first. Fast-math sincosf loses phase at long prefixes.
+    const float angle = __fmul_rn(float(pos), freq);
+    double sd, cd;
+    sincos(double(angle), &sd, &cd);
+    const float s = float(sd), c = float(cd);
     const float a = row[d], b = row[d+32];
     row[d] = a*c - b*s;
     row[d+32] = b*c + a*s;
