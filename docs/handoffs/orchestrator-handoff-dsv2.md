@@ -4,6 +4,24 @@ Worktree `D:\Projects\BlackwellLLM-DSV2` on `codex/dsv2-exclusive-offload`. B1â€
 
 **Current scope.** An internal single-sequence decoder now computes logits through all 27 layers with a compressed 128-position cache. The existing smoke verifies four forced inputs. CLI and COM MoE generation remain guarded. No sampled or greedy answers were generated. No long-context, throughput or multi-sequence claim follows from this result.
 
+## Telemetry addendum | RTX 5070, one slot
+
+**Swap-bound.** With the four acceptance inputs, every acquire missed and none reread weights. The unprofiled run times forward calls only, except the forced FFN loop includes its checks. Wait counts and durations come from a separate Nsight Systems capture with matching copy counts. Each wait is a blocking staging stream sync. Its duration includes DMA.
+
+| Phase | Wall / CUDA event ms | Misses / evictions | Waits / blocked ms |
+| --- | ---: | ---: | ---: |
+| Forced eviction | 255.458 / 255.430 | 162 / 161 | 323 / 117.147 |
+| Prefill 4 | 688.759 / 688.768 | 446 / 445 | 891 / 316.201 |
+| Prefill 3 | 588.660 / 588.659 | 382 / 381 | 763 / 268.841 |
+| Forced fourth token | 243.880 / 243.883 | 156 / 156 | 312 / 109.162 |
+| Sequential replay, sum | 985.955 / 985.991 | 624 / 623 | 1247 / 437.242 |
+
+For prefill 4 / forced decode, Max-Plus service paths were 643.385 / 228.169 ms. Staging copies took 350.586 / 123.709 ms and DMA 269.044 / 94.164 ms. Together they consumed 89.0% / 87.8% of profiled wall (696.548 / 248.072 ms). Dispatch and other unassigned gaps were 53.162 / 19.903 ms. GPU kernels totaled 17.519 / 7.161 ms, including YaRN 0.041 / 0.040, MLA with norms and residual 2.786 / 1.991, MoE FFN 11.621 / 4.234 and final norm with logits 2.663 / 0.670. The model joins last use, host issue and stream order without adding the full wait to DMA. No tuning.
+
+Peak live CUDA device allocations were 2,581.69 MiB. Minimum phase-end free VRAM was 8,444 MiB, unchanged from baseline. Timed smoke and Golden each passed 1/1, validation 272/272, Qwen 15/15 and disk prefixes 4/4. The CLI guard returned 0x80004005 and exited 1 before READY.
+
+After the setup below, use `BLACKWELL_DSV2_TIMING=1` with the decoder smoke. The [analyzer](../../scripts/analyze_dsv2_cpm.py) includes capture commands and writes phase, layer and DAG CSVs beside the trace.
+
 ## MLA and YaRN acceptance
 
 The test guardian specified the contract before the three prototypes. Each received a short review before CMake registration. No autotuning, benchmark variants or hand-written PTX were used.

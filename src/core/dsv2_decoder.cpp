@@ -1,4 +1,5 @@
 #include "dsv2_decoder.h"
+#include "dsv2_trace.h"
 
 #include "kernels/bf16_linear.cuh"
 #include "kernels/dsv2_decoder.cuh"
@@ -97,6 +98,7 @@ void Decoder::run(const int* host_tokens, size_t pos, size_t rows) {
         CUDA_CHECK_THROW(cudaGetLastError());
     };
     for (size_t layer = 0; layer < config_.num_layers; ++layer) {
+        trace::Range span("ds/layer", layer);
         const auto base = prefix + "layers." + std::to_string(layer) + ".";
         normalize(base + "input_layernorm.weight");
         mla_.forward(arena_, layer, pos, rows, norm_, logits_);
@@ -110,6 +112,7 @@ void Decoder::run(const int* host_tokens, size_t pos, size_t rows) {
         if (probe) probe(layer, residual_.get(), layer == 0 ? nullptr : ffn_.ids());
     }
 
+    trace::Range head("ds/logits");
     normalize(prefix + "norm.weight");
     launch_bf16_gemv_batched(arena_.get_weight_ptr("lm_head.weight"), norm_, logits_,
                              config_.vocab_size, h, rows);
@@ -117,6 +120,7 @@ void Decoder::run(const int* host_tokens, size_t pos, size_t rows) {
 }
 
 void Decoder::dense(const std::string& base, size_t rows) {
+    trace::Range span("ds/dense");
     // Before the LM head the logits buffer can hold three [rows,10944]
     // planes. Down may reuse gate after the FP32 SwiGLU consumes it.
     const size_t h = config_.hidden_dim, width = config_.intermediate_dim;

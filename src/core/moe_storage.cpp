@@ -1,4 +1,5 @@
 #include "moe_storage.h"
+#include "dsv2_trace.h"
 #include "memory_pool.h"  // PinnedHostPool, DeviceBuffer, ModelConfig, SafetensorsLoader
 
 #include <algorithm>
@@ -205,7 +206,11 @@ struct ExpertCache::Impl {
         if (!incoming) throw std::logic_error("MoE: missing host owner");
         auto* upload = static_cast<uint8_t*>(pinned.base());
         auto* download = upload + stride;
-        std::memcpy(upload, incoming.get(), stride);
+        dsv2::trace::Range swap("ds/swap");
+        {
+            dsv2::trace::Range copy("ds/pack");
+            std::memcpy(upload, incoming.get(), stride);
+        }
         faulted = true;
         if (slot.expert >= 0) {
             CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer, slot.last_use.value, 0));
@@ -216,6 +221,7 @@ struct ExpertCache::Impl {
         CUDA_CHECK_THROW(cudaMemcpyAsync(dst, upload, stride, cudaMemcpyHostToDevice, transfer));
         CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
         if (restore) {
+            dsv2::trace::Range copy("ds/unpack");
             std::memcpy(incoming.get(), download, stride);
             host[index(slot.layer, slot.expert)] = std::move(incoming);
             ++counters.writebacks;

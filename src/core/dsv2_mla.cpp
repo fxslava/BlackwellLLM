@@ -1,4 +1,5 @@
 #include "dsv2_mla.h"
+#include "dsv2_trace.h"
 #include "memory_pool.h"
 #include "kernels/bf16_linear.cuh"
 #include "kernels/dsv2_mla.cuh"
@@ -63,7 +64,10 @@ void Mla::forward(VRAMArena& arena, size_t layer, size_t pos, size_t rows,
 
     auto* latent = latent_.get() + layer * capacity_ * 512;
     auto* rotary = rotary_.get() + layer * capacity_ * 64;
-    rotate(yarn_, q_, kv_a_, rotary + pos * 64, pos, rows, capacity_);
+    {
+        trace::Range span("ds/yarn", layer);
+        rotate(yarn_, q_, kv_a_, rotary + pos * 64, pos, rows, capacity_);
+    }
     CUDA_CHECK_THROW(cudaGetLastError());
     // Pack the 512-wide latent without the rotary tail into temporary space
     // reused by KV-B below. Keep normalized activations and cache in FP32.

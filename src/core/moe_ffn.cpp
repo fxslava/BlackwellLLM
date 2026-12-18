@@ -1,4 +1,5 @@
 #include "moe_ffn.h"
+#include "dsv2_trace.h"
 #include "moe_storage.h"
 #include "kernels/bf16_linear.cuh"
 #include "kernels/moe_experts.cuh"
@@ -72,6 +73,7 @@ void Ffn::forward(VRAMArena& arena, ExpertCache& cache, size_t layer, size_t row
     if (!normalized || !residual || !rows || rows > capacity_ || layer < moe_.dense_prefix || layer >= layers_)
         throw std::invalid_argument("MoE FFN input, layer, or token count out of range");
 
+    dsv2::trace::Range span("ds/moe", layer);
     const size_t h = hidden_, k = moe_.top_k, e = moe_.num_experts;
     const size_t width = moe_.intermediate_dim, shared_width = moe_.shared_intermediate_dim;
     arena.ensure_layer_ready(static_cast<int>(layer));
@@ -87,7 +89,10 @@ void Ffn::forward(VRAMArena& arena, ExpertCache& cache, size_t layer, size_t row
     CUDA_CHECK_THROW(cudaGetLastError());
     CUDA_CHECK_THROW(launch_router_topk(logits_, ids_, scores_, static_cast<int>(rows),
                                         static_cast<int>(e), static_cast<int>(k), nullptr, moe_.normalize_topk));
-    group_routes(rows);
+    {
+        dsv2::trace::Range group("ds/routes", layer);
+        group_routes(rows);
+    }
     CUDA_CHECK_THROW(cudaMemsetAsync(routed_.get(), 0, rows * h * sizeof(float)));
 
     // Ascending expert ID matches the reference reduction order. Top-k is

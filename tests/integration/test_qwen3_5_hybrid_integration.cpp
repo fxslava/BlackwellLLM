@@ -54,6 +54,9 @@
 #include "engine_impl.h"
 #include "moe_slice.h"
 #include "dsv2_decoder.h"
+#include "dsv2_trace.h"
+#include <chrono>
+#include <optional>
 #include "blackwell/tokenizer.h"
 #include <filesystem>
 #include "moe_ffn.h"
@@ -853,10 +856,65 @@ protected:
     }
 };
 
+// Measure whole forward calls. CUDA elapsed time includes idle gaps on the
+// default stream. Attribute kernels and transfers separately in the NVTX trace.
+class Dsv2Timer {
+    using Clock = std::chrono::steady_clock;
+    using Cache = blackwell::moe::ExpertCache;
+    struct Event {
+        cudaEvent_t value{};
+        ~Event() { if (value) cudaEventDestroy(value); }
+    } start_, stop_;
+    const Cache& cache_;
+    const bool active_ = env_or("BLACKWELL_DSV2_TIMING", "0") == "1";
+    std::optional<blackwell::dsv2::trace::Range> range_;
+    blackwell::moe::CacheStats before_;
+    Clock::time_point begin_;
+    const char* label_ = nullptr;
+public:
+    explicit Dsv2Timer(const Cache& cache) : cache_(cache) {
+        if (!active_) return;
+        CUDA_CHECK_THROW(cudaEventCreate(&start_.value));
+        CUDA_CHECK_THROW(cudaEventCreate(&stop_.value));
+        blackwell::dsv2::trace::enabled = true;
+    }
+    ~Dsv2Timer() { if (active_) blackwell::dsv2::trace::enabled = false; }
+
+    void begin(const char* label) {
+        if (!active_) return;
+        before_ = cache_.stats();
+        label_ = label;
+        CUDA_CHECK_THROW(cudaEventRecord(start_.value));
+        range_.emplace(label);
+        begin_ = Clock::now();
+    }
+
+    void end() {
+        if (!active_) return;
+        const auto elapsed = Clock::now() - begin_;
+        range_.reset();
+        CUDA_CHECK_THROW(cudaEventRecord(stop_.value));
+        CUDA_CHECK_THROW(cudaEventSynchronize(stop_.value));
+        float ms = 0;
+        CUDA_CHECK_THROW(cudaEventElapsedTime(&ms, start_.value, stop_.value));
+        const auto now = cache_.stats();
+        size_t free, total;
+        CUDA_CHECK_THROW(cudaMemGetInfo(&free, &total));
+        std::cout << "[ds-time] " << label_
+                  << " wall_us=" << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()
+                  << " event_us=" << std::llround(ms * 1000)
+                  << " hits=" << now.hits - before_.hits << " misses=" << now.misses - before_.misses
+                  << " evictions=" << now.evictions - before_.evictions
+                  << " writebacks=" << now.writebacks - before_.writebacks
+                  << " file_bytes=" << now.bytes_read - before_.bytes_read
+                  << " free_bytes=" << free << " total_bytes=" << total << "\n";
+    }
+};
+
 // Optional diagnostic export for the external Golden runner. Never read a
 // reference or invoke a Python interpreter in this executable.
 void dsv2_decoder_smoke(const ModelConfig& c, VRAMArena& arena,
-                        blackwell::moe::ExpertCache& cache, size_t capacity) {
+                        blackwell::moe::ExpertCache& cache, size_t capacity, Dsv2Timer& timer) {
     namespace fs = std::filesystem;
     blackwell::dsv2::Decoder decoder(c, arena, cache, capacity);
     const int tokens[] = {100000, 5726, 25, 37727}; // BOS, User, :, Hello
@@ -901,7 +959,9 @@ void dsv2_decoder_smoke(const ModelConfig& c, VRAMArena& arena,
         };
     }
     std::vector<float> full(n * v), replay(n * v);
+    timer.begin("phase/prefill4");
     const auto* logits = decoder.forward(tokens, 0, n);
+    timer.end();
     ASSERT_EQ(cudaMemcpy(full.data(), logits, full.size() * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
     if (!trace.empty()) save("logits", logits, full.size() * sizeof(float));
     decoder.probe = {};
@@ -910,7 +970,10 @@ void dsv2_decoder_smoke(const ModelConfig& c, VRAMArena& arena,
         decoder.reset();
         for (size_t pos = 0; pos < n; pos += chunk) {
             const size_t count = std::min(chunk, n - pos);
+            constexpr const char* replay_labels[] = {"phase/seq0", "phase/seq1", "phase/seq2", "phase/seq3"};
+            timer.begin(chunk == 1 ? replay_labels[pos] : pos == 0 ? "phase/prefill3" : "phase/decode");
             logits = decoder.forward(tokens + pos, pos, count);
+            timer.end();
             ASSERT_EQ(cudaMemcpy(replay.data() + pos * v, logits, count * v * sizeof(float),
                                  cudaMemcpyDeviceToHost), cudaSuccess);
         }
@@ -970,12 +1033,14 @@ TEST(MoeCheckpointSmoke, Dsv2Exclusive) {
     // MLA owns the compressed KV. No generic dense KV allocation is needed.
     VRAMArena arena(index, model.resident, c, 0);
     ExpertCache cache(c, model.experts, 1, 16ull << 30);
+    Dsv2Timer timer(cache);
     Ffn ffn(c, 1);
     const auto h = c.hidden_dim;
     CudaVector<float> x(h), y(h);
     std::vector<float> probe(h), zero(h), result, first;
     for (size_t j = 0; j < h; ++j) probe[j] = (int(j % 17) - 8) / 8.0f;
     x.upload(probe);
+    timer.begin("phase/forced");
     for (size_t layer = 1; layer <= c.num_layers; ++layer) {
         const size_t selected = layer == c.num_layers ? 1 : layer;
         SCOPED_TRACE(selected);
@@ -1000,6 +1065,7 @@ TEST(MoeCheckpointSmoke, Dsv2Exclusive) {
             first = result;
         } else if (selected == 1) EXPECT_EQ(result, first);
     }
+    timer.end();
     const auto stats = cache.stats();
     EXPECT_EQ(stats.host_experts, 1663u);
     EXPECT_EQ(stats.device_experts, 1u);
@@ -1010,7 +1076,7 @@ TEST(MoeCheckpointSmoke, Dsv2Exclusive) {
     EXPECT_GE(available, 1536ull << 20);
     std::cout << "[DSV2] resident=" << model.resident_bytes << " read=" << stats.bytes_read
               << " swaps=" << stats.writebacks << " free MiB=" << (available >> 20) << "\n";
-    if (decode) dsv2_decoder_smoke(c, arena, cache, capacity);
+    if (decode) dsv2_decoder_smoke(c, arena, cache, capacity, timer);
 }
 
 TEST_P(QwenMoePrefix, RealGateAndTopK) {
