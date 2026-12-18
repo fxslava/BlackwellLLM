@@ -139,9 +139,9 @@ reference dumps the integration suite compares against: skill `golden-dumps`.
   Tensor-pipe wall, so the staging bank conflicts are the top candidate and they reach
   82.2% of prefill. Read before any performance work on this engine; its headline also
   explains why candidates are judged by *paired* measurements on this machine.
-- `docs/E8W5_FORMAT_SPEC.md` + `docs/E8W5_BLACKWELLLLM_INTEGRATION.md` — the 5-bit
-  companded-E8 lattice weight format (dual bit-plane, 64-entry per-tensor codebook,
-  G=128 scales) and its engine wiring: `QuantStrategy::E8W5_LATTICE`,
+- `docs/E8W5_FORMAT_SPEC.md` + `docs/E8W5_BLACKWELLLLM_INTEGRATION.md` — the 2-5-bit
+  companded-E8 lattice weight format (compact width-dependent planes, per-tensor codebook,
+  G=128 scales; the legacy E8W5 layout remains unchanged) and its engine wiring: `QuantStrategy::E8W5_LATTICE`,
   `src/kernels/e8w5_linear.cu`, `scripts/e8w5_convert.py`. Read §1 of the integration
   doc before touching any GEMV: it records why activations stay FP32 and why the
   format cannot use AWQ's K-major thread mapping.

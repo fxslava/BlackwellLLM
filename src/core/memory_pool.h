@@ -17,14 +17,14 @@ struct QuantizedTensorPtrs {
     const void* qzeros;
 };
 
-// E8W5 needs four tensors rather than AWQ's three, and one of them (the codebook) is
+// E8 needs three tensors (four at b=5), and one of them (the codebook) is
 // per-tensor metadata rather than a weight plane, so it gets its own struct instead of
 // overloading QuantizedTensorPtrs. See docs/E8W5_FORMAT_SPEC.md section 5.
 struct E8W5TensorPtrs {
-    const void* plane_lo;   // uint32[out_features][in_features/8]
-    const void* plane_hi;   // uint8 [out_features][in_features/8]
+    const void* plane_lo;   // min(bits,4) bytes per eight-weight block
+    const void* plane_hi;   // one byte per block at b=5; nullptr at b<=4
     const void* scales;     // half  [out_features][in_features/128]
-    const void* codebook;   // half  [64], fitted per tensor
+    const void* codebook;   // half [2^(bits+1)], fitted per tensor
 };
 
 // Page-locked (pinned) host memory pool. Every host<->device tensor transfer in
@@ -96,8 +96,8 @@ public:
 
     QuantizedTensorPtrs get_quantized_pointers(const std::string& base_name) const;
 
-    // All four E8W5 tensors for one projection. Throws on any missing tensor when the
-    // checkpoint declares e8w5: a half-populated projection would decode to garbage
+    // Required E8 tensors for one projection (plane_hi only at b=5). Throws when
+    // any required tensor is missing: a half-populated projection would decode to garbage
     // silently, which is worse than failing the load.
     E8W5TensorPtrs get_e8w5_pointers(const std::string& base_name) const;
 

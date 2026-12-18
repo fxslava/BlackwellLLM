@@ -228,18 +228,18 @@ void LinearDispatcher::forward_row(const std::string& base_name,
     }
 
     case QuantStrategy::E8W5_LATTICE: {
-        // 5-bit companded-E8 lattice: dual bit-plane + per-group-128 FP16 scales + a
-        // per-tensor 64-entry codebook. Raw float input, like AWQ -- the decode hands back
+        // 2-5-bit companded-E8 lattice: packed coordinates + group-128 FP16 scales + a
+        // per-tensor 2^(bits+1)-entry codebook. Raw float input, like AWQ -- the decode hands back
         // FP32 and the dot accumulates in FP32, so the activation precision the golden
         // dumps pin is unchanged. See docs/E8W5_BLACKWELLLLM_INTEGRATION.md.
         E8W5TensorPtrs p = m_arena.get_e8w5_pointers(base_name);
         if (d_residual_accum == nullptr) {
             launch_e8w5_gemv_kernel(p.plane_lo, p.plane_hi, p.scales, p.codebook,
-                                    d_in, d_out, out_features, in_features);
+                                    d_in, d_out, out_features, in_features, m_config.quant_bits);
         } else {
             launch_e8w5_gemv_residual_kernel(p.plane_lo, p.plane_hi, p.scales, p.codebook,
                                              d_in, d_residual_accum,
-                                             out_features, in_features);
+                                             out_features, in_features, m_config.quant_bits);
         }
         break;
     }

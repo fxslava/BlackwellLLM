@@ -123,3 +123,57 @@ __device__ __forceinline__ float e8w5_vec4_dot32(uint4 L, uint32_t H,
                                x + b * E8W5_DIM);
     return acc;
 }
+
+// Width-specialized block access. No overread at the final 24-bit block, and no
+// high-plane pointer arithmetic for widths whose checkpoint omits that plane.
+template<int Bits>
+__device__ __forceinline__ uint32_t e8_load_lo(const void* plane, size_t block)
+{
+    static_assert(Bits >= 2 && Bits <= 5);
+    if constexpr (Bits >= 4) return static_cast<const uint32_t*>(plane)[block];
+    else if constexpr (Bits == 2) return static_cast<const uint16_t*>(plane)[block];
+    else {
+        const auto* p = static_cast<const uint8_t*>(plane) + 3 * block;
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16);
+    }
+}
+
+template<int Bits>
+__device__ __forceinline__ uint32_t e8_load_hi(const void* plane, size_t block)
+{
+    if constexpr (Bits == 5) {
+        const uint32_t word = static_cast<const uint32_t*>(plane)[block >> 2];
+        return (word >> (8 * (block & 3))) & 255u;
+    } else return 0;
+}
+
+template<int Bits>
+__device__ __forceinline__ void e8_decode_block_f32(uint32_t lo, uint32_t hi,
+                                                  const __half* cb, float (&out)[8])
+{
+    if constexpr (Bits == 5) e8w5_decode_block_f32(lo, hi, cb, out);
+    else {
+        constexpr uint32_t mask = (1u << Bits) - 1;
+        constexpr uint32_t parity_mask = (1u << (0*Bits)) | (1u << (1*Bits)) |
+            (1u << (2*Bits)) | (1u << (3*Bits)) | (1u << (4*Bits)) |
+            (1u << (5*Bits)) | (1u << (6*Bits));
+        const uint32_t base = ((lo >> (7*Bits)) & 1u) << Bits;
+        const uint32_t parity = __popc(lo & parity_mask) & 1u;
+        lo = (lo & ~(1u << (7*Bits))) | (parity << (7*Bits));
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            out[i] = __half2float(cb[base | ((lo >> (i*Bits)) & mask)]);
+    }
+}
+
+template<int Bits>
+__device__ __forceinline__ float e8_block_dot8(uint32_t lo, uint32_t hi,
+                                              const __half* cb, const float* x)
+{
+    float w[8];
+    e8_decode_block_f32<Bits>(lo, hi, cb, w);
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc = fmaf(w[i], x[i], acc);
+    return acc;
+}

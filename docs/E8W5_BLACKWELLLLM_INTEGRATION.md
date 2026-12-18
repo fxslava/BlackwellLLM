@@ -1,6 +1,6 @@
 # E8W5 in BlackwellLLM — architecture audit, integration, and measurements
 
-Native engine support for the 5-bit companded-E8 lattice format
+Native engine support for the companded-E8 lattice format (2-5 bits; see section 7)
 ([`docs/E8W5_FORMAT_SPEC.md`](E8W5_FORMAT_SPEC.md)): what the audit found, what was built on
 top of it, and what the numbers actually are.
 
@@ -352,3 +352,53 @@ Next, in order of value:
 4. **A CTest integration test** that loads a small converted checkpoint and compares logits
    against the BF16 original, so the format is covered end to end and not only at the kernel
    boundary.
+
+
+## 7. Width-parameterized integration (2026-11-01)
+
+`python scripts/e8w5_convert.py --src <bf16-model> --dst <new-directory> --bits 2`
+now produces the compact 2-bit format consumed by the loader and dispatcher.
+Widths 3 and 4 work through the same path; omitting `--bits` retains the existing
+5-bit checkpoint format. All widths keep G=128, FP16 scales/codebooks and FP32
+activation arithmetic. Narrow widths fit lambda over {0,0.25,0.5,1} by default;
+b=5 retains its previous lambda=1 default. `--lambda-grid` overrides either.
+The enum and launcher names retain E8W5 for compatibility; `quant_bits` selects
+the actual specialization. `plane_hi` is required only at b=5.
+
+Verification:
+
+- The original 11 E8W5 tests still pass. Width coverage adds exact coordinate/coset
+  decoding, minimum groups, partial x tiles, partial row groups, FP64 GEMV references,
+  residual accumulation and unsupported-width rejection. Config tests reject invalid
+  method/width/group combinations.
+- `scripts/verify_e8_widths.py` checks 10,001 random blocks at each width, exact
+  payload size and byte compatibility of the b=5 pack. It writes small safetensors
+  fixtures from the actual converter, with an independent byte-stream reconstruction.
+- Four `E8CheckpointIntegration` tests read those fixtures through ConfigLoader,
+  SafetensorsLoader, VRAMArena and LinearDispatcher. Each checks resident and host-offloaded
+  weights, missing tensors, a 17-token prefill sweep and residual output against FP64.
+  Set `BLACKWELL_E8_FIXTURES` to the absolute fixture directory to enable them.
+
+```powershell
+python scripts/verify_e8_widths.py --output out/e8_width_fixtures
+$env:BLACKWELL_E8_FIXTURES = (Resolve-Path out/e8_width_fixtures).Path
+ctest --preset integration-release -R E8CheckpointIntegration --output-on-failure
+```
+
+Width quality screen: first 256 output rows, all input columns of two GLM-4-9B-Chat-1M-hf
+weights. `quantize_tensor(w[:256], _alpha_grid(40), [0,0.25,0.5,1], True, bits)`;
+G=128, no retained outliers, codebook and scales rounded to their stored FP16 precision.
+Raw records: [`research/e8_width_quality.json`](../research/e8_width_quality.json).
+These are W-SQNR figures, not perplexity, activation error, or logit agreement.
+
+| b | layer 0 q_proj, dB | chosen lambda | layer 10 down_proj, dB | chosen lambda |
+|---|---:|---:|---:|---:|
+| 2 | 7.705 | 0.25 | 9.832 | 0.0 |
+| 3 | 13.964 | 0.5 | 15.494 | 0.25 |
+| 4 | 19.151 | 0.5 | 21.108 | 1.0 |
+| 5 | 24.732 | 1.0 | 27.172 | 1.0 |
+
+The 2-bit path reconstructs weights consistently but has substantially larger error
+than b=5 on both slices. Full-model quality and speed at b=2..4 remain unmeasured;
+none of the historical b=5 throughput or perplexity figures above transfer to them.
+No tensor-core prefill kernel or mixed per-projection width policy is added here.

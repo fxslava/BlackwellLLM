@@ -8,12 +8,11 @@ and thread mapping.
 - Where the quantizer comes from: [`research/MULTIRATE_SWEEP.md`](../research/MULTIRATE_SWEEP.md)
   (Part V) and [`research/COMPANDED_E8.md`](../research/COMPANDED_E8.md) (Part IV)
 
-> **This is a research format, not an engine subsystem.** Nothing in `src/` or `tests/`
-> depends on it, and no kernel has been written against it. It is specified and verified to
-> the point where a kernel *can* be written; §11 is the register of what is measured and
-> what is still assumed. The repo's own build targets `sm_120` only and is batch=1
-> latency-critical, whereas this spec also covers SM80/89/90 and the tensor-core path,
-> which that workload does not exercise.
+> The 5-bit format is integrated into the engine; measured behavior is in
+> [E8W5_BLACKWELLLLM_INTEGRATION.md](E8W5_BLACKWELLLLM_INTEGRATION.md).
+> Sections 1-11 describe the original 5-bit research format. Section 12 specifies
+> the engine's 2-5-bit extension. The engine uses FP32 activations and does not
+> implement the research outlier side-car.
 
 ---
 
@@ -410,3 +409,36 @@ against yet. Item 10 is that run.
 4. **The full-model sweep**, when it finishes. §1's per-tensor spread is 2 layers of 40; the
    −0.881 dB loss on layer-0 o_proj and the two +15 dB wins on layer-0 q/k_proj are the
    interesting cases, and whether they are depth-0 artifacts is currently unknown.
+
+
+## 12. Engine width parameterization (2026-11-01)
+
+A checkpoint uses `quant_method="e8"`, `bits` in {2,3,4,5}, and `group_size=128`.
+The legacy `quant_method="e8w5"` remains accepted only with `bits=5`; its bytes and
+converter default are unchanged. Width is global to the checkpoint, not per tensor.
+
+For b<=4, each eight-coordinate block is a little-endian integer of exactly 8b bits:
+fields i=0..6 contain `u_i = k_i + 2^(b-1)` at bit offset `b*i`; field 7 contains
+`(u_7 & ~1) | coset`. Recover u7 bit 0 by XORing the low bits of fields 0..6.
+The codebook index is `(coset << b) | u_i`. Blocks are contiguous: in particular,
+b=3 uses three bytes per block, without padding to uint32. Device loads never
+read past the last block. At b=5 the original L/H layout in section 3 applies.
+
+| b | plane_lo bytes/block | plane_hi bytes/block | FP16 codebook entries | payload + scales, bpw |
+|---|---:|---:|---:|---:|
+| 2 | 2 | absent | 8 | 2.125 |
+| 3 | 3 | absent | 16 | 3.125 |
+| 4 | 4 | absent | 32 | 4.125 |
+| 5 | 4 | 1 | 64 | 5.125 |
+
+The converter stores byte streams as I32 tensors. `plane_lo` has shape
+`[N, K*min(b,4)/32]`; b=5 alone has `plane_hi` of shape `[N,K/32]`.
+Scales remain FP16 `[N,K/128]`, with FP16 codebook `[2^(b+1)]`. K must be
+positive and divisible by 128. Each plane's row stride is then divisible by 16.
+The table excludes the small per-tensor codebook overhead; the engine has no
+outlier side-car. Narrow widths must not be expanded to 32 bits per block in storage.
+
+Launchers retain their `launch_e8w5_*` names and accept a final `bits=5` argument.
+They dispatch to compile-time width specializations. For b<=4 `plane_hi` may be
+null, and the device code neither reads it nor forms offsets from it. Activations,
+accumulation, and outputs stay FP32. Prefill continues to sweep GEMV rows.

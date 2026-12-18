@@ -505,7 +505,7 @@ QuantizedTensorPtrs VRAMArena::get_quantized_pointers(const std::string& base_na
 }
 
 E8W5TensorPtrs VRAMArena::get_e8w5_pointers(const std::string& base_name) const {
-    const bool is_e8w5 = (m_config.quant_method == "e8w5");
+    const bool is_e8w5 = (m_config.quant_strategy == QuantStrategy::E8W5_LATTICE);
 
     const void* plane_lo = get_weight_ptr_optional(base_name + ".plane_lo");
     const void* plane_hi = get_weight_ptr_optional(base_name + ".plane_hi");
@@ -519,7 +519,7 @@ E8W5TensorPtrs VRAMArena::get_e8w5_pointers(const std::string& base_name) const 
                                          suffix);
         };
         require(plane_lo, ".plane_lo");
-        require(plane_hi, ".plane_hi");
+        if (m_config.quant_bits == 5) require(plane_hi, ".plane_hi");
         require(scales,   ".scales");
         require(codebook, ".codebook");
     }

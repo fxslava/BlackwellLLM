@@ -11,7 +11,7 @@ enum class QuantStrategy {
     ROWWISE_FP8,            // Per-row FP8 weight quantization with per-token activation scaling
     WEIGHT_ONLY_PACKED,     // Weight-only packed int4 (AWQ / GPTQ) — asymmetric, qweight/qzeros/scales
     COMPRESSED_TENSORS_INT4, // compressed-tensors "pack-quantized" — symmetric int4, weight_packed/weight_scale (no zero-point)
-    E8W5_LATTICE            // 5-bit companded-E8 lattice (docs/E8W5_FORMAT_SPEC.md) — dual bit-plane + 64-entry codebook, no zero-point
+    E8W5_LATTICE            // 2-5-bit companded-E8 lattice; legacy enum name, width in quant_bits
 };
 
 // Per-layer attention kind for hybrid stacks (Qwen3.5: interleaved linear-attention

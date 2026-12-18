@@ -853,3 +853,25 @@ TEST(RuntimeConfig, CompressedKvEnvRejectsGarbage) {
             << "value \"" << bad << "\" should have been rejected";
     }
 }
+
+
+TEST(ConfigLoaderE8, AcceptsWidthsAndRejectsIncompatibleManifests) {
+    for (int bits : {1, 2, 3, 4, 5, 6}) {
+        for (const std::string method : {"e8", "e8w5"}) {
+            for (int group : {64, 128}) {
+                const std::string body = R"({"model_type":"llama", "hidden_size":128,
+                    "intermediate_size":256, "num_hidden_layers":1,
+                    "num_attention_heads":4, "num_key_value_heads":4, "vocab_size":256,
+                    "quantization_config":{"quant_method":")" + method +
+                    "\",\"bits\":" + std::to_string(bits) + ",\"group_size\":" +
+                    std::to_string(group) + "}}";
+                const auto path = write_temp_config("e8", body);
+                if (group == 128 && bits >= 2 && bits <= 5 && (method == "e8" || bits == 5)) {
+                    const auto cfg = ConfigLoader::load_from_json(path);
+                    EXPECT_EQ(cfg.quant_strategy, QuantStrategy::E8W5_LATTICE);
+                    EXPECT_EQ(cfg.quant_bits, bits);
+                } else EXPECT_THROW(ConfigLoader::load_from_json(path), std::runtime_error);
+            }
+        }
+    }
+}

@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """Stream a HuggingFace checkpoint into the engine's E8W5 format, one tensor at a time.
 
-Reads a source checkpoint, quantizes every linear projection weight to 5-bit companded-E8
-(docs/E8W5_FORMAT_SPEC.md), copies everything else through byte-faithfully, and writes a
-checkpoint VRAMArena can load with quant_method="e8w5".
+Reads a source checkpoint, quantizes linear projections to 2-5-bit companded E8,
+copies other tensors through, and emits a checkpoint with quant_method="e8" or
+legacy "e8w5" at 5 bits. --bits defaults to 5 for backward compatibility.
 
-Emitted per quantized projection ``<base>.weight``, replacing it:
-    <base>.plane_lo   int32 [out, in/8]    one word per 8-weight E8 block
-    <base>.plane_hi   int32 [out, in/32]   one byte per block, four blocks per word
-    <base>.scales     f16   [out, in/128]
-    <base>.codebook   f16   [64]           fitted per tensor
-
-int32 rather than uint32/uint8 deliberately: AWQ already ships I32 planes and F16 scales
-through this loader, so those are the dtypes the path is known to carry. The bytes are
-identical either way -- plane_hi as int32[in/32] is the same little-endian image as
-uint8[in/8], which is exactly what the kernel reads (one uint32 per four blocks).
+Each projection has plane_lo, scales (FP16, G=128), and a per-tensor FP16 codebook
+of 2^(bits+1) entries. At b<=4 plane_lo contains b little-endian bytes per block
+of eight weights. At b=5 it contains four bytes per block plus a separate one-byte
+plane_hi. Byte streams are stored as I32 tensors: plane_lo [out,in*min(b,4)/32]
+and plane_hi [out,in/32]. See docs/E8W5_FORMAT_SPEC.md section 12.
 
 WHAT THIS VERSION DOES NOT DO: outlier channel retention. Every K column goes into the
 lattice bulk. The research's dB figures for b=5 all include 0.1% BF16 outliers AND used
@@ -48,7 +43,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "research"))
 
 from pack_e8w5 import (                                              # noqa: E402
-    COORD_BITS, E8_DIM, GROUP, LUT_N, fit_e8w5, pack_planes, unpack_planes, LO, N_LEVELS)
+    COORD_BITS, E8_DIM, GROUP, fit_e8w5, pack_width, unpack_width)
 from eval_fixed_rate_e8 import _alpha_grid                           # noqa: E402
 
 # Projections the LinearDispatcher routes; everything else is copied through. Fused and
@@ -76,8 +71,8 @@ def sqnr_db(ref: torch.Tensor, got: torch.Tensor) -> float:
 
 def quantize_tensor(w: torch.Tensor, grid: torch.Tensor,
                     lambda_grid: Optional[List[float]],
-                    verify: bool) -> Tuple[Dict[str, torch.Tensor], Dict[str, object]]:
-    """[out, in] -> the four E8W5 tensors, plus stats. Verifies the pack round-trips."""
+                    verify: bool, bits: int = 5) -> Tuple[Dict[str, torch.Tensor], Dict[str, object]]:
+    """[out, in] -> width-specific E8 tensors, plus stats. Verifies the pack round-trips."""
     rows, cols = w.shape
     if cols % GROUP:
         raise ValueError(
@@ -85,28 +80,24 @@ def quantize_tensor(w: torch.Tensor, grid: torch.Tensor,
             "E8W5 has no sub-group padding path (spec section 8)")
 
     k, c, scales, codebook, w_hat, meta = fit_e8w5(
-        w.to(torch.float32), group=GROUP, grid=grid, lambda_grid=lambda_grid)
-    plane_lo, plane_hi = pack_planes(k, c)
+        w.to(torch.float32), group=GROUP, grid=grid, lambda_grid=lambda_grid, bits=bits)
+    plane_lo, plane_hi = pack_width(k, c, bits)
 
     if verify:
-        # The format is only 5.00 bpw if the pack is lossless. Check, do not assume.
-        k2, c2 = unpack_planes(plane_lo, plane_hi)
+        # The format is only b bpw if the pack is lossless. Check, do not assume.
+        k2, c2 = unpack_width(plane_lo, plane_hi, bits)
         if not (torch.equal(k2.to(torch.int64), k.to(torch.int64)) and torch.equal(c2, c)):
             raise RuntimeError("E8W5 pack failed to round-trip")
 
-    n_blocks = cols // E8_DIM
-    lo_i32 = plane_lo.to(torch.int64).to(torch.int32).reshape(rows, n_blocks)
-    # Fold four blocks' bytes into one int32, little-endian, matching the kernel's read.
-    hi = plane_hi.to(torch.int64).reshape(rows, n_blocks // 4, 4)
-    hi_i32 = (hi[..., 0] | (hi[..., 1] << 8) | (hi[..., 2] << 16) | (hi[..., 3] << 24))
-    hi_i32 = hi_i32.to(torch.int32) - (((hi_i32 >> 31) & 1) << 32).to(torch.int32)
-
+    # View byte streams as I32 only after packing; b=3 blocks straddle words.
+    lo_i32 = plane_lo.reshape(-1).contiguous().view(torch.int32).reshape(rows, cols * min(bits, 4) // 32)
     out = {
         "plane_lo": lo_i32.cpu().contiguous(),
-        "plane_hi": hi_i32.reshape(rows, n_blocks // 4).cpu().contiguous(),
         "scales": scales.to(torch.float16).cpu().contiguous(),
         "codebook": codebook.to(torch.float16).cpu().contiguous(),
     }
+    if plane_hi is not None:
+        out["plane_hi"] = plane_hi.contiguous().view(torch.int32).reshape(rows, cols // 32).cpu()
     stats = {"wsqnr_db": sqnr_db(w.to(torch.float32), w_hat),
              "lambda": meta["lambda"], "sat_at_bound": meta["sat_at_bound"],
              "groups": int(scales.shape[1])}
@@ -171,16 +162,16 @@ class ShardWriter:
             json.dump(index, f, indent=2)
 
 
-def write_config(src: str, dst: str) -> None:
+def write_config(src: str, dst: str, bits: int = 5) -> None:
     """Copy config.json with a quantization_config block the ConfigLoader recognises."""
     with open(os.path.join(src, "config.json"), "r", encoding="utf-8") as f:
         cfg = json.load(f)
     cfg["quantization_config"] = {
-        "quant_method": "e8w5",
-        "bits": COORD_BITS,
+        "quant_method": "e8w5" if bits == 5 else "e8",
+        "bits": bits,
         "group_size": GROUP,
         # Informational: the decoder needs none of this, the codebook carries it.
-        "codebook_entries": LUT_N,
+        "codebook_entries": 2 << bits,
         "lattice": "E8",
         "format_doc": "docs/E8W5_FORMAT_SPEC.md",
     }
@@ -236,7 +227,7 @@ def copy_aux_files(src: str, dst: str, verbose: bool = True) -> List[str]:
 
 def convert(src: str, dst: str, device: str, grid_n: int,
             lambda_grid: Optional[List[float]], layers: Optional[List[int]],
-            budget_mib: int, verify: bool, dry_run: bool) -> Dict[str, object]:
+            budget_mib: int, verify: bool, dry_run: bool, bits: int = 5) -> Dict[str, object]:
     from safetensors import safe_open
 
     os.makedirs(dst, exist_ok=True)
@@ -253,7 +244,7 @@ def convert(src: str, dst: str, device: str, grid_n: int,
     grid = _alpha_grid(grid_n, device=device)
     writer = ShardWriter(dst, budget_mib * 2**20)
     report: Dict[str, object] = {"src": src, "dst": dst, "device": device,
-                                 "grid_points": grid_n, "tensors": []}
+                                 "bits": bits, "grid_points": grid_n, "tensors": []}
     n_quant = 0
     n_copy = 0
     src_bytes = 0
@@ -274,7 +265,7 @@ def convert(src: str, dst: str, device: str, grid_n: int,
                 base = name[: -len(".weight")]
                 w = t.to(device)
                 ts = time.time()
-                packed, stats = quantize_tensor(w, grid, lambda_grid, verify)
+                packed, stats = quantize_tensor(w, grid, lambda_grid, verify, bits)
                 del w
                 if device.startswith("cuda"):
                     torch.cuda.empty_cache()
@@ -291,7 +282,7 @@ def convert(src: str, dst: str, device: str, grid_n: int,
 
     if not dry_run:
         writer.write_index()
-        write_config(src, dst)
+        write_config(src, dst, bits)
         copy_aux_files(src, dst)
 
     dst_bytes = writer.total_bytes
@@ -310,10 +301,12 @@ def main() -> int:
     ap.add_argument("--src", required=True, help="source HF checkpoint directory")
     ap.add_argument("--dst", required=True, help="output directory")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--bits", type=int, choices=(2, 3, 4, 5), default=5)
     ap.add_argument("--grid", type=int, default=40,
                     help="step-search grid points per group (40 = the research default)")
     ap.add_argument("--lambda-grid", type=float, nargs="+", default=None,
-                    help="companding strengths to fit over; default 1.0 only. The "
+                    help="companding strengths to fit over; default 1.0 at b=5 and "
+                         "0/0.25/0.5/1 at b=2..4. The "
                          "full-model sweep shows layer-0 q/k_proj prefer 0.25, so "
                          "'--lambda-grid 0.0 0.25 0.5 1.0' is the faithful setting")
     ap.add_argument("--layers", type=int, nargs="+", default=None,
@@ -336,13 +329,13 @@ def main() -> int:
             raise SystemExit(f"--assets-only: {args.dst} does not exist. Check the path -- "
                              f"a missing directory is what TokenizerFactory reports as "
                              f"'neither tokenizer.json nor tokenizer.model found'.")
-        write_config(args.src, args.dst)
+        write_config(args.src, args.dst, args.bits)
         copied = copy_aux_files(args.src, args.dst)
         print(f"wrote config.json and {len(copied)} assets into {args.dst}")
         return 0
 
     rep = convert(args.src, args.dst, args.device, args.grid, args.lambda_grid,
-                  args.layers, args.shard_mib, not args.no_verify, args.dry_run)
+                  args.layers, args.shard_mib, not args.no_verify, args.dry_run, args.bits)
 
     print(f"\nquantized {rep['quantized_tensors']} tensors, copied {rep['copied_tensors']}")
     print(f"src {rep['src_bytes'] / 2**30:.2f} GiB -> dst {rep['dst_bytes'] / 2**30:.2f} GiB"

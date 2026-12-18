@@ -40,15 +40,10 @@ static QuantStrategy resolve_quant_strategy(const std::string& method, int bits)
         }
     }
 
-    // 5-bit companded-E8 lattice (docs/E8W5_FORMAT_SPEC.md). Emitted by
-    // tools/e8w5_convert.py, which writes quant_method="e8w5", bits=5, group_size=128.
-    // The group size is a format constant, not a tunable: 128 weights is 16 E8 blocks is
-    // 640 bits, the smallest unit at which a 5-bit stream is 16-byte aligned.
-    if (method == "e8w5") {
-        if (bits != 5)
-            throw std::runtime_error(
-                "ConfigLoader: quant_method \"e8w5\" requires bits=5, got " +
-                std::to_string(bits));
+    // e8w5 preserves the legacy manifest; e8 selects the width explicitly.
+    if (method == "e8w5" || method == "e8") {
+        if ((method == "e8w5" && bits != 5) || bits < 2 || bits > 5)
+            throw std::runtime_error("ConfigLoader: e8 requires bits=2..5; e8w5 requires bits=5");
         return QuantStrategy::E8W5_LATTICE;
     }
 
@@ -60,7 +55,7 @@ static QuantStrategy resolve_quant_strategy(const std::string& method, int bits)
     throw std::runtime_error(
         "ConfigLoader: unrecognised quantization configuration "
         "(quant_method=\"" + method + "\", bits=" + std::to_string(bits) + "). "
-        "Supported combinations: awq/4, gptq/4, fp8/8, compressed-tensors/8, e8w5/5, none.");
+        "Supported combinations: awq/4, gptq/4, fp8/8, compressed-tensors/8, e8/2..5, e8w5/5, none.");
 }
 
 ModelConfig ConfigLoader::load_from_json(const std::string& json_path) {
@@ -329,14 +324,15 @@ ModelConfig ConfigLoader::load_from_json(const std::string& json_path) {
             cfg.quant_group_size = qc.value("group_size", 128);
             cfg.quant_strategy   = resolve_quant_strategy(method, cfg.quant_bits);
             cfg.quant_method     = method; // kept for VRAMArena weight-routing (memory_pool.cpp)
-            // E8W5's 128-weight group is a property of the bit layout, so a checkpoint
-            // claiming anything else is malformed rather than merely unusual: the kernel
-            // indexes scales as q >> 2 off a 4-uint4-per-group assumption.
+            // All E8 widths share G=128; kernels index scales by block / 16.
             if (cfg.quant_strategy == QuantStrategy::E8W5_LATTICE &&
                 cfg.quant_group_size != 128)
                 throw std::runtime_error(
-                    "ConfigLoader: e8w5 requires group_size=128, got " +
+                    "ConfigLoader: E8 requires group_size=128, got " +
                     std::to_string(cfg.quant_group_size));
+            if (cfg.quant_strategy == QuantStrategy::E8W5_LATTICE &&
+                qc.value("codebook_entries", 2 << cfg.quant_bits) != (2 << cfg.quant_bits))
+                throw std::runtime_error("ConfigLoader: E8 codebook_entries must equal 2^(bits+1)");
         }
     } else {
         cfg.quant_bits       = 16;

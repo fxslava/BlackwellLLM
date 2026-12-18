@@ -27,7 +27,7 @@ namespace {
 
 struct Options {
     // Defaults preserve the historical behaviour of a bare `blackwell_llm.exe`.
-    std::string model_dir      = "F:/AI/llama-3.1-8B-Instruct-AWQ-INT4";
+    std::string model_dir      = "F:/AI/models/Qwen3.5-9B-AWQ-4bit";
     std::string system_prompt  = "You are a helpful, smart, and concise AI assistant.";
     uint32_t    max_context    = 16384;
     uint32_t    num_gpu_layers = BLACKWELL_ALL_LAYERS_RESIDENT;

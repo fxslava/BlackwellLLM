@@ -177,6 +177,41 @@ def unpack_planes(plane_lo: torch.Tensor,
     return (u + LO).to(torch.int16), coset.to(torch.uint8)
 
 
+def pack_width(k: torch.Tensor, coset: torch.Tensor, bits: int):
+    """Return byte planes: b<=4 uses b little-endian bytes/block; b=5 keeps L/H."""
+    if bits not in (2, 3, 4, 5):
+        raise ValueError("E8 coordinate bits must be 2, 3, 4 or 5")
+    if bits == 5:
+        lo, hi = pack_planes(k, coset)
+        word = lo.to(torch.int64)
+        return torch.stack([(word >> (8*i)) & 255 for i in range(4)], -1).to(torch.uint8), hi
+    u = k.to(torch.int64) + (1 << (bits - 1))
+    c = coset.to(torch.int64).reshape(-1)
+    if torch.any((u < 0) | (u >= (1 << bits))) or torch.any(u.sum(-1) & 1):
+        raise ValueError("coordinates outside box or odd D8 parity")
+    if torch.any((c < 0) | (c > 1)):
+        raise ValueError("coset must be 0 or 1")
+    word = torch.zeros_like(c)
+    for i in range(8):
+        value = u[:, i] if i < 7 else ((u[:, i] & ~1) | c)
+        word |= value << (bits * i)
+    return torch.stack([(word >> (8*i)) & 255 for i in range(bits)], -1).to(torch.uint8), None
+
+
+def unpack_width(lo: torch.Tensor, hi: Optional[torch.Tensor], bits: int):
+    if bits not in (2, 3, 4, 5):
+        raise ValueError("E8 coordinate bits must be 2, 3, 4 or 5")
+    word = torch.zeros(lo.shape[0], dtype=torch.int64, device=lo.device)
+    for i in range(min(bits, 4)):
+        word |= lo[:, i].to(torch.int64) << (8*i)
+    if bits == 5:
+        return unpack_planes(word, hi)
+    c = (word >> (7*bits)) & 1
+    u = torch.stack([(word >> (i*bits)) & ((1 << bits)-1) for i in range(8)], -1)
+    u[:, 7] = (u[:, 7] & ~1) | (u[:, :7].sum(-1) & 1)
+    return (u - (1 << (bits-1))).to(torch.int16), c.to(torch.uint8)
+
+
 def cuda_decode_mirror(plane_lo: torch.Tensor, plane_hi: torch.Tensor,
                        codebook: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Mirror of ``e8w5_decode_block`` in research/kernels/e8w5_dequant.cuh, op for op.
@@ -249,7 +284,7 @@ def _group_view(buf: torch.Tensor, group: Optional[int]) -> Tuple[torch.Tensor, 
 def fit_e8w5(bulk: torch.Tensor, *, layout: str = LAYOUT_K_LINEAR,
              group: Optional[int] = GROUP, grid: Optional[torch.Tensor] = None,
              lambda_grid: Optional[List[float]] = None, iters: int = 2,
-             n_knots: int = 2048) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor,
+             n_knots: int = 2048, bits: int = COORD_BITS) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor,
                                            torch.Tensor, torch.Tensor, Dict[str, object]]:
     """Fit codebook + scales and encode ``bulk`` [rows, cols], cols a multiple of the group.
 
@@ -262,9 +297,14 @@ def fit_e8w5(bulk: torch.Tensor, *, layout: str = LAYOUT_K_LINEAR,
     as ``_bulk_e8_companded`` does. lambda is global to the tensor because the decoder's
     codebook depends on it; it is NOT a per-row parameter.
     """
+    if bits not in (2, 3, 4, 5):
+        raise ValueError("E8 coordinate bits must be 2, 3, 4 or 5")
+    N_LEVELS = 1 << bits
+    LUT_N = 2 * N_LEVELS
+    LO, HI = box_for(bits)
     dev = bulk.device
     grid = _alpha_grid(40, device=str(dev)) if grid is None else grid
-    lams = [1.0] if lambda_grid is None else list(lambda_grid)
+    lams = ([1.0] if bits == 5 else [0.0, 0.25, 0.5, 1.0]) if lambda_grid is None else list(lambda_grid)
     rows, cols = bulk.shape
 
     gather = layout_gather(cols, layout, device=dev)
