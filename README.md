@@ -91,7 +91,7 @@ Record actual engine and Golden refs with results in `out/q4-dequant.log` (1 MiB
 [ModelOpt NVFP4](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/quantization/qtensor/nvfp4_tensor.py) defines even K in the low nibble, odd K in the high nibble and consecutive groups of 16 on the last axis. The [exporter](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/export/unified_export_hf.py) separates activation and weight scales. The independent CPU decoder uses ml_dtypes for both E2M1 and E4M3FN. It multiplies each E2M1 value by the FP32 product of its block scale and weight_scale_2. The CUDA test converts raw E4M3 through the CUDA SDK and sends identity tiles through the private GEMM. Exact numeric equality is required for every entry, including columns crossing block boundaries. A separate activation multiplier probe does not test activation quantization. Negative controls mutate only temporary output and must fail at a weight comparison.
 
 Recorded results in Golden are `out/q4-dequant.log` (9/9, 9,437,184 weights), `out/q4-regression.log` (3/3 synthetic) and `out/q4-negative.log` (range, digest and numerical rejection probes). No BF16 source checkpoint, original calibration data, or end-to-end logits were used.
-## Staged Q4 checkpoint gate
+## Staged Q4 checkpoint gate (historical stages 1–2)
 
 Requested baseline `(132c249, 658b5e5, 00b1f612ea8c24739c2fc38d010d92ce54349e22)`. Acquisition started at `(ff82405, f73397d)`. Verification code pair `(23491a2, 71c4d25)` at the same revision. The earlier baseline predates the real-data harness. Keep the read-only model directory separate from the ignored transient Golden probes.
 
@@ -158,3 +158,78 @@ Record the engine and Golden HEADs and manifest revision with each result. Use a
 The replay uses the single host thread and the observed serialized GPU order. Each GPU start takes the later of host API entry and previous GPU completion plus the measured residual gap. Blocking calls resume after the later of entry and device completion plus their observed return delay. The one-slot transfer stream waits on the default stream before victim download, then drains both DMA directions before reuse. These dependencies permit a single GPU clock only for this probe.
 
 Mask one cost at a time while retaining other measured delays. The swap mask drops the wait-event through upload drain and adjacent host staging gaps. It retains compute submission delays, including cold scheduling effects. Use actual warm replay for residency comparisons. The issue mask removes host launch, reset and event-record API durations. The gap mask removes residual device gaps, including driver scheduling. The scale and dot masks remove only their corresponding device work. The dot includes the reduction and output store. Wait times overlap GPU work. Medians and masks are nonadditive. No full FFN, decoder or throughput inference follows.
+
+
+## Stage 3 complete and private Q4 operators
+
+Verified source pair engine 224715d and Golden 4d18574, model
+00b1f612ea8c24739c2fc38d010d92ce54349e22. This supersedes the acquisition
+hold above. Only the dedicated fetcher used
+`python scripts/fetch_q4_staged.py --fetch --stage3` after explicit
+authorization. It rechecked previous files, pinned new chunk identities and
+published each complete shard after SHA-256 verification. All files are now
+read-only inputs. No network or downloaded Python is needed for verification.
+
+Use the isolated Release q4-verify build and PowerShell variables above.
+Run from Golden. Keep 1536 MiB free, serialize GPU work and keep outputs in
+ignored out/. Record both Git HEADs and model revision with each result.
+Use NumPy, ml_dtypes and tokenizers with the verified compatibility tokenizer.
+
+```powershell
+$env:OPENBLAS_NUM_THREADS = '4'
+$env:HF_HUB_OFFLINE = '1'
+foreach ($stage in 'Layer0','Ple','Both','CrossShard') {
+    python scripts/check_q4_stage.py --stage $stage --exe $exe
+    if ($LASTEXITCODE) { throw "Stage $stage failed" }
+}
+foreach ($mode in 'Activation','Hyper','Ngram','Indexer') {
+    python scripts/q4_semantics.py --mode $mode --exe $exe
+    if ($LASTEXITCODE) { throw "Operator $mode failed" }
+}
+$env:BLACKWELL_Q4_CHAIN = '1'
+try {
+    python scripts/check_q4_stage.py --stage Layer0 --exe $exe
+    if ($LASTEXITCODE) { throw 'Expert branch failed' }
+    $ns = (Get-Item 'C:/Program Files/NVIDIA Corporation/Nsight Systems*/target*/nsys.exe').FullName
+    & $ns profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=sqlite -o out/q4-connected (Get-Command python).Source scripts/check_q4_stage.py --stage Layer0 --exe $exe
+    if ($LASTEXITCODE) { throw 'Trace failed' }
+    python scripts/q4_cpm.py --chain out/q4-connected.sqlite
+    if ($LASTEXITCODE) { throw 'Critical path replay failed' }
+} finally {
+    Remove-Item Env:BLACKWELL_Q4_CHAIN
+}
+```
+
+Integrity alone needs no executable. CrossShard includes Integrity and
+uses six (layer, expert) pairs, including (33,48). Override with repeated
+`--expert L E` up to six, with at least one actual split. Check all down,
+gate and up rows as in Layer0. Independent operator checks use seed 417,
+BF16 parameters promoted to FP32, exact codes, hash rows, decoded values
+and causal sets. For continuous intermediates require relative L2 <1e-5
+and max error <2e-5 × reference peak + 1e-6. Bound rank inversions by
+overlapping score error intervals. No assertion of upstream tie stability.
+Temporary arrays stay under 64 MiB per probe. JSON plans stay below 2 MiB.
+Use the [Transformers reference](https://github.com/huggingface/transformers/blob/v5.27.0/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
+and [ModelOpt quantizer](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/quantization/qtensor/nvfp4_tensor.py).
+The script records inspected source hashes. The FP8 embedding convention
+follows the [ModelOpt import multiplier](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/export/quant_utils.py).
+No original calibration run or native BF16 serving parity is asserted.
+
+- Activation covers actual down, gate and up input scales of layer 0 expert 253.
+  Hyper compares both layer-0 HC branches, residual joins and the final mixer.
+- Ngram checks 11 real token IDs including EOS, 176 hash addresses, 22,528
+  FP8 values, key/value projections, gating, convolution, residual, and split history.
+- Indexer compares 12 ragged updates through 2055 tokens to fresh prefixes.
+  The CPU supplies real projected QK and prepared attention Q/K/V. The GPU
+  updates pooled keys, tail, scores and selected IDs and computes attention
+  before the sigmoid output gate. No production KV append or rollback claim.
+- Connected Layer0 uses seed 411, M=1 on the first input row and the
+  fixed top eight, through input conversion, gate/up, FP32 expert SwiGLU,
+  down conversion and down output. FP64 dot references round to FP32 at
+  each projection. Keep BLACKWELL_Q4_TRACE unset. Both paths compare all
+  projections to Golden and final buffers to each other byte for byte.
+  Reuse requires identical gate/up scales and a common input row.
+  Status reads fall from 41 to 18, including the final status vector.
+  CPM status_wait includes all these joins. no_scale removes all resets
+  and weight checks. Use a fresh trace stem. No weighted accumulation,
+  shared expert, full layer, graph capture or generation is measured.
