@@ -84,7 +84,54 @@ TEST(MoeStorageCpu, BoundedReservationsAndOverflow) {
     EXPECT_THROW(ExpertCache::bytes_per_expert(cfg), std::invalid_argument);
 }
 
+TEST(MoeStorageCpu, ExclusiveBudgetIncludesAllLayers) {
+    MoeFixtureFile fixture;
+    write_banks(fixture);
+    const auto cfg = geometry();
+    const auto budget = ExpertCache::host_bytes(cfg);
+    EXPECT_EQ(budget, 2 * kE * 6 * kMatrix);
+    SafetensorsLoader loader(fixture.path.string());
+    EXPECT_THROW(ExpertCache(cfg, loader, 1, budget - 1), std::invalid_argument);
+}
+
 using MoeStorage = test_utils::CudaTest;
+
+TEST_F(MoeStorage, ExclusiveOneSlotNoRereadAndColdReset) {
+    MoeFixtureFile fixture;
+    write_banks(fixture);
+    const auto cfg = geometry();
+    const auto budget = ExpertCache::host_bytes(cfg);
+    ExpertCache cache(cfg, SafetensorsLoader(fixture.path.string()), 1, budget);
+    std::filesystem::resize_file(fixture.path, 0);
+    EXPECT_EQ(cache.stats().host_experts, 2 * kE);
+    constexpr size_t count = 97;
+    CudaVector<uint16_t> captured(count * 3 * kMatrix);
+    std::vector<uint16_t> reference;
+    for (size_t n = 0; n < count; ++n) {
+        const auto layer = n % 2, id = (n / 2) % kE;
+        const auto view = cache.acquire(layer, static_cast<int>(id));
+        ASSERT_EQ(view.scales, nullptr);
+        EXPECT_EQ(cache.stats().host_experts, 2 * kE - 1);
+        EXPECT_EQ(cache.stats().device_experts, 1u);
+        ASSERT_EQ(cudaMemcpyAsync(captured.d_ptr + n * 3 * kMatrix, view.gate_up,
+                                  6 * kMatrix, cudaMemcpyDeviceToDevice), cudaSuccess);
+        if (n == 48) {
+            EXPECT_THROW((void)cache.acquire(0, 0), std::logic_error);
+            cache.clear();
+            EXPECT_EQ(cache.stats().host_experts, 2 * kE);
+            EXPECT_EQ(cache.stats().device_experts, 0u);
+            EXPECT_THROW(cache.release(), std::logic_error);
+        } else cache.release();
+        const auto bytes = expected(layer, id);
+        reference.insert(reference.end(), bytes.begin(), bytes.end());
+    }
+    std::vector<uint16_t> observed;
+    captured.download(observed);
+    EXPECT_EQ(observed, reference);
+    EXPECT_EQ(cache.stats().evictions, count - 2);
+    EXPECT_EQ(cache.stats().writebacks, count - 1);
+    EXPECT_EQ(cache.stats().bytes_read, budget);
+}
 
 TEST_F(MoeStorage, OneSlotReusedOnlyAfterLastConsumer) {
     MoeFixtureFile fixture;

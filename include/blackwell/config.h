@@ -118,6 +118,12 @@ struct ModelConfig {
         size_t intermediate_dim = 0;
         size_t shared_intermediate_dim = 0;
 
+        enum class Layout { FusedBf16, SplitE4M3Tensorwise };
+        Layout layout = Layout::FusedBf16;
+        size_t dense_prefix = 0;
+        bool normalize_topk = true;
+        bool gated_shared = true;
+
         bool enabled() const noexcept { return num_experts != 0; }
     } moe;
 };

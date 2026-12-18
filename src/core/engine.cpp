@@ -416,7 +416,7 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
     if (slice) {
         m_moe_ffn = std::make_unique<blackwell::moe::Ffn>(m_config, tc);
         m_moe_cache = std::make_unique<blackwell::moe::ExpertCache>(
-            m_config, slice->experts, slice->slots);
+            m_config, slice->experts, slice->slots, slice->host_budget);
     }
 }
 

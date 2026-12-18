@@ -928,7 +928,8 @@ TEST_P(QwenMoePrefix, OffloadedDecoder) {
         SCOPED_TRACE(slots);
         size_t free_before, total;
         ASSERT_EQ(cudaMemGetInfo(&free_before, &total), cudaSuccess);
-        DecoderSlice slice(index, depth, slots);
+        const bool ram = env_or("BLACKWELL_MOE_EXCLUSIVE", "0") == "1";
+        DecoderSlice slice(index, depth, slots, ram ? (16ull << 30) : 0);
         ASSERT_LE(slice.planned_bytes, 9ull << 30);
         BlackwellEngine::Impl impl(std::move(slice));
         ASSERT_NE(impl.m_moe_cache, nullptr);
@@ -1020,7 +1021,12 @@ TEST_P(QwenMoePrefix, OffloadedDecoder) {
             }
             const auto after = impl.m_moe_cache->stats();
             EXPECT_GT(after.evictions, before.evictions);
-            EXPECT_EQ(after.bytes_read - before.bytes_read,
+            if (ram) {
+                EXPECT_EQ(after.bytes_read, depth * cfg.moe.num_experts *
+                          blackwell::moe::ExpertCache::bytes_per_expert(cfg));
+                EXPECT_EQ(after.device_experts + after.host_experts, depth * cfg.moe.num_experts);
+            }
+            EXPECT_EQ(after.bytes_read - before.bytes_read, ram ? 0u :
                       (after.misses - before.misses) * blackwell::moe::ExpertCache::bytes_per_expert(cfg));
             size_t free_now;
             ASSERT_EQ(cudaMemGetInfo(&free_now, &total), cudaSuccess);

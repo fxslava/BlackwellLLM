@@ -9,15 +9,19 @@ class SafetensorsLoader;
 namespace blackwell::moe {
 
 struct ExpertView {
-    const void* gate_up; // BF16 [2*I,H], gate first
-    const void* down;    // BF16 [H,I]
+    const void* gate_up; // [2*I,H], gate first
+    const void* down;    // [H,I]
+    const float* scales; // null for BF16, otherwise E4M3 multipliers [gate,up,down]
 };
 
 struct CacheStats {
     size_t hits = 0;
     size_t misses = 0;
     size_t evictions = 0;
-    size_t bytes_read = 0;
+    size_t bytes_read = 0; // checkpoint I/O only
+    size_t host_experts = 0;
+    size_t device_experts = 0;
+    size_t writebacks = 0;
 };
 
 // One engine owner, one outstanding view, legacy default compute stream.
@@ -32,8 +36,12 @@ public:
     static size_t bytes_per_expert(const ModelConfig& cfg);
     static void validate(const ModelConfig& cfg, const SafetensorsLoader& experts);
 
+    // A nonzero host budget selects exclusive residency. Load every routed
+    // expert once into pageable memory, then swap through two pinned ranges.
+    // Zero retains lazy checkpoint reads for partial/oversized checkpoints.
+    static size_t host_bytes(const ModelConfig& cfg);
     ExpertCache(const ModelConfig& cfg, const SafetensorsLoader& experts,
-                size_t slots = kDefaultSlots);
+                size_t slots = kDefaultSlots, size_t host_budget = 0);
     ~ExpertCache();
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;

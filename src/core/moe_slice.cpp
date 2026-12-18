@@ -94,10 +94,12 @@ SafetensorsLoader::Selection expert_keys(const ModelConfig& c) {
 
 } // namespace
 
-DecoderSlice::DecoderSlice(const std::string& index, size_t depth, size_t requested_slots)
+DecoderSlice::DecoderSlice(const std::string& index, size_t depth, size_t requested_slots, size_t ram_budget)
     : index_path(index), config(prefix(index, depth)),
       resident(index, resident_keys(config)), experts(index, expert_keys(config)),
-      slots(requested_slots), planned_bytes(0) {
+      slots(requested_slots), planned_bytes(0), host_budget(ram_budget) {
+    if (host_budget && ExpertCache::host_bytes(config) > host_budget)
+        throw std::invalid_argument("MoE prefix exceeds exclusive host budget");
     const auto& c = config;
     size_t weights = 0;
     visit_resident(c, [&](const std::string& name, std::initializer_list<size_t> shape) {

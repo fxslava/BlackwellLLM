@@ -13,13 +13,14 @@ struct DecoderSlice {
     static constexpr size_t tile = 64;
 
     DecoderSlice(const std::string& index, size_t depth,
-                 size_t requested_slots = ExpertCache::kDefaultSlots);
+                 size_t requested_slots = ExpertCache::kDefaultSlots, size_t host_budget = 0);
     std::string index_path;
     ModelConfig config;
     SafetensorsLoader resident;
     SafetensorsLoader experts;
     size_t slots;
     size_t planned_bytes;
+    size_t host_budget;
 };
 
 } // namespace blackwell::moe
