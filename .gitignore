@@ -1,0 +1,9 @@
+/dumps/
+/out/
+/build/
+/models/
+*.safetensors
+*.part
+*.bin
+*.log
+__pycache__/
