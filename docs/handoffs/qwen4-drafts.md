@@ -42,7 +42,11 @@ Release, SM 120, VS 2022 toolset 14.43.34808. Exact commands and maintenance rul
 
 Build records are in `out/q4-audit.log` and `out/q4-default.log`. Earlier initial logs predate the final decoder and RMSNorm selections. The restored core-Release cache has drafts, legacy parity and Silero off, Golden empty and FetchContent fully disconnected. Zero Golden cases discovered in the restored configuration. Shared paged-KV safety tests remain active. No full validation sweep, sanitizer, timing, PTX tuning or model parity run.
 
-## Stop gates
+## Follow-up
+
+[The bounded range gate](../testing/qwen4-metadata.md#nvfp4-range-gate) at `(132c249, c03c154)` supersedes the original header and sampled weight blockers below. Keep the remaining model and public gates closed.
+
+## Stop gates at the draft checkpoint
 
 - The shallow audit found no new shared-memory bank conflict pattern. The draft GEMM and mix use no shared tile. The norm reuses the existing warp reduction. This was source inspection. Status and view lifetimes still require the caller to honor the declared stream. No multi-stream offload support or device-fault recovery claim.
 - [Metadata](../testing/qwen4-metadata.md) identifies an export only. Independent arithmetic checks cover the chosen synthetic encoding. Actual headers, shapes, padding, nibble order, scale direction, activation quantization and group axis remain unverified. Golden alone owns real layouts, reference outputs, dumps, weights and heavy comparisons.

@@ -1,6 +1,25 @@
 # Qwen4-35B-A3B-NVFP4 adapter review
 
-**Status** Metadata only. Keep generation and prefix loading disabled for this family. Reviewed NVIDIA revision [00b1f612ea8c24739c2fc38d010d92ce54349e22](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4/tree/00b1f612ea8c24739c2fc38d010d92ce54349e22) through public JSON metadata and the repository file listing. No tensors, shard headers, tokenizer binaries or remote Python were loaded. Findings apply to this export only.
+## NVFP4 range gate
+
+Verified pair `(132c249, c03c154)` in MoE and Golden. See the external Golden README for exact offline commands, hashes and negative controls. This update supersedes the earlier metadata-only finding for the decoder expert layout. Public generation and model loading stay disabled.
+
+All four pinned safetensors headers (16,754,840 bytes including length words) match the index. The offline checker verified membership, shapes, byte counts, natural alignment and non-overlap over 124,267 tensors, including all 122,880 expert fields. It checked the full table of offsets against the HTTP object lengths. The payload sample covers one complete decoder expert from each expert-bearing shard. No full shard was fetched.
+
+| Projection | Packed U8 [N,K/2] | E4M3FN [N,K/16] | Scalars |
+|---|---|---|---|
+| gate, up | [512,1024] | [512,128] | F32 input_scale and weight_scale_2, both rank zero |
+| down | [2048,256] | [2048,32] | same |
+
+The [ModelOpt implementation](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/quantization/qtensor/nvfp4_tensor.py) establishes E2M1 order and scale direction. Headers alone cannot specify those semantics. Even K uses the low nibble. Reconstruct weights in FP32 as E2M1 × (E4M3FN scale for the contiguous 16-column group × weight_scale_2). Keep input_scale on the activation side. Pass 1 for already dequantized FP32 input. The [exporter](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/export/unified_export_hf.py) is a format reference. The checkpoint reports producer version 0.0.0, so its exact exporter build is unknown.
+
+- CPU ml_dtypes vs private CUDA GEMM passed 9/9 matrices across (layer, expert) = (0,0), (20,127), (39,255). All 9,437,184 values matched exactly. Reversed pairs, inverted global scales and input scale folded into weights all failed as expected. Tests cover a separate activation multiplier probe. They cannot establish original BF16 error or runtime FP4 activation quantization.
+- Raw per-expert bytes are 1,572,864 packed + 196,608 block scales + 24 scalar bytes = 1,769,496. A 16-byte aligned record needs at least 1,769,504 bytes. Packed and scale file offsets are 8 modulo 16 on shards 2 and 4, zero on shard 3. Use byte-safe reads and aligned staging. Do not infer joint contiguity or aligned pointers from a tensor name. Expanded FP32 scale buffers require additional budget.
+- The model loader, real activation quantizer, full-bank payload checks, PLE/indexer and hyper-connection parity remain open. No model fit or generation claim. The restored Release cache has drafts off and Golden empty. The default CPU selection passed 29/29.
+
+## Original metadata review
+
+**Status at initial review** Metadata only. Keep generation and prefix loading disabled for this family. Reviewed NVIDIA revision [00b1f612ea8c24739c2fc38d010d92ce54349e22](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4/tree/00b1f612ea8c24739c2fc38d010d92ce54349e22) through public JSON metadata and the repository file listing. No tensors, shard headers, tokenizer binaries or remote Python were loaded. Findings apply to this export only.
 
 ## Decoder schema
 
