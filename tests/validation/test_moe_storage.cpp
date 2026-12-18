@@ -187,15 +187,44 @@ TEST(Q4CpuOffload, RejectsInvalidGeometryBeforeAllocation) {
     EXPECT_THROW(ExclusiveExperts(std::move(bank), 2, 1), std::invalid_argument);
 }
 
+TEST_F(Q4CudaOffload, PreloadPadsOnceAndNeverRereadsOnReset) {
+    size_t calls = 0;
+    ExpertCache::Preload source{3, 3, 24, 96, [&](size_t key, std::span<uint8_t> dst) {
+        ++calls;
+        std::fill(dst.begin(), dst.end(), uint8_t(key + 1));
+    }};
+    --source.host_budget;
+    EXPECT_THROW(ExclusiveExperts(source, 1), std::invalid_argument);
+    EXPECT_EQ(calls, 0u);
+    ++source.host_budget;
+    ExclusiveExperts cache(source, 1);
+    EXPECT_EQ(cache.device_bytes(), 32u);
+    EXPECT_EQ(cache.pinned_bytes(), 64u);
+    EXPECT_EQ(cache.stats().bytes_read, 72u);
+    for (int id : {0, 1, 2, 0, 1}) {
+        auto ptr = cache.acquire(0, id);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % 16, 0u);
+        uint8_t result[32];
+        ASSERT_EQ(cudaMemcpy(result, ptr, 32, cudaMemcpyDeviceToHost), cudaSuccess);
+        for (int i = 0; i < 32; ++i) EXPECT_EQ(result[i], i < 24 ? id + 1 : 0);
+        if (id == 2) cache.cancel();
+        else cache.release();
+    }
+    cache.cancel();
+    EXPECT_EQ(cache.stats().device_experts, 0u);
+    EXPECT_EQ(cache.stats().host_experts, 3u);
+    EXPECT_EQ(calls, 3u);
+}
+
 TEST_F(Q4CudaOffload, ExclusiveOneSlotCancellationAndRetry) {
     ExclusiveExperts cache(synthetic_bank(), 2, 1);
-    EXPECT_EQ(cache.pinned_bytes(), 64u);
+    EXPECT_EQ(cache.pinned_bytes(), 128u);
     EXPECT_EQ(cache.device_bytes(), 64u);
     EXPECT_THROW(cache.release(), std::logic_error);
     EXPECT_THROW((void)cache.acquire(2, 0), std::invalid_argument);
     EXPECT_THROW((void)cache.acquire(0, -1), std::invalid_argument);
 
-    constexpr size_t steps = 33;
+    constexpr size_t steps = 97;
     CudaVector<uint8_t> captured(steps * 64);
     for (size_t i = 0; i < steps; ++i) {
         const size_t key = i % 4;
@@ -206,8 +235,13 @@ TEST_F(Q4CudaOffload, ExclusiveOneSlotCancellationAndRetry) {
         if (i % 3 == 0) cache.cancel();
         else cache.release();
         for (size_t j = 0; j < 4; ++j)
-            EXPECT_EQ(cache.on_device(j / 2, int(j % 2)), j == key);
+            EXPECT_EQ(cache.on_device(j / 2, int(j % 2)), i % 3 != 0 && j == key);
+        EXPECT_EQ(cache.stats().host_experts + cache.stats().device_experts, 4u);
     }
+    EXPECT_EQ(cache.stats().host_experts, 4u);
+    EXPECT_EQ(cache.stats().writebacks, steps);
+    EXPECT_EQ(cache.stats().evictions, 64u);
+    EXPECT_EQ(cache.stats().bytes_read, 256u);
     std::vector<uint8_t> got;
     captured.download(got);
     for (size_t i = 0; i < got.size(); ++i)
@@ -216,7 +250,7 @@ TEST_F(Q4CudaOffload, ExclusiveOneSlotCancellationAndRetry) {
 
 TEST_F(Q4CudaOffload, RepeatedHitProtectsMostRecentlyUsedSlot) {
     ExclusiveExperts cache(synthetic_bank(), 2, 2);
-    EXPECT_EQ(cache.pinned_bytes(), 64u);
+    EXPECT_EQ(cache.pinned_bytes(), 128u);
     EXPECT_EQ(cache.device_bytes(), 128u);
     for (int key : {0, 1, 0, 2}) {
         (void)cache.acquire(key / 2, key % 2);

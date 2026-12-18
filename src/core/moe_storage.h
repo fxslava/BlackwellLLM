@@ -2,6 +2,9 @@
 
 #include <cstddef>
 #include <memory>
+#include <cstdint>
+#include <functional>
+#include <span>
 
 struct ModelConfig;
 class SafetensorsLoader;
@@ -17,7 +20,10 @@ struct CacheStats {
     size_t hits = 0;
     size_t misses = 0;
     size_t evictions = 0;
-    size_t bytes_read = 0;
+    size_t bytes_read = 0; // source bytes, excluding local alignment padding
+    size_t host_experts = 0;
+    size_t device_experts = 0;
+    size_t writebacks = 0;
 };
 
 // One engine owner, one outstanding view, legacy default compute stream.
@@ -35,6 +41,18 @@ public:
 
     ExpertCache(const ModelConfig& cfg, const SafetensorsLoader& experts,
                 size_t slots = kDefaultSlots);
+    // Exclusive mode from Session B. Preload complete, opaque records once.
+    // The callback fills only the raw bytes. The cache owns tail padding.
+    struct Preload {
+        size_t records, experts_per_layer, raw_bytes, host_budget;
+        std::function<void(size_t, std::span<uint8_t>)> read;
+    };
+    ExpertCache(const Preload& source, size_t slots);
+    static size_t aligned_stride(size_t raw_bytes);
+    [[nodiscard]] const uint8_t* acquire_record(size_t layer, int expert);
+    bool on_device(size_t layer, int expert) const;
+    size_t pinned_bytes() const;
+    size_t device_bytes() const;
     ~ExpertCache();
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
@@ -45,11 +63,12 @@ public:
     void release();
 
     // Drain both streams and discard all views, including an outstanding view
-    // on cancellation. Retains allocated buffers and lifetime statistics.
+    // on cancellation. Return exclusive owners to RAM, retaining statistics.
     void clear();
     CacheStats stats() const noexcept;
 
 private:
+    const uint8_t* acquire_bytes(size_t layer, int expert);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

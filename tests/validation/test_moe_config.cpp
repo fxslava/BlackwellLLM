@@ -182,12 +182,16 @@ namespace {
 TEST(Q4CpuDecoder, BudgetsExclusiveRecordsAndDisjointStreams) {
     constexpr size_t MiB = 1ull << 20;
     blackwell::qwen4::PrefixBudget b{16, 2048, 32, 16, 7*MiB, MiB,
-                                    MiB, MiB, MiB, MiB, MiB, MiB, 265*MiB, 12288*MiB};
+                                    MiB, MiB, MiB, MiB, MiB, MiB, 273*MiB, 12288*MiB};
     const auto plan = plan_prefix(b);
     EXPECT_EQ(plan.slots, 12u); // 96 MiB device pool
     EXPECT_EQ(plan.mix_bytes, MiB);
     EXPECT_EQ(plan.device_bytes, 102*MiB);
-    EXPECT_EQ(plan.pinned_bytes, 8*MiB);
+    EXPECT_EQ(plan.pinned_bytes, 16*MiB);
+    auto real = b;
+    real.packed_bytes = 1572864;
+    real.scale_bytes = 196632;
+    EXPECT_EQ(plan_prefix(real).pinned_bytes, 2u * 1769504);
     EXPECT_EQ(plan.peak_host_bytes, b.ram_budget);
     b.free_vram = (1536 + 6 + 8)*MiB;
     EXPECT_EQ(plan_prefix(b).slots, 1u);

@@ -12,7 +12,7 @@ namespace blackwell::qwen4 {
 // and recurrent state in scratch. Expert records include gate/up/down + scales.
 struct PrefixBudget {
     size_t rows, hidden, records, requested_slots;
-    size_t packed_bytes, scale_bytes; // per record, including padding
+    size_t packed_bytes, scale_bytes; // raw bytes per record
     size_t resident, kv, indexer, ple, scratch;
     size_t host_other, ram_budget, free_vram;
 };
@@ -37,16 +37,14 @@ inline PrefixPlan plan_prefix(const PrefixBudget& b) {
     if (!b.rows || !b.hidden || !b.records || !b.requested_slots ||
         b.requested_slots > moe::ExpertCache::kDefaultSlots || !b.packed_bytes || !b.scale_bytes)
         throw std::invalid_argument("Invalid synthetic prefix geometry");
-    const auto stride = add(b.packed_bytes, b.scale_bytes);
-    if (stride % 16 || stride > cap)
-        throw std::invalid_argument("Invalid expert record size");
+    const auto stride = moe::ExpertCache::aligned_stride(add(b.packed_bytes, b.scale_bytes));
 
     // Two disjoint [rows,4,hidden] FP32 buffers for the stream mixer.
     const auto mix = mul(mul(b.rows, b.hidden), 2 * 4 * sizeof(float));
     const auto fixed = add(add(add(b.resident, b.kv), add(b.indexer, b.ple)), add(b.scratch, mix));
-    // Cold start owns the whole bank in pageable RAM and one pinned transfer
-    // record. Successful uploads relinquish the respective pageable records.
-    const auto host = add(add(b.host_other, mul(b.records, stride)), stride);
+    // DSV2 exclusive ownership uses separate upload and victim recovery ranges.
+    const auto pinned = 2 * stride;
+    const auto host = add(add(b.host_other, mul(b.records, stride)), pinned);
     if (host > (std::min)(b.ram_budget, 65536 * MiB))
         throw std::runtime_error("Prefix exceeds host budget");
     const auto margin = 1536 * MiB;
@@ -54,7 +52,7 @@ inline PrefixPlan plan_prefix(const PrefixBudget& b) {
     if (fixed > budget || budget - fixed < stride)
         throw std::runtime_error("No space for one expert and prefix");
     const auto slots = (std::min)({b.requested_slots, b.records, cap / stride, (budget - fixed) / stride});
-    return {slots, add(fixed, mul(slots, stride)), stride, host, mix};
+    return {slots, add(fixed, mul(slots, stride)), pinned, host, mix};
 }
 
 // Single-sequence dry run. KV, indexer and PLE share one committed cursor.

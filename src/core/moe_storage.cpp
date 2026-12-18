@@ -2,6 +2,14 @@
 #include "memory_pool.h"  // PinnedHostPool, DeviceBuffer, ModelConfig, SafetensorsLoader
 
 #include <algorithm>
+#include <cstring>
+#include <climits>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -136,6 +144,8 @@ void ExpertCache::validate(const ModelConfig& cfg, const SafetensorsLoader& expe
 struct ExpertCache::Impl {
     const std::vector<Bank> banks;
     const size_t count;
+    std::vector<std::unique_ptr<uint8_t[]>> host;
+    Slot* restore = nullptr; // victim saved in pinned memory if H2D fails
     const size_t stride;
     DeviceBuffer<uint8_t> device;
     PinnedHostPool pinned;
@@ -158,6 +168,19 @@ struct ExpertCache::Impl {
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking));
     }
 
+    Impl(const Preload& source, size_t capacity)
+        : count(source.experts_per_layer), host(source.records), stride(aligned_stride(source.raw_bytes)),
+          device(capacity * stride), pinned(2 * stride), slots(capacity) {
+        for (size_t n = 0; n < host.size(); ++n) {
+            host[n] = std::make_unique_for_overwrite<uint8_t[]>(stride);
+            source.read(n, {host[n].get(), source.raw_bytes});
+            std::memset(host[n].get() + source.raw_bytes, 0, stride - source.raw_bytes);
+            ++counters.host_experts;
+            counters.bytes_read += source.raw_bytes;
+        }
+        CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking));
+    }
+
     ~Impl() {
         // Also safe after a failed enqueue or cancellation before release().
         cudaStreamSynchronize(transfer);
@@ -165,7 +188,59 @@ struct ExpertCache::Impl {
         cudaStreamDestroy(transfer);
     }
 
+    // Ported from 79af7b8, moe_storage.cpp. The swap path is independent of
+    // checkpoint layout. BF16 disk streaming still uses the original reader.
+    size_t index(size_t layer, int expert) const { return layer * count + expert; }
+
+    uint8_t* address(Slot& slot) {
+        return device.get() + static_cast<size_t>(&slot - slots.data()) * stride;
+    }
+
+    // Only the pinned ranges may contain transient copies. The source RAM
+    // block is reused for the victim, so steady-state swaps never allocate.
+    void swap_in(Slot& slot, uint8_t* dst, size_t key) {
+        auto& incoming = host[key];
+        if (!incoming) throw std::logic_error("MoE: missing host owner");
+        auto* upload = static_cast<uint8_t*>(pinned.base());
+        auto* download = upload + stride;
+        std::memcpy(upload, incoming.get(), stride);
+        faulted = true;
+        if (slot.expert >= 0) {
+            CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer, slot.last_use.value, 0));
+            CUDA_CHECK_THROW(cudaMemcpyAsync(download, dst, stride, cudaMemcpyDeviceToHost, transfer));
+            CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
+            restore = &slot;
+        }
+        CUDA_CHECK_THROW(cudaMemcpyAsync(dst, upload, stride, cudaMemcpyHostToDevice, transfer));
+        CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
+        if (restore) {
+            std::memcpy(incoming.get(), download, stride);
+            host[index(slot.layer, slot.expert)] = std::move(incoming);
+            ++counters.writebacks;
+            restore = nullptr;
+        } else {
+            incoming.reset();
+            --counters.host_experts;
+        }
+        faulted = false;
+    }
+
     void stage(Slot& slot, uint8_t* dst, size_t layer, int expert) {
+        const size_t key = index(layer, expert);
+        if (host.empty()) {
+            stage_disk(slot, dst, layer, expert);
+            counters.bytes_read += stride;
+        } else {
+            swap_in(slot, dst, key);
+        }
+        if (slot.expert >= 0) ++counters.evictions;
+        else ++counters.device_experts;
+        slot.layer = layer;
+        slot.expert = expert;
+        ++counters.misses;
+    }
+
+    void stage_disk(Slot& slot, uint8_t* dst, size_t layer, int expert) {
         const size_t half = copied.size() / 2;
         const size_t row = (next_host % 2) * half + next_host / 2;
         const auto ready = copied[row].value;
@@ -187,11 +262,27 @@ struct ExpertCache::Impl {
         CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr, ready, 0));
         faulted = false;
         next_host = (next_host + 1) % copied.size();
-        if (slot.expert >= 0) ++counters.evictions;
-        slot.layer = layer;
-        slot.expert = expert;
-        ++counters.misses;
-        counters.bytes_read += stride;
+    }
+
+    void retire(Slot& slot) {
+        if (slot.expert < 0) return;
+        if (!host.empty()) {
+            auto block = std::make_unique_for_overwrite<uint8_t[]>(stride);
+            auto* src = static_cast<uint8_t*>(pinned.base());
+            if (restore == &slot) {
+                src += stride;
+                restore = nullptr;
+            } else {
+                CUDA_CHECK_THROW(cudaMemcpy(src, address(slot), stride, cudaMemcpyDeviceToHost));
+            }
+            std::memcpy(block.get(), src, stride);
+            host[index(slot.layer, slot.expert)] = std::move(block);
+            ++counters.host_experts;
+            ++counters.writebacks;
+        }
+        --counters.device_experts;
+        slot.expert = -1;
+        slot.stamp = 0;
     }
 };
 
@@ -204,13 +295,66 @@ ExpertCache::ExpertCache(const ModelConfig& cfg, const SafetensorsLoader& expert
     impl_ = std::make_unique<Impl>(cfg, experts, slots);
 }
 
+size_t ExpertCache::aligned_stride(size_t bytes) {
+    if (!bytes || bytes > kBudgetBytes / 2)
+        throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");
+    return (bytes + 15) & ~size_t(15);
+}
+
+ExpertCache::ExpertCache(const Preload& source, size_t slots) {
+    const auto stride = aligned_stride(source.raw_bytes);
+    if (!source.read || !source.records || !source.experts_per_layer ||
+        source.experts_per_layer > INT_MAX || source.records % source.experts_per_layer ||
+        !slots || slots > kDefaultSlots || slots > source.records || slots > kBudgetBytes / stride ||
+        source.records > source.host_budget / stride)
+        throw std::invalid_argument("MoE: invalid exclusive preload geometry or budget");
+    const size_t required = source.records * stride;
+#ifdef _WIN32
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    if (!GlobalMemoryStatusEx(&mem) ||
+        std::min(mem.ullAvailPhys, mem.ullAvailPageFile) < required ||
+        std::min(mem.ullAvailPhys, mem.ullAvailPageFile) - required < (2ull << 30) + 2 * stride)
+        throw std::runtime_error("MoE: insufficient free RAM or commit for exclusive cache");
+#endif
+    impl_ = std::make_unique<Impl>(source, slots);
+}
+
 ExpertCache::~ExpertCache() = default;
 
+bool ExpertCache::on_device(size_t layer, int expert) const {
+    const auto& c = *impl_;
+    if (c.host.empty() || c.faulted || layer >= c.host.size() / c.count ||
+        expert < 0 || size_t(expert) >= c.count)
+        throw std::logic_error("MoE: unavailable exclusive record");
+    const auto owners = std::count_if(c.slots.begin(), c.slots.end(), [&](const Slot& s) {
+        return s.layer == layer && s.expert == expert;
+    });
+    if (owners + bool(c.host[c.index(layer, expert)]) != 1)
+        throw std::logic_error("MoE: lost or duplicated expert");
+    return owners == 1;
+}
+
+size_t ExpertCache::pinned_bytes() const { return impl_->pinned.capacity(); }
+size_t ExpertCache::device_bytes() const { return impl_->device.size_bytes(); }
+
 ExpertView ExpertCache::acquire(size_t layer, int expert) {
+    if (!impl_->host.empty()) throw std::logic_error("MoE: expected a BF16 bank");
+    const auto* dst = acquire_bytes(layer, expert);
+    return {dst, dst + 2 * (impl_->stride / 3)};
+}
+
+const uint8_t* ExpertCache::acquire_record(size_t layer, int expert) {
+    if (impl_->host.empty()) throw std::logic_error("MoE: expected exclusive preload");
+    return acquire_bytes(layer, expert);
+}
+
+const uint8_t* ExpertCache::acquire_bytes(size_t layer, int expert) {
     auto& cache = *impl_;
     if (cache.borrowed || cache.faulted)
         throw std::logic_error("MoE: finish the active expert or clear the cache");
-    if (layer >= cache.banks.size() || expert < 0 || static_cast<size_t>(expert) >= cache.count)
+    const auto layers = cache.host.empty() ? cache.banks.size() : cache.host.size() / cache.count;
+    if (layer >= layers || expert < 0 || static_cast<size_t>(expert) >= cache.count)
         throw std::invalid_argument("MoE: layer or expert ID out of range");
 
     // With at most sixteen slots a linear scan needs no dynamic lookup table.
@@ -222,7 +366,7 @@ ExpertView ExpertCache::acquire(size_t layer, int expert) {
         }
         if (candidate.stamp < victim->stamp) victim = &candidate;
     }
-    auto* dst = cache.device.get() + static_cast<size_t>(victim - cache.slots.data()) * cache.stride;
+    auto* dst = cache.address(*victim);
     if (victim->layer == layer && victim->expert == expert)
         ++cache.counters.hits;
     else
@@ -230,7 +374,7 @@ ExpertView ExpertCache::acquire(size_t layer, int expert) {
 
     victim->stamp = cache.counters.hits + cache.counters.misses;
     cache.borrowed = victim;
-    return {dst, dst + 2 * (cache.stride / 3)};
+    return dst;
 }
 
 void ExpertCache::release() {
@@ -242,13 +386,11 @@ void ExpertCache::release() {
 
 void ExpertCache::clear() {
     auto& cache = *impl_;
+    cache.faulted = true;
+    cache.borrowed = nullptr;
     CUDA_CHECK_THROW(cudaStreamSynchronize(cache.transfer));
     CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
-    for (auto& slot : cache.slots) {
-        slot.expert = -1;
-        slot.stamp = 0;
-    }
-    cache.borrowed = nullptr;
+    for (auto& slot : cache.slots) cache.retire(slot);
     cache.faulted = false;
 }
 
