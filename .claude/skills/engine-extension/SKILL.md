@@ -109,6 +109,32 @@ comments state them at each site — preserve that comment discipline in your ch
 - Consumers are one-tier-only: COM consumers include the boundary header exclusively;
   white-box consumers may use C++ headers but link the OBJECT lib, never the DLL.
 
+## Sparse FFNs and application contracts
+
+Keep mixer kind, FFN geometry, routing semantics and storage independent.
+Adapt checkpoint names at the loader boundary. Reject unknown layouts. For
+Qwen3.6, validate BF16 fused expert `gate_up_proj` and `down_proj` without
+a weight suffix. Split gate first. Use FP32 logits, softmax, top-k
+renormalization and accumulation. Weight the selected SwiGLU results, add the
+sigmoid-gated shared output, and apply the residual once. Never drop routes.
+The router ranks logits with lower expert IDs first on ties. Reject the
+nonfinite-row sentinel (-1) before indexing or scheduling any expert.
+
+Size gated attention output by query width even when it exceeds hidden width.
+Account for recurrent and convolution state, KV, snapshots, activation scratch,
+resident weights and expert buffers separately. Bound pinned staging and GPU
+slots. Track copy and last-use events, drain on teardown and refresh stale
+addresses after wakeup. Reduce tile or cache size before rejecting an infeasible
+request. Never silently change context or precision.
+
+Have the contract guardian check COM vtables, HRESULTs, null outputs on failed
+creation, two-call UTF-8 sizing, CLI and serve framing, bridge, playground,
+overlay and agent behavior. Test offload, low memory, stub and dry-run modes.
+A failed init cannot emit READY. A dry run cannot report generated text.
+Use capability-gated reset/replay when valid. For unresolved failures, create
+a ticket under `docs/issues/` with caller, mode, reproduction, expected and actual
+behavior, root cause, workaround, owner and regression test.
+
 ## 7. Verification
 
 - `ctest --preset validation` for kernel-level changes; `ctest --preset integration` for

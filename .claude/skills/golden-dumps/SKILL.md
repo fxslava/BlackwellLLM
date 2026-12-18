@@ -5,14 +5,13 @@ description: Regenerate the PyTorch golden reference dumps that BlackwellLLM's C
 
 # Golden Dumps — PyTorch ↔ Engine Parity Protocol
 
-The `integration` CTest suite proves the CUDA engine bit-for-bit (FP32 tolerance) against
-HuggingFace/PyTorch reference tensors. The dumps are the **ground truth**. Two storage
-conventions exist:
+The `integration` CTest suite compares engine outputs against Hugging Face and
+PyTorch reference tensors using per-test tolerances. Check each test's scope.
 
 - `tests/integration/golden_dumps/**` — small per-layer probe tensors, **tracked in git
   via Git LFS** (`.gitattributes`: `tests/integration/golden_dumps/**/*.bin`). A clone
   needs `git lfs install` once, or the tests read 127-byte pointer files and fail loudly.
-- `dumps/` — the large Llama full-pass dumps, **gitignored**, regenerated locally.
+- `dumps/` — Llama full-pass and MoE slice dumps, **gitignored**, regenerated locally.
 
 ## Script → checkpoint → test mapping
 
@@ -22,6 +21,7 @@ conventions exist:
 | `scripts/generate_qwen_dumps.py` | `Qwen2.5-Coder-7B-Instruct-AWQ` (**AWQ 4-bit**) | `tests/integration/test_qwen_engine.cpp` |
 | `scripts/generate_qwen35_dumps.py` | `Qwen3.5-9B-AWQ-4bit` (**hybrid**: 24 GatedDeltaNet linear + 8 gated full-attention layers) — single-token decode, zero recurrent state | `tests/integration/test_qwen3_5_hybrid_integration.cpp` |
 | `scripts/generate_qwen35_multistep.py` | same — multi-step decode (recurrent state evolution) | multistep hybrid parity test |
+| `scripts/generate_qwen35_dumps.py --moe-layers 4` or `8` | `Qwen3.6-35B-A3B` local BF16 slices | `Hybrid/QwenMoePrefix` in the same hybrid test file |
 | `tests/integration/generate_tokenizer_goldens.py` | llama3 + qwen25 | `tests/integration/test_tokenizer_golden.cpp` |
 
 Run from anywhere — output paths are anchored to the repo root, not the CWD. Requires
@@ -29,8 +29,8 @@ Run from anywhere — output paths are anchored to the repo root, not the CWD. R
 
 ## Path conventions (both sides must agree)
 
-- **Python side:** checkpoint roots resolve as
-  `os.environ.get("BLACKWELL_MODELS_DIR", "F:/AI")` + the folder names above (the Llama
+- **Python side** uses `BLACKWELL_MODELS_DIR` with defaults specific to each script.
+  The Qwen3.5 generator defaults to `F:/AI/models` plus the checkpoint folder (the Llama
   scripts default to the CWD for the legacy `./llama3-8b-fp8` layout). Everything stays
   overridable per-run via `--model-dir` / `--out-dir`.
 - **C++ side:** the integration tests use per-test env overrides with the same defaults —
@@ -56,6 +56,42 @@ buffers from the *engine* geometry deliberately).
 4. If tensor names/shapes changed, update the reader side in `tests/integration/` in the
    same change. Regenerated dumps under `tests/integration/golden_dumps/` are committed
    (LFS handles the binaries transparently — just `git add`).
+
+## Local decoder slices
+
+Use a local index and a required-key set derived from the validated topology.
+Resolve only the shards owning those keys. Check file identity, header shape,
+dtype, byte bounds and membership before reading. Exclude partial downloads.
+Keep the full loader strict. Never let a fixture builder fetch missing weights
+or overwrite the source checkpoint. Store generated output under ignored dumps.
+
+For Qwen3.6 BF16, use embeddings and a prefix of 4 layers (Stage D, shards
+1–3) or 8 (Stage E, shards 1–5). Use the same parameterized path for both.
+Read per-expert slices on demand. Keep a separate CPU reference with fixed
+tokens and recorded precision, geometry, source revision and tolerances.
+Compare router IDs away from ties, normalized scores, shared and routed
+contributions, hidden rows, recurrent state and KV across prefill and forced
+next-token decode. Check cold, warm and eviction cases against the same oracle.
+A prefix ends in hidden states. Never substitute logits or claim text generation.
+
+Run the real router check from the repository root in PowerShell. Use 8 in
+place of 4 for the longer prefix. Supply the checkpoint parent through
+`BLACKWELL_MODELS_DIR` if it differs from `F:/AI/models`. Generate only from
+verified local shards. Keep `meta.json` as the completion marker.
+
+```powershell
+python scripts/generate_qwen35_dumps.py --moe-layers 4
+$env:BLACKWELL_MOE_DUMPS_4 = (Resolve-Path dumps/qwen36_moe_4).Path
+& out/build/x64-Release/tests/Release/integration_tests.exe '--gtest_filter=*QwenMoePrefix*Layers4'
+```
+
+Confirm the selected case ran. Setting both `BLACKWELL_MOE_DUMPS_4` and
+`BLACKWELL_MOE_DUMPS_8` allows the filter `*QwenMoePrefix*` to exercise both.
+This verifies the GPU projection and router on reference inputs. Decoder
+acceptance additionally requires expert execution and state comparisons.
+
+For a new family, establish its schema, layouts and reference semantics from
+actual artifacts before enabling it. Share slice selection and comparison code.
 
 ## Sharp edges
 

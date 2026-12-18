@@ -47,6 +47,31 @@ Build only the target you need — a full build is slow (CUDA), and test suites 
 sources with `CONFIGURE_DEPENDS`, so a *new* test file is picked up on the next build
 without a manual CMake re-run.
 
+## MoE test audit
+
+For offline builds, point FetchContent source overrides at local dependency
+trees and set `FETCHCONTENT_FULLY_DISCONNECTED=ON`. In a clean worktree
+without a verified local Silero model use `USE_SILERO_VAD=OFF` for the
+engine tests. Its explicit CMake download bypasses FetchContent settings.
+
+Before adding coverage, search existing suites for the same invariant. Extend
+`tests/integration/test_qwen3_5_hybrid_integration.cpp` and reuse
+`tests/common/engine_test_harness.h`. Parameterize checkpoint root, slice depth
+and cases. Keep existing dense and hybrid cases working. Avoid new integration
+files by default. New unit files in `tests/validation` are for distinct MoE
+components such as router, tensor views, dispatch, shared expert or eviction.
+
+1. Exercise deterministic CPU fixtures first. Cover malformed shapes, top-k
+   boundaries and ties, duplicate routes across rows, empty experts and tails.
+2. Compare CUDA with the independent oracle. Force a one-slot cache, eviction,
+   short reads, cancellation and reset. Verify no slot is reused before completion.
+3. Use the [slice protocol](../golden-dumps/SKILL.md) for real weights. A missing
+   optional fixture can skip. A requested fixture with missing or invalid required
+   tensors must fail. Report skips separately from passes. Full-model runs are
+   outside the initial gate.
+4. Verify dense regressions and the [consumer checks](../engine-extension/SKILL.md).
+   Reuse existing test doubles for dry runs, OOM and offload errors.
+
 ## Running tests
 
 Test presets run from the repo root and map 1:1 onto the ctest labels:
