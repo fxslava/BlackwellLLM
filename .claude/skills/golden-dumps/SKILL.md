@@ -74,7 +74,7 @@ contributions, hidden rows, recurrent state and KV across prefill and forced
 next-token decode. Check cold, warm and eviction cases against the same oracle.
 A prefix ends in hidden states. Never substitute logits or claim text generation.
 
-Run the real router check from the repository root in PowerShell. Use 8 in
+Run the router and decoder checks from the repository root in PowerShell. Use 8 in
 place of 4 for the longer prefix. Supply the checkpoint parent through
 `BLACKWELL_MODELS_DIR` if it differs from `F:/AI/models`. Generate only from
 verified local shards. Keep `meta.json` as the completion marker.
@@ -87,8 +87,13 @@ $env:BLACKWELL_MOE_DUMPS_4 = (Resolve-Path dumps/qwen36_moe_4).Path
 
 Confirm the selected case ran. Setting both `BLACKWELL_MOE_DUMPS_4` and
 `BLACKWELL_MOE_DUMPS_8` allows the filter `*QwenMoePrefix*` to exercise both.
-This verifies the GPU projection and router on reference inputs. Decoder
-acceptance additionally requires expert execution and state comparisons.
+Require both `RealGateAndTopK` and `OffloadedDecoder` per selected depth.
+The first isolates the router on reference inputs. The second runs the engine
+from embeddings with 16 slots and one slot, resetting between sequential and
+chunked runs. Compare every layer and final state. A router pass alone can
+hide BF16 rounding in RMSNorm or attention that changes the expert IDs later.
+For the CPU FP32 oracle, keep activations in FP32 even with BF16 weights.
+When parity fails, trace the first mismatching row before changing thresholds.
 
 For a new family, establish its schema, layouts and reference semantics from
 actual artifacts before enabling it. Share slice selection and comparison code.

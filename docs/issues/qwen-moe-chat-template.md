@@ -1,11 +1,16 @@
 # Qwen text chat and standalone templates
 
-Resolved for text-only prompts in Wave 2a · Owner `coder-chat` · Review `contract-guardian`
+Resolved for text-only prompts in Wave 2a · Owner `coder-chat` · Pending Wave 3 review by `contract-guardian`
 
 Previously `blackwell_llm --model F:/AI/models/Qwen3.6-35B-A3B --ctx 128 --serve`
 reported `template=none` because the tokenizer factory only consulted
 `tokenizer_config.json`. The partial checkpoint still cannot generate text.
 A successful tokenizer check does not imply a runnable model.
+
+Wave 2b verified the same command reports `template=qwen_thinking`,
+then exits with code 1 and no `READY` because MoE generation is disabled.
+Use the [Wave 2 handoff](../handoffs/orchestrator-handoff-wave2.md) for
+the separate partial-decoder and full GLM-4 chat checks.
 
 The factory now prefers an embedded template. For Qwen3.5 and Qwen3.6
 checkpoints without one, it reads up to 1 MiB from `chat_template.jinja`.
