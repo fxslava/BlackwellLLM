@@ -157,3 +157,88 @@ TEST_F(MoeFfn, GroupedDispatchMatchesScalarReferenceAndSingleRows) {
 }
 
 } // namespace
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "kernels/q4_gemm.cuh"
+
+namespace {
+// (c5858c5, q4-synthetic-v1)
+using blackwell::qwen4::E2m1Gemm;
+using blackwell::qwen4::launch_e2m1_gemm;
+
+TEST(Q4CpuGemm, RejectsInvalidViewsBeforeEnqueue) {
+    float x[16]{}, scale{}, y{};
+    uint8_t packed[8]{};
+    int status{};
+    const E2m1Gemm op{1, 1, 16, 1, 1, {x, sizeof(x)}, {packed, sizeof(packed)},
+                       {&scale, sizeof(scale)}, {&y, sizeof(y)}, {&status, sizeof(status)}};
+    auto reject = [&](auto change) {
+        auto bad = op;
+        change(bad);
+        EXPECT_EQ(launch_e2m1_gemm(bad, nullptr), cudaErrorInvalidValue);
+    };
+    reject([](auto& b) { b.k = 15; });
+    reject([](auto& b) { b.n = 0; });
+    reject([](auto& b) { b.m = -1; });
+    reject([](auto& b) { --b.weights.bytes; });
+    reject([](auto& b) { b.invalid_scale.data = nullptr; });
+    reject([](auto& b) { b.global_scale = std::numeric_limits<float>::infinity(); });
+    reject([](auto& b) { b.input_scale = std::numeric_limits<float>::quiet_NaN(); });
+    reject([&](auto& b) { b.y.data = x + 15; });
+    reject([](auto& b) { b.y.data = reinterpret_cast<float*>(UINTPTR_MAX - 3); });
+    reject([&](auto& b) {
+        b.x.data = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(x) + 1);
+    });
+}
+
+using Q4CudaGemm = test_utils::CudaTest;
+
+TEST_F(Q4CudaGemm, PackedPairsTwoGroupsAndScaleFailureRecovery) {
+    // X selects one code from each group. The final row needs FP32 accumulation.
+    constexpr int rows = 17, width = 32;
+    std::vector<float> x(rows * width);
+    for (int i = 0; i < 16; ++i) {
+        x[i * width + i] = 1;
+        x[i * width + i + 16] = 1;
+    }
+    x[16 * width + 2] = 1;
+    x[16 * width + 18] = 1.0f / 8192;
+    std::vector<uint8_t> weights(32);
+    for (int i = 0; i < 32; ++i)
+        weights[i] = static_cast<uint8_t>(0x10 + 0x22 * (i % 8));
+
+    CudaVector<float> in(x.size()), scales(4), out(rows * 2);
+    CudaVector<uint8_t> packed(weights.size());
+    CudaVector<int> status(1);
+    in.upload(x);
+    packed.upload(weights);
+    const std::vector<float> sentinel(rows * 2, -111);
+    out.upload(sentinel);
+    E2m1Gemm op{rows, 2, width, 2, 0.25f, {in.d_ptr, x.size() * sizeof(float)},
+                {packed.d_ptr, weights.size()}, {scales.d_ptr, 4 * sizeof(float)},
+                {out.d_ptr, sentinel.size() * sizeof(float)}, {status.d_ptr, sizeof(int)}};
+    std::vector<float> y;
+    std::vector<int> invalid;
+    for (float last : {0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(), 4.0f}) {
+        scales.upload({1, 2, 3, last});
+        ASSERT_EQ(launch_e2m1_gemm(op, nullptr), cudaSuccess);
+        status.download(invalid);
+        out.download(y);
+        if (last == 4) {
+            ASSERT_EQ(invalid[0], 0);
+        } else {
+            EXPECT_EQ(invalid[0], 1);
+            EXPECT_EQ(y, sentinel);
+        }
+    }
+    constexpr float codes[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, 0, -.5f, -1, -1.5f, -2, -3, -4, -6};
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_EQ(y[2 * i], 1.5f * codes[i]);
+        EXPECT_EQ(y[2 * i + 1], 3.5f * codes[i]);
+    }
+    EXPECT_EQ(y[32], 0.5f + 1.0f / 8192);
+    EXPECT_EQ(y[33], 1.5f + 2.0f / 8192);
+}
+
+} // namespace
+#endif

@@ -160,3 +160,71 @@ TEST_F(MoeStorage, FailedReadPreservesResidentExpert) {
 }
 
 } // namespace
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "q4_offload.h"
+
+namespace {
+using blackwell::qwen4::ExclusiveExperts;
+using Q4CudaOffload = test_utils::CudaTest;
+
+ExclusiveExperts::Bank synthetic_bank() {
+    ExclusiveExperts::Bank bank;
+    for (uint8_t key = 0; key < 4; ++key) {
+        bank.emplace_back(64);
+        std::iota(bank.back().begin(), bank.back().end(), key * 64);
+    }
+    return bank;
+}
+
+TEST(Q4CpuOffload, RejectsInvalidGeometryBeforeAllocation) {
+    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), 0, 1), std::invalid_argument);
+    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), 3, 1), std::invalid_argument);
+    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), 2, 0), std::invalid_argument);
+    EXPECT_THROW(ExclusiveExperts(synthetic_bank(), 2, size_t(-1)), std::invalid_argument);
+    auto bank = synthetic_bank();
+    bank.back().pop_back();
+    EXPECT_THROW(ExclusiveExperts(std::move(bank), 2, 1), std::invalid_argument);
+}
+
+TEST_F(Q4CudaOffload, ExclusiveOneSlotCancellationAndRetry) {
+    ExclusiveExperts cache(synthetic_bank(), 2, 1);
+    EXPECT_EQ(cache.pinned_bytes(), 64u);
+    EXPECT_EQ(cache.device_bytes(), 64u);
+    EXPECT_THROW(cache.release(), std::logic_error);
+    EXPECT_THROW((void)cache.acquire(2, 0), std::invalid_argument);
+    EXPECT_THROW((void)cache.acquire(0, -1), std::invalid_argument);
+
+    constexpr size_t steps = 33;
+    CudaVector<uint8_t> captured(steps * 64);
+    for (size_t i = 0; i < steps; ++i) {
+        const size_t key = i % 4;
+        const auto* src = cache.acquire(key / 2, int(key % 2));
+        EXPECT_THROW((void)cache.acquire(0, 1), std::logic_error);
+        ASSERT_EQ(cudaMemcpyAsync(captured.d_ptr + i * 64, src, 64, cudaMemcpyDeviceToDevice),
+                  cudaSuccess);
+        if (i % 3 == 0) cache.cancel();
+        else cache.release();
+        for (size_t j = 0; j < 4; ++j)
+            EXPECT_EQ(cache.on_device(j / 2, int(j % 2)), j == key);
+    }
+    std::vector<uint8_t> got;
+    captured.download(got);
+    for (size_t i = 0; i < got.size(); ++i)
+        ASSERT_EQ(got[i], static_cast<uint8_t>(i));
+}
+
+TEST_F(Q4CudaOffload, RepeatedHitProtectsMostRecentlyUsedSlot) {
+    ExclusiveExperts cache(synthetic_bank(), 2, 2);
+    EXPECT_EQ(cache.pinned_bytes(), 64u);
+    EXPECT_EQ(cache.device_bytes(), 128u);
+    for (int key : {0, 1, 0, 2}) {
+        (void)cache.acquire(key / 2, key % 2);
+        cache.release();
+    }
+    EXPECT_TRUE(cache.on_device(0, 0));
+    EXPECT_FALSE(cache.on_device(0, 1));
+    EXPECT_TRUE(cache.on_device(1, 0));
+}
+} // namespace
+#endif

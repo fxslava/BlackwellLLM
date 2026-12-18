@@ -174,3 +174,68 @@ TEST_F(MoEConfig, JointRangesRejectCrossLayerAndResidentAliases) {
 }
 
 } // namespace
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "q4_decoder.h"
+
+namespace {
+TEST(Q4CpuDecoder, BudgetsExclusiveRecordsAndDisjointStreams) {
+    constexpr size_t MiB = 1ull << 20;
+    blackwell::qwen4::PrefixBudget b{16, 2048, 32, 16, 7*MiB, MiB,
+                                    MiB, MiB, MiB, MiB, MiB, MiB, 265*MiB, 12288*MiB};
+    const auto plan = plan_prefix(b);
+    EXPECT_EQ(plan.slots, 12u); // 96 MiB device pool
+    EXPECT_EQ(plan.mix_bytes, MiB);
+    EXPECT_EQ(plan.device_bytes, 102*MiB);
+    EXPECT_EQ(plan.pinned_bytes, 8*MiB);
+    EXPECT_EQ(plan.peak_host_bytes, b.ram_budget);
+    b.free_vram = (1536 + 6 + 8)*MiB;
+    EXPECT_EQ(plan_prefix(b).slots, 1u);
+    --b.free_vram;
+    EXPECT_THROW(plan_prefix(b), std::runtime_error);
+    b.free_vram = 0;
+    EXPECT_THROW(plan_prefix(b), std::runtime_error);
+    b.free_vram = 12288*MiB;
+    ++b.host_other;
+    EXPECT_THROW(plan_prefix(b), std::runtime_error);
+    --b.host_other;
+    b.resident = 9216*MiB;
+    EXPECT_THROW(plan_prefix(b), std::runtime_error);
+    b.resident = MiB;
+    b.requested_slots = 17;
+    EXPECT_THROW(plan_prefix(b), std::invalid_argument);
+    b.requested_slots = 1;
+    b.rows = (std::numeric_limits<size_t>::max)();
+    EXPECT_THROW(plan_prefix(b), std::overflow_error);
+    b.rows = 16;
+    b.scale_bytes = (std::numeric_limits<size_t>::max)();
+    EXPECT_THROW(plan_prefix(b), std::overflow_error);
+}
+
+TEST(Q4CpuDecoder, CancelRollbackRetryAndReset) {
+    blackwell::qwen4::PrefixCursor cursor(4, 2);
+    cursor.begin(3);
+    cursor.finish_layer(0);
+    EXPECT_EQ(cursor.position(), 0u);
+    cursor.finish_layer(1);
+    EXPECT_THROW(cursor.begin(2), std::out_of_range);
+    cursor.begin(1);
+    EXPECT_THROW(cursor.begin(1), std::logic_error);
+    EXPECT_THROW(cursor.finish_layer(1), std::logic_error);
+    cursor.finish_layer(0);
+    cursor.cancel();
+    EXPECT_EQ(cursor.position(), 3u);
+    EXPECT_THROW(cursor.finish_layer(1), std::logic_error);
+    cursor.begin(1);
+    cursor.finish_layer(0);
+    cursor.finish_layer(1);
+    EXPECT_EQ(cursor.position(), 4u);
+    cursor.reset();
+    cursor.begin(4);
+    cursor.finish_layer(0);
+    cursor.reset();
+    EXPECT_EQ(cursor.position(), 0u);
+    EXPECT_NO_THROW(cursor.begin(4));
+}
+} // namespace
+#endif

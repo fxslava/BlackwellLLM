@@ -50,6 +50,11 @@ TEST(MoeRouterCpu, StableTiesAndRenormalization) {
 }
 
 TEST(MoeRouterCpu, InvalidArgumentsRejectedBeforeLaunch) {
+    float values[6]{};
+    int ids[2]{};
+    EXPECT_EQ(launch_router_topk(values, ids, values + 3, 2, 2, 1), cudaErrorInvalidValue);
+    EXPECT_EQ(launch_router_topk(values, ids, reinterpret_cast<float*>(ids), 2, 2, 1),
+              cudaErrorInvalidValue);
     float x = 0;
     int id = 0;
     EXPECT_EQ(launch_router_topk(nullptr, &id, &x, 1, 1, 1), cudaErrorInvalidValue);
@@ -131,3 +136,40 @@ TEST_F(MoeRouter, NonFiniteRowsCannotProvideAnExpertIndex) {
 }
 
 } // namespace
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "q4_offload.h"
+
+namespace {
+using Q4CudaRouter = test_utils::CudaTest;
+TEST_F(Q4CudaRouter, ValidateEntireRowBeforeDispatchAndRecoverOnCancellation) {
+    using blackwell::qwen4::ExclusiveExperts;
+    ExclusiveExperts cache(ExclusiveExperts::Bank(3, ExclusiveExperts::Payload(16)), 3, 1);
+    CudaVector<float> logits(6), scores(4);
+    CudaVector<int> ids(4);
+    logits.upload({1, 1, 1, 0, std::numeric_limits<float>::infinity(), 2});
+    ASSERT_EQ(launch_router_topk(logits, ids, scores, 2, 3, 2), cudaSuccess);
+    Routes got;
+    ids.download(got.ids);
+    scores.download(got.scores);
+    const std::span<const int> ranks(got.ids);
+    const std::span<const float> weights(got.scores);
+    std::vector<int> seen;
+    auto consume = [&](int id, float score, const uint8_t* data) {
+        EXPECT_NE(data, nullptr);
+        EXPECT_NEAR(score, 0.5f, 1e-6f);
+        seen.push_back(id);
+    };
+    EXPECT_THROW(cache.dispatch(0, ranks.last(2), weights.last(2), consume), std::invalid_argument);
+    const int bad_tail[] = {0, -1};
+    EXPECT_THROW(cache.dispatch(0, bad_tail, weights.first(2), consume), std::invalid_argument);
+    EXPECT_TRUE(seen.empty());
+    EXPECT_FALSE(cache.on_device(0, 0));
+    auto cancel = [](int, float, const uint8_t*) { throw std::runtime_error("cancel"); };
+    EXPECT_THROW(cache.dispatch(0, ranks.first(2), weights.first(2), cancel), std::runtime_error);
+    cache.dispatch(0, ranks.first(2), weights.first(2), consume);
+    EXPECT_EQ(seen, (std::vector<int>{0, 1}));
+    EXPECT_TRUE(cache.on_device(0, 1));
+}
+} // namespace
+#endif

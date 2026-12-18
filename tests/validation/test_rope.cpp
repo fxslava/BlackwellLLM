@@ -77,3 +77,42 @@ TEST_F(RopeValidation, QwenHeadsMidPosition) {
 TEST_F(RopeValidation, PositionZeroIsIdentityRotation) {
     expect_rope_matches_reference(32, 8, 128, 16, 0, 500000.0f, 83);
 }
+
+#ifdef BLACKWELL_Q4_DRAFTS
+// (c5858c5, q4-synthetic-v1)
+#include "kernels/q4_mix.cuh"
+#include <climits>
+
+namespace {
+using namespace blackwell::qwen4;
+using Q4CudaRope = test_utils::CudaTest;
+
+TEST(Q4CpuRope, RejectsMalformedSubspacesAndPositionOverflow) {
+    float x[32];
+    for (int r : {0, 3, 10})
+        EXPECT_EQ(launch_partial_rope({x,32},0,2,2,8,r,10000.f), cudaErrorInvalidValue);
+    EXPECT_EQ(launch_partial_rope({x,32},INT_MAX,2,2,8,4,10000.f), cudaErrorInvalidValue);
+    EXPECT_EQ(launch_partial_rope({x,31},0,2,2,8,4,10000.f), cudaErrorInvalidValue);
+    auto* unaligned = reinterpret_cast<float*>(reinterpret_cast<char*>(x) + 1);
+    EXPECT_EQ(launch_partial_rope({unaligned,32},0,2,2,8,4,10000.f), cudaErrorInvalidValue);
+}
+
+TEST_F(Q4CudaRope, SplitPositionsAndUntouchedSuffix) {
+    constexpr size_t row = 2 * 256, n = 2 * row;
+    const auto input = test_utils::random_uniform(n, 177);
+    CudaVector<float> batch(n), split(n);
+    batch.upload(input);
+    split.upload(input);
+    ASSERT_EQ(launch_partial_rope({batch.d_ptr,n},0,2,2,256,64,1e7f), cudaSuccess);
+    for (int pos = 0; pos < 2; ++pos)
+        ASSERT_EQ(launch_partial_rope({split.d_ptr + pos*row,row},pos,1,2,256,64,1e7f), cudaSuccess);
+    std::vector<float> a, b;
+    batch.download(a);
+    split.download(b);
+    ASSERT_EQ(a,b);
+    EXPECT_NE(a[row], input[row]);
+    for (size_t i = 0; i < n; ++i)
+        if (i < row || i % 256 >= 64) EXPECT_EQ(a[i], input[i]);
+}
+} // namespace
+#endif

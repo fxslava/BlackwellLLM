@@ -74,3 +74,61 @@ TEST_F(EmbeddingValidation, Bf16TableLookup) {
     d_output.download(gpu);
     test_utils::expect_allclose(ref, gpu, 0.0f, "bf16 embedding row");
 }
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "common/moe_fixture.h"
+#include "q4_ngram.h"
+
+namespace {
+using namespace blackwell::qwen4;
+
+TEST(Q4CpuNgram, UnalignedRowsAndBoundedParts) {
+    test_utils::MoeFixtureFile fixture;
+    std::ofstream(fixture.path, std::ios::binary).write("_abcdefXYZ", 10);
+    NgramPart parts[] = {{fixture.path, 1, 6, 3}, {fixture.path, 7, 3, 3}};
+    EXPECT_EQ(read_ngram_row(parts, 0, 0), (std::vector<uint8_t>{'a','b','c'}));
+    EXPECT_EQ(read_ngram_row(parts, 0, 1), (std::vector<uint8_t>{'d','e','f'}));
+    EXPECT_EQ(read_ngram_row(parts, 1, 0), (std::vector<uint8_t>{'X','Y','Z'}));
+    EXPECT_THROW(read_ngram_row(parts, 2, 0), std::out_of_range);
+    for (uint64_t bad : std::array<uint64_t, 2>{2, UINT64_MAX})
+        EXPECT_THROW(read_ngram_row(parts, 0, bad), std::out_of_range);
+
+    for (uint64_t bad : std::array<uint64_t, 3>{0, 4, UINT64_MAX}) {
+        parts[0].row_bytes = bad;
+        EXPECT_THROW(read_ngram_row(parts, 0, 0), std::invalid_argument);
+    }
+    parts[0] = {fixture.path, UINT64_MAX, 6, 3};
+    EXPECT_THROW(read_ngram_row(parts, 0, 0), std::runtime_error);
+    parts[0] = {fixture.path, 1, UINT64_MAX, 1};
+    EXPECT_THROW(read_ngram_row(parts, 0, 0), std::runtime_error);
+    parts[0] = {fixture.path, 1, 6, 3};
+    std::filesystem::resize_file(fixture.path, 6);
+    EXPECT_THROW(read_ngram_row(parts, 0, 0), std::runtime_error); // first row still fits
+}
+
+TEST(Q4CpuNgram, HistoryIsSequenceLocalAcrossPrefillAndRewind) {
+    const uint32_t ids[] = {7, 0, 3, 5};
+    const std::span<const uint32_t> input(ids);
+    NgramHistory full;
+    full.append(input);
+    for (size_t split = 0; split <= input.size(); ++split) {
+        NgramHistory chunked;
+        chunked.append(input.first(split));
+        chunked.append(input.subspan(split));
+        ASSERT_EQ(chunked.previous().size(), 2u);
+        EXPECT_EQ(chunked.previous()[0], 3u);
+        EXPECT_EQ(chunked.previous()[1], 5u);
+        chunked.rewind(input.first(1));
+        ASSERT_EQ(chunked.previous().size(), 1u);
+        EXPECT_EQ(chunked.previous()[0], 7u);
+        chunked.append(input.subspan(1));
+        ASSERT_EQ(chunked.previous().size(), 2u);
+        EXPECT_EQ(chunked.previous()[0], full.previous()[0]);
+        EXPECT_EQ(chunked.previous()[1], full.previous()[1]);
+        chunked.reset();
+        EXPECT_TRUE(chunked.previous().empty());
+        EXPECT_EQ(full.previous().size(), 2u);
+    }
+}
+} // namespace
+#endif
