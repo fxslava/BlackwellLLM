@@ -127,3 +127,20 @@ $env:BLACKWELL_MOE_EXCLUSIVE = '0'
 ```
 
 The last command expects exit 1 with the explicit MoE generation refusal before READY. The DeepSeek case skips by default. An explicit decoder request without an index fails. The two Qwen depths skip independently without dumps. New fixture coverage in the decoder wave is limited to MLA and YaRN. The real smoke is inside the existing hybrid integration harness.
+
+## Residency addendum | Offline Max-Plus replay of the 79af7b8 baseline
+
+Run `python -B scripts/analyze_dsv2_cpm.py out/cpm-run.dag.csv` with the original sibling `.summary.csv`. The analyzer checks all eight cold phases and writes `.scenarios.csv`, `.paths.csv` (ordered layer and stage contributions), `.slack.csv`, `.sweep.csv`, `.thresholds.csv` and `.vram.csv` beside the inputs. The VRAM projection uses the summary exported with `--clock-log`.
+
+| Phase | Cold service ms | Cold swap / profiled wall | Hot service ms | Hot kernels / host / sync tail / other device I/O ms | Warm hit-rate crossover |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prefill 4 | 643.385 | 89.0% | 20.141 | 10.488 / 9.342 / 0.258 / 0.053 | 96.64–96.86% |
+| Forced decode | 228.169 | 87.8% | 9.134 | 4.578 / 4.199 / 0.304 / 0.053 | 95.51–96.15% |
+
+**Cold.** Staging plus DMA account for 96.31% / 95.49% of the service paths. Edge slack is the target's latest start minus the source's earliest finish. All 891 / 312 DMA-to-host joins have zero slack. Prior expert use to eviction has median slack of 385 / 389 µs. Host issue gates these transfers.
+
+**Hot.** Bypass staging, DMA, transfer calls and their waits on every hit. Kernels and host submission dominate together. Host time includes launch and other CPU work, which the DAG cannot separate. Keep all other service times fixed and leave dispatch gaps unassigned. Hot and warm times are modeled service paths, with no measured warm wall time or speedup claim.
+
+**Warm.** Keep one eviction slot for misses and protect resident hits. Retain each miss's captured copy costs and reconnect eviction to the prior miss's last use. Across nine seeded placements, increase misses one grouped request at a time until median staging plus DMA reaches 50% of service. Prefill crosses from 49.13% at 14/446 misses to 50.84% at 15/446. Decode crosses from 47.62% at 6/156 to 51.46% at 7/156. Individual placements first cross at 15–16 and 7 misses respectively. The warm path uses the median swap-share placement at crossover. Expert IDs are absent, so the sweep cannot predict LRU hits.
+
+**Capacity.** The 12 GB RTX 5070 reported 12,226.56 MiB total and 8,444 MiB free with one 8,650,764-byte slot already allocated. Grouping by layer and expert gives 446 prefill and 156 decode slots. Adding 445 / 155 slots leaves 4,772.74 / 7,165.25 MiB free, above the 1,536 MiB reserve. This assumes the requested experts are already resident. The current exclusive cache caps the pool at 96 MiB (11 slots). All 1,664 experts alone need 13,728.02 MiB. No runtime, residency policy or CLI/COM guard changes.

@@ -20,13 +20,24 @@ if ($LASTEXITCODE) { throw 'timed smoke failed' }
 & $ns profile --sample=none --cpuctxsw=none --trace=cuda,nvtx --cuda-memory-usage=true --export=sqlite -o out/cpm-run $t $filter
 if ($LASTEXITCODE) { throw 'trace failed' }
 python -B scripts/analyze_dsv2_cpm.py out/cpm-run.sqlite --clock-log out/cpm-clock.log
+
+Offline replay reads only the saved DAG and sibling summary. It writes
+.scenarios, .paths, .slack, .thresholds, .sweep and (with clocks) .vram CSVs.
+python -B scripts/analyze_dsv2_cpm.py out/cpm-run.dag.csv
 """
 import argparse
 import csv
+import random
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from itertools import groupby
 from pathlib import Path
+from statistics import median
+from typing import NamedTuple
+
+EXPERT_BYTES = 8650764
+PHASES = ['forced', 'prefill4', 'prefill3', 'decode', 'seq0', 'seq1', 'seq2', 'seq3']
 
 
 class Graph:
@@ -130,7 +141,7 @@ def analyze(db, ops, phase, writer, layer_rows):
                 raise ValueError(f'activity outside phase: {cid}')
             duration = g1 - g0
             if stage == 'swap':
-                if op != 'MEMCPY' or kind not in (1, 2) or size != 8650764:
+                if op != 'MEMCPY' or kind not in (1, 2) or size != EXPERT_BYTES:
                     raise ValueError(f'unexpected expert transfer: {cid}')
                 direction = 'H2D' if kind == 1 else 'D2H'
                 stats[direction + '_copies'] += 1
@@ -219,18 +230,310 @@ def write_csv(path, rows, columns):
         out.writerows(rows)
 
 
+# A request is the contiguous swap_in region, including its host calls and
+# joins. The cold "swap" share uses just staging and DMA, as in analyze().
+SWAP_STAGES = {'pack', 'unpack', 'swap', 'D2H', 'H2D'}
+
+
+class Acquisition(NamedTuple):
+    ids: list[int]
+    down: int | None
+    up: int
+    prior_use: int
+
+
+def acquisitions(nodes):
+    """Locate each acquisition and the kernel that last used the previous slot."""
+    blocks = []
+    for is_swap, group in groupby(range(len(nodes)), key=lambda i: nodes[i][0] in SWAP_STAGES):
+        if not is_swap:
+            continue
+        ids = list(group)
+        stages = [nodes[i][0] for i in ids if nodes[i][0] != 'swap']
+        if stages not in (['pack', 'D2H', 'H2D', 'unpack'], ['pack', 'H2D']):
+            raise ValueError(f'bad swap region at {ids[0]}: {stages}')
+        down = next((i for i in ids if nodes[i][0] == 'D2H'), None)
+        up = next(i for i in ids if nodes[i][0] == 'H2D')
+        last_use = 0
+        if blocks:
+            # One-slot DAG order is host issue, preceding H2D, expert down.
+            if down is None or len(nodes[down][3]) != 3:
+                raise ValueError('missing one-slot last-use edge')
+            _, previous, last_use = nodes[down][3]
+            if (previous != blocks[-1].up or nodes[last_use][0] != 'moe'
+                    or nodes[last_use][2] != 'kernel'):
+                raise ValueError('unexpected transfer or last-use predecessor')
+        blocks.append(Acquisition(ids, down, up, last_use))
+    if not blocks:
+        raise ValueError('no acquisitions in cold DAG')
+    return blocks
+
+
+def mask_hits(nodes, blocks, misses):
+    """Keep one eviction slot for misses. Hits use separate resident slots.
+
+    Preserve node IDs. Bypass *all* swap operations on hits, including waits
+    on the last expert, so a hit cannot force a host/compute rendezvous.
+    Retained transfers keep measured service, even for the first eviction.
+    """
+    parents = [n[3] for n in nodes]
+    service = [n[4] for n in nodes]
+    last_transfer = last_kernel = 0
+    for j, block in enumerate(blocks):
+        if j not in misses:
+            bypass = (parents[block.ids[0]][0],)
+            for i in block.ids:
+                parents[i] = bypass
+                service[i] = 0
+            continue
+        down = block.down
+        if down is not None:
+            parents[down] = tuple(dict.fromkeys((parents[down][0], last_transfer, last_kernel)))
+        last_transfer = block.up
+        if j + 1 < len(blocks):
+            # The next original eviction records this request's last use.
+            last_kernel = blocks[j + 1].prior_use
+    parents[-1] = tuple(dict.fromkeys((*parents[-1][:2], last_transfer)))
+    return parents, service
+
+
+def forward(parents, service):
+    finish = [0] * len(service)
+    for i, pred in enumerate(parents):
+        if pred:
+            best = finish[pred[0]]
+            for p in pred[1:]:
+                if finish[p] > best:
+                    best = finish[p]
+            finish[i] = best + service[i]
+    path = []
+    i = len(service) - 1
+    while i:
+        if service[i]:
+            path.append(i)
+        i = max(parents[i], key=finish.__getitem__)
+    return finish, path[::-1]
+
+
+def latest_starts(parents, service, makespan):
+    """Reverse max-plus pass. Total float of u -> v is LS[v] - EF[u]."""
+    latest = [makespan] * len(service)
+    for i in reversed(range(len(service))):
+        latest[i] -= service[i]
+        for p in parents[i]:
+            latest[p] = min(latest[p], latest[i])
+    return latest
+
+
+def category(node):
+    stage, _, resource = node[:3]
+    if resource == 'dma' or stage in ('pack', 'unpack'):
+        return 'swap'
+    if stage == 'swap':
+        return 'swap_control'
+    if resource == 'join':
+        return 'sync_tail'
+    if resource == 'host':
+        return 'host'  # launch/submission, grouping and other host work
+    return resource
+
+
+def scenarios(name, graph, cold, samples, tables):
+    nodes = graph.nodes
+    blocks = acquisitions(nodes)
+    count = len(blocks)
+    classes = [category(n) for n in nodes]
+    if (count != int(cold['H2D_copies'])
+            or sum(b.down is not None for b in blocks) != int(cold['D2H_copies'])):
+        raise ValueError(f'{name}: transfer count mismatch')
+
+    def report(regime, misses, placement=''):
+        parents, service = mask_hits(nodes, blocks, misses)
+        finish, path = forward(parents, service)
+        cp = Counter()
+        for i in path:
+            stage, layer, resource = nodes[i][:3]
+            cp[classes[i]] += service[i]
+            tables['paths'].append(dict(phase=name, regime=regime, node=i, layer=layer,
+                                        stage=stage, resource=resource, service_ns=service[i],
+                                        finish_ns=finish[i]))
+        if sum(cp.values()) != finish[-1]:
+            raise ValueError('critical path does not reconcile')
+        if regime == 'cold':
+            if (finish != [n[5] for n in nodes] or finish[-1] != int(cold['cpm_ns'])
+                    or cp['swap'] != int(cold['cp_swap_ns'])):
+                raise ValueError(f'{name}: cold replay does not match measurement')
+        latest = latest_starts(parents, service, finish[-1])
+        dma_slack = []
+        for j in sorted(misses):
+            for i in blocks[j].ids:
+                if nodes[i][2] == 'dma':
+                    dma_slack.append(latest[i] - (finish[i] - service[i]))
+                for p in parents[i]:
+                    if not p:
+                        continue
+                    slack = latest[i] - finish[p]
+                    if slack < 0:
+                        raise ValueError('negative edge slack')
+                    tables['slack'].append(dict(phase=name, regime=regime, acquisition=j,
+                                                layer=nodes[i][1], source=p, target=i,
+                                                source_stage=nodes[p][0], target_stage=nodes[i][0],
+                                                source_resource=nodes[p][2], target_resource=nodes[i][2],
+                                                slack_ns=slack))
+        row = dict(phase=name, regime=regime, placement=placement,
+                   measured_wall_ns='', measured_swap_wall_pct='',
+                   hits=count - len(misses), misses=len(misses),
+                   cpm_ns=finish[-1], swap_pct=100 * cp['swap'] / finish[-1],
+                   dma_nodes=len(dma_slack), zero_slack_dma=dma_slack.count(0),
+                   max_dma_slack_ns=max(dma_slack, default=0))
+        row.update({'cp_' + k + '_ns': v for k, v in cp.items()})
+        if regime == 'cold':
+            row.update(measured_wall_ns=int(cold['wall_ns']),
+                       measured_swap_wall_pct=100 * cp['swap'] / int(cold['wall_ns']))
+        tables['scenarios'].append(row)
+        return row
+
+    base = report('cold', set(range(count)))
+    hot = report('hot', set())
+    # One permutation per placement. Increase misses one at a time near the
+    # crossover. The counts are grouped requests, not per-token router hits.
+    orders = [random.Random(seed).sample(range(count), count) for seed in range(samples)]
+    first = [None] * samples
+
+    def point(m):
+        runs = []
+        for seed, order in enumerate(orders):
+            parents, service = mask_hits(nodes, blocks, set(order[:m]))
+            finish, path = forward(parents, service)
+            swap = sum(service[i] for i in path if classes[i] == 'swap')
+            if first[seed] is None and 2 * swap >= finish[-1]:
+                first[seed] = m
+            runs.append((100 * swap / finish[-1], finish[-1], seed))
+        shares, times, _ = zip(*runs)
+        tables['sweep'].append(dict(phase=name, misses=m, hits=count - m, hit_pct=100 * (1 - m / count),
+                                    placements=samples, median_cpm_ns=median(times),
+                                    min_cpm_ns=min(times), max_cpm_ns=max(times),
+                                    median_swap_pct=median(shares), min_swap_pct=min(shares),
+                                    max_swap_pct=max(shares)))
+        # Median by swap share, with time and seed as deterministic tie breakers.
+        return sorted(runs)[samples // 2]
+
+    crossing = None
+    # Use the first median crossing, without assuming that masking a
+    # specific transfer changes the path by its whole service time.
+    for m in range(count + 1):
+        share, _, seed = point(m)
+        if crossing is None and share >= 50:
+            crossing = m
+            report('warm', set(orders[seed][:m]), seed)
+        if all(x is not None for x in first):
+            break
+    if crossing is None:
+        raise ValueError(f'{name}: no swap-dominated crossover')
+    for k in sorted({round(count * f) for f in (.05, .1, .25, .5, .75, 1)}):
+        if k > m:
+            point(k)
+    bounds = dict(phase=name, requests=count, first_swap_misses=crossing,
+                  min_first_misses=min(first), max_first_misses=max(first),
+                  swap_bound_hit_pct=100 * (1 - crossing / count),
+                  non_swap_hit_pct=100 * (1 - (crossing - 1) / count))
+    tables['thresholds'].append(bounds)
+    print(f"{name:10} {base['cpm_ns'] / 1e6:9.3f} {base['measured_swap_wall_pct']:6.1f}% "
+          f"{hot['cpm_ns'] / 1e6:9.3f} "
+          f"{hot.get('cp_kernel_ns', 0) / 1e6:9.3f} {hot.get('cp_host_ns', 0) / 1e6:9.3f} "
+          f"{hot.get('cp_sync_tail_ns', 0) / 1e6:8.3f} {hot.get('cp_device_io_ns', 0) / 1e6:9.3f}  "
+          f"{bounds['swap_bound_hit_pct']:.2f}-{bounds['non_swap_hit_pct']:.2f}%")
+
+
+def read_graph(rows):
+    graph = Graph()
+    for i, row in enumerate(rows):
+        preds = tuple(map(int, row['predecessors'].split()))
+        if int(row['node']) != i or any(p < 0 or p >= i for p in preds):
+            raise ValueError(f'invalid DAG order at node {i}')
+        if i and not preds:
+            raise ValueError(f'disconnected node {i}')
+        if i:
+            graph.add(row['stage'], int(row['layer']), row['resource'], int(row['service_ns']), *preds)
+        if graph.nodes[i] != (row['stage'], int(row['layer']), row['resource'], preds,
+                              int(row['service_ns']), int(row['finish_ns'])):
+            raise ValueError(f'inconsistent node {i}')
+    if graph.nodes[-1][0] != 'done' or len(graph.nodes[-1][3]) != 3:
+        raise ValueError('missing host/compute/transfer sink')
+    return graph
+
+
+def vram_budget(summary):
+    # The timed run has one GPU slot allocated already. Use the minimum
+    # phase-end free memory across the smoke, including the decoder.
+    mib = 1 << 20
+    free = min(int(r['clock_free_bytes']) for r in summary)
+    total, = {int(r['clock_total_bytes']) for r in summary}
+    reserve = 1536 * mib  # Dsv2Exclusive smoke headroom
+    slots = min(16, 96 * mib // EXPERT_BYTES)  # ExpertCache, exclusive mode
+    # FFN groups each layer's routes by expert. The forced probe alone
+    # repeats a layer with the same input. Never sum across replays.
+    sets = {r['phase']: int(r['H2D_copies']) for r in summary}
+    sets['forced'] -= 6
+    sets['all_routed'] = 26 * 64
+    for name, count in sets.items():
+        pool = count * EXPERT_BYTES
+        extra = pool - EXPERT_BYTES
+        yield dict(phase=name, experts=count, pool_mib=pool / mib, extra_mib=extra / mib,
+                   total_mib=total / mib, baseline_free_mib=free / mib, reserve_mib=reserve / mib,
+                   projected_free_mib=(free - extra) / mib, fits_with_reserve=free - extra >= reserve,
+                   cache_limit_slots=slots, fits_current_cache=count <= slots)
+
+
+def replay(path, samples):
+    stem = str(path)[:-len('.dag.csv')]
+    with open(stem + '.summary.csv', newline='') as f:
+        summary = list(csv.DictReader(f))
+    if [r['phase'] for r in summary] != PHASES:
+        raise ValueError('expected complete one-slot summary')
+    tables = defaultdict(list)
+    print('Cold swap / measured wall, hot service breakdown (ms), warm 50% swap / service')
+    print('Phase           Cold    Swap       Hot    Kernel      Host     Sync       I/O   Hit bracket')
+    with path.open(newline='') as f:
+        groups = groupby(csv.DictReader(f), key=lambda r: r['phase'])
+        for (name, rows), cold in zip(groups, summary, strict=True):
+            if name != cold['phase']:
+                raise ValueError('phase mismatch between DAG and summary')
+            scenarios(name, read_graph(rows), cold, samples, tables)
+    if 'clock_free_bytes' in summary[0]:
+        tables['vram'] = list(vram_budget(summary))
+        print('Hot VRAM (MiB)  Experts      Pool     Extra    Free left  Fits reserve / cache')
+        for r in tables['vram']:
+            print(f"{r['phase']:14} {r['experts']:7} {r['pool_mib']:9.2f} {r['extra_mib']:9.2f} "
+                  f"{r['projected_free_mib']:12.2f}  {r['fits_with_reserve']} / {r['fits_current_cache']}")
+    else:
+        print('VRAM projection needs a summary exported with --clock-log')
+    for key, rows in tables.items():
+        columns = ['phase']
+        if 'regime' in rows[0]:
+            columns.append('regime')
+        write_csv(Path(stem + '.' + key + '.csv'), rows, columns)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('trace', type=Path)
+    parser.add_argument('trace', type=Path, help='Nsight SQLite trace or exported .dag.csv')
     parser.add_argument('--clock-log', type=Path, help='separate unprofiled DSV2 timing log')
+    parser.add_argument('--samples', type=int, help='odd number of warm placements for .dag.csv (default 9)')
     args = parser.parse_args()
+    if args.trace.name.endswith('.dag.csv'):
+        if args.clock_log or (args.samples is not None and (args.samples < 1 or args.samples % 2 == 0)):
+            parser.error('DAG replay uses the sibling summary and requires positive odd --samples')
+        replay(args.trace, args.samples or 9)
+        return
+    if args.samples is not None:
+        parser.error('--samples requires a .dag.csv input')
     db = sqlite3.connect(args.trace.resolve().as_uri() + '?mode=ro', uri=True)
     ops = activities(db)
     peak = peak_allocated(db)
     phases = list(db.execute("""SELECT start,end,globalTid,substr(text,7)
                 FROM NVTX_EVENTS WHERE text LIKE 'phase/%' ORDER BY start"""))
-    if [p[3] for p in phases] != ['forced', 'prefill4', 'prefill3', 'decode',
-                                   'seq0', 'seq1', 'seq2', 'seq3']:
+    if [p[3] for p in phases] != PHASES:
         raise ValueError('expected one complete DSV2 decoder timing smoke')
     with args.trace.with_suffix('.dag.csv').open('w', newline='') as f:
         writer = csv.writer(f)
