@@ -1,5 +1,152 @@
 # Session Q4 · private operator drafts
 
+## Current checkpoint · Stage 3 complete, public generation blocked
+
+This update supersedes the older acquisition holds below. Stop after three
+waves. Resume from the [decoder contracts and fusion matrix](../testing/qwen4-fusion.md),
+[test matrix](../testing/qwen4-test-matrix.md) and Golden README Stage 3.
+Both branches are codex/qwen-moe. No push. Starting pair 4148371 / 7d6d85b.
+Verified implementation pair and model:
+
+- Engine 224715d48df52a391bf601ee8292e11b99289a2b
+- Golden 4d18574ecfe833bab160de7ca97479c40f31d39f
+- NVIDIA Qwen4-35B-A3B-NVFP4 00b1f612ea8c24739c2fc38d010d92ce54349e22
+
+Documentation-only updates are Golden eefb267d189ece6a8e7210d4476533bc5ab53613,
+engine skills 1e87535fdb62b4353562c5734efc311f1e68dcc5 and this handoff.
+Resolve the handoff commit with `git log -1 -- docs/handoffs/qwen4-drafts.md`.
+No change to the shared ExpertCache, application, CLI, COM, bridge,
+public API or protected worktrees. Golden's existing untracked
+scripts/check_dsv2_mla.py remains outside these commits.
+
+### Work and review
+
+1. The model fetcher resumed only the two pending shards. The architect and
+   persistent test owner agreed on contiguous, caller-owned views and independent
+   precision gates. Golden prepared source-based references. Three worker slots
+   required rotating assignments while the hidden fetch continued.
+2. Activation, HC, PLE and indexer developers implemented the private operators.
+   The test owner extended four existing test files, the CUDA fixture and private
+   kernel registration. Golden owns all real inputs, plans and reference code.
+3. Independent review, parity, trace analysis and a targeted optimization of
+   the Golden schedule. The test owner reviewed acquisition and full-checkpoint
+   logic. Lead reviewed the split consumer and split PLE history. An independent
+   reviewer signed off production, synthetic cases, Golden oracles, ranking
+   check, phase correction, connected schedule and CPM. No tolerance changes.
+
+| Engine | Golden | Scope |
+|---|---|---|
+| 755af44 | 8e5db5e, 496cdb3, 3ea5025 | Contracts, allowlisted acquisition, integrity, actual split and manifest |
+| 3e70bc8, 4af6e79, 704ca40 | 4d18574 | HC including shared stream primitives, NVFP4 activations, PLE and indexer |
+| 6762984, 224715d | 4d18574 | Rotary precision, synthetic cases, real replay and connected branch comparison |
+
+### Gate decisions
+
+1. **Acquisition passed.** Rehashed 1 and 2 before the download. Free bytes
+   204,150,034,432 before and 187,758,678,016 after. Added 10,007,327,728
+   and 6,384,025,288 bytes. Four final files total 46,877,949,588 bytes.
+   Independent streaming SHA-256, pinned headers, sizes, metadata, gap-free
+   coverage of 124,267 entries and 122,880 expert fields passed. Manifest
+   stage3_complete, empty remaining list and null progress. Keep all model
+   files at F:/AI/models/Qwen4-35B-A3B-NVFP4 strictly read-only.
+2. **Operator parity passed for the cases below.** Private text-only FP32
+   verification mode with BF16 parameters. Upstream serving precision,
+   training calibration and all-layer operator coverage remain unverified.
+3. **Decoder layer pending.** Connected routed expert branches and separate HC,
+   PLE and indexed attention checks do not form a complete decoder layer.
+4. **Replay partial.** Real indexer updates and split PLE history passed.
+   Full KV append, recurrent state rollback and whole-prefix replay remain open.
+5. **Optimization partial.** Conversion reuse and status aggregation passed in
+   Golden. No new fused device kernel, achieved occupancy, measured DRAM
+   counters or CUDA Graph acceptance. Host reads and transfer drains prevent
+   capture of the whole current replay.
+6. **Internal full model blocked.** No all-layer bank, prefix or fit verification.
+7. **Public NO-GO.** No creation or generation test. Retain all refusals.
+
+### Release evidence on RTX 5070
+
+Engine out/q4-final3-*.log. Offline core-Release has drafts, legacy parity
+and Silero off, Golden empty. Draft tree q4-verify opts into Golden.
+
+| Check | Result |
+|---|---|
+| Default CPU / GPU selections | 29/29 and 14/14 |
+| Draft CPU / GPU selections | 39/39 and 27/27 |
+| Existing default synthetic integration | 13/13 |
+| Draft memcheck / synccheck | 17/17 and 14/14, zero errors |
+
+Golden out/q4-final3-*.log and q4-final3-route.{nsys-rep,sqlite}.
+All requested cases above and below completed with no skips. Seeds 411
+(staged routes) and 417 (semantic probes). FP64 independent weight dots,
+FP32 semantic intermediates. Relative L2 <1e-5 and maximum absolute error
+<2e-5 times reference peak + 1e-6 for new continuous probes. Keep existing
+stricter stage-specific tests. Maxima may come from different intermediates.
+
+| Probe | Result | Worst relative L2 | Worst absolute |
+|---|---|---:|---:|
+| Synthetic and pinned dequant | 3 synthetic, 9 exact projections, negative controls passed | 0 | 0 |
+| Layer0, Ple, Both | 1 + 1 + 2 cases, unchanged router IDs, exact explicit rows | see logs | see logs |
+| CrossShard | 18 projections × 3 rows, layers 0/1/3/20/33/39, actual 33:48 gate shard 3 and up/down shard 4 | 1.66989e-7 | 5.04051e-7 |
+| Activation | 3 projections, exact local scales, packed codes and FP32 recovery | 0 | 0 |
+| Hyper | Layer 0 attention and MLP, actual final collapse, 16 intermediate checks | 4.65653e-7 | 5.34058e-5 |
+| Ngram | 11 multilingual/EOS tokens, 176 addresses, 22,528 exact decoded values, byte-identical 9+2 vs full outputs and history | 2.99708e-7 | 7.62939e-6 |
+| Indexer | Layer 3 projected inputs, 12 updates to 2055, exact raw tails and selection sets, 4609/4609 group ranks, pre-gate attention | 1.949e-7 | 1.90735e-6 |
+
+The initial key check failed (relative L2 1.56366e-5 and max 0.000752449).
+Keeping the rounded FP32 angle and replacing fast sincosf with double sincos
+then casting to FP32 reduced key errors to 6.65846e-8 and 7.15256e-7.
+See Golden out/q4-w3-Indexer.log and q4-final3-Indexer.log. CPU supplies
+projected QK and prepared main-attention Q/K/V. Device capacity 4..4096,
+one unpadded sequence. No compressed main KV claim.
+
+### Measurements and next actions
+
+Unprofiled median of seven warmed repetitions. Isolated M=3 projections
+remain separate. Prior hot/cold 0.384/3.201 ms, latest 0.3575/3.2307 ms.
+Explicit PLE rows (12 reads) 5.30 → 5.00 µs. Worst projection relative L2
+1.6353e-7 unchanged across 156 comparisons. Cold was 0.9% slower in this
+run. No throughput or statistical regression claim.
+
+Connected M=1 fixed layer-0 top eight on one input, per-expert activation,
+gate/up, FP32 SwiGLU, requantization and down. Excludes preload, router,
+FP8 weight scale expansion, weighted accumulation, shared FFN and residual.
+Both schedules match the independent reference and each other byte for byte.
+Reuse requires identical calibrated gate/up input scales for the same row.
+Together with paired status reads this cuts 80 kernel launches to 65, resets
+48 to 33 and host reads 41 to 18. Extra scratch 512 floats. Avoids 15 reads
+of 2048 floats and 15 writes of 2048 floats plus 1152 encoded bytes each
+(263,040 logical bytes). Observed registers/thread for quantize, GEMM,
+scale check and SwiGLU were 26, 36, 16 and 16. Kernels unchanged by reuse.
+
+| Schedule | Wall ms | Profiled CPM µs | Mask swaps | Mask dots | Mask issue | Mask gaps | Status waits µs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Resident | 2.3988 | 2678.34 | 2678.34 | 2583.68 | 2678.34 | 726.66 | 2164.79 |
+| Resident reuse | 1.2120 | 1380.73 | 1380.73 | 1289.18 | 1380.73 | 384.44 | 1092.65 |
+| One slot | 5.5035 | 6409.57 | 4210.43 | 6317.06 | 6408.25 | 3436.27 | 2571.31 |
+| One slot reuse | 4.2942 | 4710.91 | 2500.25 | 4603.16 | 4709.66 | 3058.64 | 1199.31 |
+
+No observed overlapping GPU work in these serialized ranges. Cold reuse
+spent 998.03 µs in DMA and 1570.76 µs inside swap waits, which overlap.
+Never add mask deltas. Profiled resident reuse dot time was 91.62 µs
+vs 253.95 µs of host issue, largely hidden. Optimize exposed joins first.
+Memory-only repeat (Golden q4-final3-memory.log, 152 samples) observed
+627,449,856 bytes peak summed Python and child RSS and device-wide NVML
+usage rising from 2,477,105,152 to 2,653,601,792 bytes, including desktop
+usage. Sampling can miss peaks. Exact pinned staging 3,539,008 bytes.
+CUDA free after eight slots 11,546,918,912 bytes on the timing run.
+
+Next, verify layer 0 GDN and connect HC, shared FFN and ordered routed
+accumulation. Validate layer 1 PLE and layer 3 with actual device projection,
+KV append, attention gate and output projection. Compare complete layer
+states and a 0..3 internal prefix with split prefill, decode, reset,
+cancellation and one-slot replay. Measure full state peaks. Before any
+fusion, define a device-side fail-closed status contract, retain an unfused
+path and compare against Golden. Capture only stable islands with explicit
+stream dependencies. Existing cache leases still require legacy-stream
+consumers. No authorization to release public inference.
+
+## Historical draft checkpoints
+
 Verified source pair `(a8be937, 658b5e5)`, synthetic suite `(a8be937, q4-synthetic-v1)`. The engine and Golden branches are both `codex/qwen-moe`. Public generation remains blocked. [Session A](orchestrator-handoff-qwen4.md) is the historical starting state. Its dirty inventory was checkpointed locally before draft writes.
 
 ## Checkpoints
