@@ -36,6 +36,7 @@
 //   linear_attn_out_layer{li}.bin [H*Dv]               GatedDeltaNet output o.
 // ---------------------------------------------------------------------------
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -45,6 +46,9 @@
 #include <cuda_runtime.h>
 
 #include "common.h"
+#include "common/engine_test_harness.h"
+#include "kernels/bf16_linear.cuh"
+#include "kernels/moe_router.cuh"
 #include "blackwell/engine.h"
 #include "blackwell/config.h"
 #include "engine_impl.h"
@@ -52,10 +56,9 @@
 
 namespace {
 
-std::string env_or(const char* name, const std::string& fallback) {
-    const char* v = std::getenv(name);
-    return (v && *v) ? std::string(v) : fallback;
-}
+using engine_test::env_or;
+using engine_test::file_exists;
+
 std::string model_index_path() {
     return env_or("BLACKWELL_QWEN35_INDEX",
                   "F:/AI/models/Qwen3.5-9B-AWQ-4bit/model.safetensors.index.json");
@@ -64,26 +67,12 @@ std::string dumps_dir() {
     return env_or("BLACKWELL_QWEN35_DUMPS_DIR",
                   "D:/Projects/BlackwellLLM/tests/integration/golden_dumps/qwen3.5_hybrid");
 }
-bool file_exists(const std::string& p) { return std::ifstream(p).good(); }
-
-// Raw fp32 loader, identical contract to the Qwen2.5/LLaMA suites.
 std::vector<float> load_golden_dump(const std::string& filename, size_t num_elements) {
-    const std::string full = dumps_dir() + "/" + filename;
-    std::ifstream f(full, std::ios::binary);
-    if (!f.is_open())
-        throw std::runtime_error("Dump not found: " + full + " (generate it from the HF reference).");
-    std::vector<float> buf(num_elements);
-    f.read(reinterpret_cast<char*>(buf.data()), num_elements * sizeof(float));
-    if (!f)
-        throw std::runtime_error("Dump size mismatch for " + full);
-    return buf;
+    return engine_test::load_golden_bin(dumps_dir(), filename, num_elements);
 }
 
 double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
-    double dot = 0, na = 0, nb = 0;
-    for (size_t i = 0; i < a.size(); ++i) { dot += (double)a[i]*b[i]; na += (double)a[i]*a[i]; nb += (double)b[i]*b[i]; }
-    double den = std::sqrt(na) * std::sqrt(nb);
-    return den > 1e-9 ? dot / den : 0.0;
+    return engine_test::compute_telemetry(a, b).cosine_sim;
 }
 
 constexpr double kParityThreshold = 0.999;   // exact-parity bar for this stack
@@ -270,16 +259,7 @@ TEST(Qwen35Hybrid, MultiStepDecodeParity) {
     const ModelConfig& cfg = impl->m_config;
 
     // Token ids (int32) the HF reference was run on; count == file size / 4.
-    std::vector<int> tokens;
-    {
-        std::ifstream f(dumps_dir() + "/multistep_tokens.bin", std::ios::binary | std::ios::ate);
-        ASSERT_TRUE(f.good());
-        const std::streamsize bytes = f.tellg();
-        f.seekg(0);
-        std::vector<int32_t> raw(bytes / sizeof(int32_t));
-        f.read(reinterpret_cast<char*>(raw.data()), bytes);
-        tokens.assign(raw.begin(), raw.end());
-    }
+    const auto tokens = engine_test::load_golden_i32(dumps_dir() + "/multistep_tokens.bin");
     const int N = (int)tokens.size();
     ASSERT_GT(N, 1) << "need a multi-token sequence to exercise pos>0";
 
@@ -352,21 +332,13 @@ TEST(Qwen35Hybrid, ResetStateClearsRecurrentPollution) {
     BlackwellEngine::Impl* impl = engine->get_impl();
     const ModelConfig& cfg = impl->m_config;
 
-    std::vector<int> tokens;
-    {
-        std::ifstream f(dumps_dir() + "/multistep_tokens.bin", std::ios::binary | std::ios::ate);
-        ASSERT_TRUE(f.good());
-        const std::streamsize bytes = f.tellg();
-        f.seekg(0);
-        std::vector<int32_t> raw(bytes / sizeof(int32_t));
-        f.read(reinterpret_cast<char*>(raw.data()), bytes);
-        tokens.assign(raw.begin(), raw.end());
-    }
+    const auto tokens = engine_test::load_golden_i32(dumps_dir() + "/multistep_tokens.bin");
     ASSERT_GT((int)tokens.size(), 4);
 
     // Reference: clean decode of token B == tokens[0] at pos 0 (== the first row of
     // the multi-step reference).
-    std::vector<float> ref = load_golden_dump("multistep_logits.bin", cfg.vocab_size);
+    auto ref = load_golden_dump("multistep_logits.bin", tokens.size() * cfg.vocab_size);
+    ref.resize(cfg.vocab_size);
 
     auto decode_B_logits = [&](void) {
         std::vector<float> v(cfg.vocab_size);
@@ -433,16 +405,7 @@ TEST(Qwen35Hybrid, VirtualRewindMatchesFreshDecode) {
     BlackwellEngine::Impl* impl = engine->get_impl();
     const ModelConfig& cfg = impl->m_config;
 
-    std::vector<int> tokens;
-    {
-        std::ifstream f(dumps_dir() + "/multistep_tokens.bin", std::ios::binary | std::ios::ate);
-        ASSERT_TRUE(f.good());
-        const std::streamsize bytes = f.tellg();
-        f.seekg(0);
-        std::vector<int32_t> raw(bytes / sizeof(int32_t));
-        f.read(reinterpret_cast<char*>(raw.data()), bytes);
-        tokens.assign(raw.begin(), raw.end());
-    }
+    const auto tokens = engine_test::load_golden_i32(dumps_dir() + "/multistep_tokens.bin");
     const int M = std::min<int>(static_cast<int>(tokens.size()), 12);
     ASSERT_GE(M, 10) << "need >= 10 tokens to exercise a mid-stream rewind";
 
@@ -839,3 +802,88 @@ TEST(Qwen35Hybrid, BatchedPrefillMatchesSequential) {
         << "sequential sweep's top-1 (" << argmax(ref)
         << ") is not even in the batched prefill's top-" << kTopK;
 }
+
+namespace {
+
+// A depth is opt-in. If requested, missing or malformed weights/dumps fail.
+// The CPU oracle supplies post-attention rows. This isolates projection and
+// routing parity from the end-to-end decoder comparison.
+class QwenMoePrefix : public ::testing::TestWithParam<int> {};
+
+TEST_P(QwenMoePrefix, RealGateAndTopK) {
+    const auto depth = GetParam();
+    const auto dir = env_or(depth == 4 ? "BLACKWELL_MOE_DUMPS_4" : "BLACKWELL_MOE_DUMPS_8", "");
+    if (dir.empty()) GTEST_SKIP() << "Generate and select the " << depth << "-layer fixture";
+    const auto root = env_or("BLACKWELL_MOE_MODEL", env_or("BLACKWELL_MODELS_DIR", "F:/AI/models")
+                             + "/Qwen3.6-35B-A3B");
+    const auto cfg = ConfigLoader::load_from_json(root + "/config.json");
+    ASSERT_TRUE(cfg.moe.enabled());
+    ASSERT_LE(static_cast<size_t>(depth), cfg.num_layers);
+    const auto tokens = engine_test::load_golden_i32(dir + "/tokens.bin");
+    const size_t n = tokens.size(), h = cfg.hidden_dim;
+    const size_t e = cfg.moe.num_experts, k = cfg.moe.top_k;
+    ASSERT_GE(n, 2u);
+    ASSERT_LE(n, 128u);
+    ASSERT_LE(e, blackwell::moe::kMaxRouterExperts);
+    std::ifstream manifest(dir + "/meta.json");
+    ASSERT_TRUE(manifest.good()) << "Missing or incomplete MoE reference in " << dir;
+    const auto meta = nlohmann::json::parse(manifest);
+    ASSERT_EQ(meta.at("layers"), depth);
+    ASSERT_EQ(meta.at("hidden"), h);
+    ASSERT_EQ(meta.at("num_experts"), e);
+    ASSERT_EQ(meta.at("top_k"), k);
+    ASSERT_EQ(meta.at("weights"), "BF16");
+    ASSERT_EQ(meta.at("compute"), "CPU FP32");
+    ASSERT_EQ(meta.at("prefill_tokens"), n - 1);
+    ASSERT_EQ(meta.at("token_ids").get<std::vector<int>>(), tokens);
+    ASSERT_EQ(meta.at("layer_types").size(), static_cast<size_t>(depth));
+    for (int i = 0; i < depth; ++i)
+        ASSERT_EQ(meta.at("layer_types").at(i),
+                  cfg.layer_types.at(i) == AttnKind::Full ? "full_attention" : "linear_attention");
+    const auto gate_name = [&](int i) {
+        return cfg.weight_prefix + "layers." + std::to_string(i) + ".mlp.gate.weight";
+    };
+    SafetensorsLoader::Selection keys;
+    for (int i = 0; i < depth; ++i) keys.insert(gate_name(i));
+    SafetensorsLoader gates(root + "/model.safetensors.index.json", keys);
+    ASSERT_EQ(gates.list_tensors().size(), keys.size());
+
+    for (int i = 0; i < depth; ++i) {
+        SCOPED_TRACE(i);
+        const auto& gate = gates.get_tensor(gate_name(i));
+        ASSERT_EQ(gate.dtype, "BF16");
+        ASSERT_EQ(gate.shape, (std::vector<size_t>{e, h}));
+        ASSERT_EQ(gate.byte_size, e * h * sizeof(uint16_t));
+        std::vector<uint16_t> weights(e * h);
+        std::ifstream file(gate.file_path, std::ios::binary);
+        ASSERT_TRUE(file.seekg(gate.file_offset).read(
+            reinterpret_cast<char*>(weights.data()), gate.byte_size));
+        const auto base = dir + "/layer_" + std::to_string(i) + "_";
+        CudaVector<uint16_t> w(e * h);
+        CudaVector<float> x(n * h), logits(n * e), scores(n * k);
+        CudaVector<int> ids(n * k);
+        w.upload(weights);
+        x.upload(engine_test::load_golden_bin(base + "input.bin", n * h));
+        launch_bf16_gemv_batched(w.d_ptr, x, logits, e, h, n);
+        ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+        ASSERT_EQ(blackwell::moe::launch_router_topk(
+            logits, ids, scores, static_cast<int>(n), static_cast<int>(e), static_cast<int>(k)),
+            cudaSuccess);
+        std::vector<int> chosen;
+        ids.download(chosen);
+        EXPECT_EQ(chosen, engine_test::load_golden_i32(base + "ids.bin"));
+        const auto signal = engine_test::compute_telemetry(
+            engine_test::load_golden_bin(base + "logits.bin", n * e), logits.d_ptr, n * e);
+        const auto prob = engine_test::compute_telemetry(
+            engine_test::load_golden_bin(base + "scores.bin", n * k), scores.d_ptr, n * k);
+        ASSERT_TRUE(std::isfinite(signal.rmse) && std::isfinite(prob.rmse));
+        EXPECT_LT(signal.max_err, 2e-5);
+        EXPECT_LT(prob.max_err, 2e-6);
+        std::cout << "[MoE] layer " << i << " max error logits=" << signal.max_err
+                  << " scores=" << prob.max_err << "\n";
+    }
+}
+INSTANTIATE_TEST_SUITE_P(Hybrid, QwenMoePrefix, ::testing::Values(4, 8),
+    [](const ::testing::TestParamInfo<int>& p) { return "Layers" + std::to_string(p.param); });
+
+} // namespace

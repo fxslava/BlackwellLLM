@@ -54,6 +54,7 @@ endfunction()
 blackwell_add_test_suite(validation_tests  "${CMAKE_CURRENT_SOURCE_DIR}/validation"  validation)
 blackwell_add_test_suite(benchmark_tests   "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks"  benchmark)
 blackwell_add_test_suite(integration_tests "${CMAKE_CURRENT_SOURCE_DIR}/integration" integration)
+target_link_libraries(integration_tests PRIVATE nlohmann_json::nlohmann_json)
 
 # The Ultravox-8B full-pipeline test (integration/test_ultravox8b_full_pipeline.cpp)
 # drives the audio-frontend kernels (projector + prompt injector) ON TOP of the
