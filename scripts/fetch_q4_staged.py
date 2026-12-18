@@ -1,4 +1,4 @@
-"""Explicit, resumable Stage 0/1 acquisition only. Never imported by tests."""
+"""Explicit, resumable checkpoint acquisition. Never imported by tests."""
 import argparse
 import concurrent.futures as cf
 import hashlib
@@ -18,6 +18,7 @@ MANIFEST = Path(__file__).resolve().parents[1] / "artifacts/qwen4-nvfp4-manifest
 REPO = "nvidia/Qwen4-35B-A3B-NVFP4"
 BASE = f"https://huggingface.co/{REPO}/resolve/{REV}/"
 SHARDS = [f"model-{i:05d}-of-00004.safetensors" for i in [2, 1]]
+STAGE3 = [f"model-{i:05d}-of-00004.safetensors" for i in [3, 4]]
 META = ["config.json", "hf_quant_config.json", INDEX, "generation_config.json",
         "tokenizer_config.json", "tiktoken.model", "README-tokenizer.md",
         "encoding_qwen4.py", "tokenization_qwen4.py", "tokenizer-compat/chat_template.jinja",
@@ -120,6 +121,8 @@ def publish(stage, progress=None):
 
 def preflight():
     global listing, state
+    require(not any((ROOT / s).exists() or (ROOT / (s + ".part")).exists() for s in STAGE3),
+            "Stage 3 already started. Use --stage3 to preserve the manifest")
     free = shutil.disk_usage(ROOT.anchor).free
     print("Preflight free bytes", free, flush=True)
     require(ROOT.resolve() == ROOT, "Refusing redirected target")
@@ -158,6 +161,37 @@ def preflight():
     state["coverage"] = {"layer0_keys": len(layer), "ngram_embedding_keys": len(ple), "index_keys": len(w)}
     publish("metadata_verified")
     print("Stage 0 verified", state["coverage"], flush=True)
+
+
+def resume_stage3():
+    global listing, state
+    state = json.loads(MANIFEST.read_bytes())
+    require(ROOT.resolve() == ROOT and state["model_dir"] == ROOT.as_posix() and
+            state["repo"] == REPO and state["model_rev"] == REV, "Wrong staged checkpoint")
+    inventory = state["shard_inventory"]
+    require(set(inventory) == set(SHARDS + STAGE3), "Unexpected shard inventory")
+    listing = {}
+    for name, row in inventory.items():
+        pin = PINS["files"][name]
+        require(row == {"bytes": pin["bytes"], "sha256": pin["etag"]}, f"Pin drift: {name}")
+        listing[name] = {"rfilename": name, "size": row["bytes"], "blobId": row["sha256"],
+                         "lfs": {"sha256": row["sha256"]}}
+    free = shutil.disk_usage(ROOT).free
+    required = sum(inventory[s]["bytes"] for s in STAGE3 if not (ROOT / s).exists())
+    print("Preflight free bytes", free, "required", required, flush=True)
+    require(free > required + 2**30, "Insufficient staging space")
+    for name in META + SHARDS:
+        path = ROOT / name
+        require(path.resolve().is_relative_to(ROOT), "Destination escaped")
+        if name in META:
+            row = state["files"][name]
+            require(path.stat().st_size == row["bytes"] and
+                    hashlib.sha256(path.read_bytes()).hexdigest() == row["sha256"],
+                    f"Metadata digest mismatch: {name}")
+        else:
+            require(check(listing[name], path) == state["files"][name], f"Manifest drift: {name}")
+            print("SHA256 verified", name, flush=True)
+    state["stage3_allowlist"] = STAGE3
 
 
 CHUNK = 32 * MIB
@@ -236,16 +270,21 @@ def shard(name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetch", required=True, action="store_true")
-    parser.add_argument("--metadata-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--metadata-only", action="store_true")
+    mode.add_argument("--stage3", action="store_true", help="Complete shards 3 and 4 after Stage 2")
     args = parser.parse_args()
-    preflight()
-    if args.metadata_only:
-        return
-    for name in SHARDS:
+    if args.stage3:
+        resume_stage3()
+    else:
+        preflight()
+        if args.metadata_only:
+            return
+    for name in (STAGE3 if args.stage3 else SHARDS):
         state["files"][name] = shard(name)
         publish("verified", {"name": name})
         print("SHA256 verified", name, flush=True)
-    publish("stage2_complete")
+    publish("stage3_complete" if args.stage3 else "stage2_complete")
 
 
 if __name__ == "__main__":
