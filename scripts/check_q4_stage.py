@@ -114,14 +114,16 @@ def layer0(index, path, origin, h):
                     logits=logits.astype("f").tolist(), ids=ranks.tolist(), scores=(probs/probs.sum()).tolist())
         # Compare actual routed expert selected by the real router. The CPU
         # oracle sees raw file bytes, independent of cache packing and CUDA.
-        first = 3 * int(ranks[0])
-        blobs = {Path(tag).stem.split("-")[-1]: read_at(f, offset, length)
-                 for tag, _, offset, length in runs[first:first+3]}
         plan["matmul"] = []
-        for k, data in zip((512, 2048, 2048), decode(blobs)):
-            w = np.frombuffer(data, "<f4").reshape(-1, k)
-            y = x[:3*k].reshape(3, k).astype("d") @ w.astype("d").T
-            plan["matmul"].append(y.flatten().tolist())
+        trace = os.environ.get("BLACKWELL_Q4_TRACE") == "1"
+        for expert in (ranks if trace else ranks[:1]):
+            first = 3 * int(expert)
+            blobs = {Path(tag).stem.split("-")[-1]: read_at(f, offset, length)
+                     for tag, _, offset, length in runs[first:first+3]}
+            for k, data in zip((512, 2048, 2048), decode(blobs)):
+                w = np.frombuffer(data, "<f4").reshape(-1, k)
+                y = x[:3*k].reshape(3, k).astype("d") @ w.astype("d").T
+                plan["matmul"].append(y.flatten().tolist())
     print("Layer 0 router IDs", plan["ids"], "and 256 complete records")
     return plan
 
@@ -166,7 +168,7 @@ def main():
         with tempfile.TemporaryDirectory(dir=base) as tmp:
             data = Path(tmp) / "probe.json"
             xml = Path(tmp) / "results.xml"
-            data.write_text(json.dumps(plan, allow_nan=False))
+            data.write_text(json.dumps(plan, allow_nan=False, separators=(",", ":")))
             require(data.stat().st_size < 2 << 20, "Probe too large")
             env = dict(os.environ, BLACKWELL_Q4_STAGE=str(data))
             subprocess.run([args.exe, "--gtest_filter=Q4Stage." + mode, f"--gtest_output=xml:{xml}"],

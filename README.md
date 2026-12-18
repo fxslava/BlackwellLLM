@@ -133,3 +133,28 @@ Layer0 runs immediately after shard 2 finalizes. Ple needs only shard 1 plus met
 2. Preload each expert once, close the shard and run the actual top-8 through a single slot. Check 255 host owners plus one GPU owner, cancellation restoring 256 host owners, retry, and no new reads. Check a simulated split using the selected gate in an independent stream. Compare all three projections of the top expert on three dense FP32 rows to independently dequantized FP64 dot products. Require row relative L2 below 1e-5 and max absolute error below 2e-5 times row peak plus 1e-6.
 3. Validate 128 PLE part extents and the separate FP32 scalar. Compare Windows allocation-granularity-aligned read-only mappings against C++ range reads at first, middle and last rows of parts 0, 1, 63 and 127. Require exact bytes and scaled E4M3FN values. Check part and row overflow. This verifies addressing and decoding under the explicit multiplier convention. Hashing, trained scale direction and embedding semantics need a trusted model reference.
 At pair `(23491a2, 71c4d25, 00b1f612ea8c24739c2fc38d010d92ce54349e22)`, Layer0 passed before the PLE file was available. Both passed together after checksum verification. The one-slot run consumed 256 records without rereads and left 255 host owners plus one GPU owner. Worst row relative L2 was 8.49094e-7. The 12 mapped rows matched exactly at multiplier 0.005126953125. See `out/q4-stage-Both.log`. Hold Stage 3 while activation quantization, hyper-connection semantics, PLE hashing and indexer selection remain open.
+
+### Hot and cold projection replay
+
+Use the isolated Release executable above. The existing staged check accepts an opt-in trace of all eight routed layer-0 experts. It compares each final three-row down, gate and up result to a separate NumPy FP64 dot on independently decoded weights in both residency modes. The compact temporary plan remains below 2 MiB. No new checkpoint inputs are needed.
+
+```powershell
+$env:BLACKWELL_Q4_TRACE = '1'
+try {
+    python scripts/check_q4_stage.py --stage Both --exe $exe
+    if ($LASTEXITCODE) { throw 'Staged replay failed' }
+    $ns = (Get-Item 'C:/Program Files/NVIDIA Corporation/Nsight Systems*/target*/nsys.exe').FullName
+    & $ns profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=sqlite -o out/q4-route (Get-Command python).Source scripts/check_q4_stage.py --stage Layer0 --exe $exe
+    if ($LASTEXITCODE) { throw 'Trace failed' }
+    python scripts/q4_cpm.py out/q4-route.sqlite
+    if ($LASTEXITCODE) { throw 'Replay analysis failed' }
+} finally {
+    Remove-Item Env:BLACKWELL_Q4_TRACE
+}
+```
+
+Record the engine and Golden HEADs and manifest revision with each result. Use a fresh output stem for every capture. The unprofiled route clock covers validated dispatch through one 96-byte status download, with a warmup and seven measured repetitions. It excludes router selection, preload, conversion of the fixed route's FP8 scales, reference work and output download. PLE row timings include the first file open. The Python mmap reference runs separately.
+
+The replay uses the single host thread and the observed serialized GPU order. Each GPU start takes the later of host API entry and previous GPU completion plus the measured residual gap. Blocking calls resume after the later of entry and device completion plus their observed return delay. The one-slot transfer stream waits on the default stream before victim download, then drains both DMA directions before reuse. These dependencies permit a single GPU clock only for this probe.
+
+Mask one cost at a time while retaining other measured delays. The swap mask drops the wait-event through upload drain and adjacent host staging gaps. It retains compute submission delays, including cold scheduling effects. Use actual warm replay for residency comparisons. The issue mask removes host launch, reset and event-record API durations. The gap mask removes residual device gaps, including driver scheduling. The scale and dot masks remove only their corresponding device work. The dot includes the reduction and output store. Wait times overlap GPU work. Medians and masks are nonadditive. No full FFN, decoder or throughput inference follows.
