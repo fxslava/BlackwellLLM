@@ -410,6 +410,7 @@ INSTANTIATE_TEST_SUITE_P(Export, Q4RealWeights, ::testing::Values(0, 1, 2),
 #ifdef BLACKWELL_Q4_DRAFTS
 #include <sstream>
 #include <chrono>
+#include <map>
 #include <nvtx3/nvToolsExt.h>
 #include "q4_ngram.h"
 #include "q4_offload.h"
@@ -662,6 +663,44 @@ TEST(Q4Stage, Layer0) {
     x.download(actual);
     for (size_t j = 0; j < actual.size(); ++j)
         ASSERT_NEAR(actual[j], data.at("normalized").at(j).get<float>(), 2e-6f*(1+std::abs(actual[j])));
+}
+
+TEST(Q4Stage, CrossShard) {
+    const auto plan = env_or("BLACKWELL_Q4_STAGE", "");
+    if (plan.empty()) GTEST_SKIP() << "Use check_q4_stage.py";
+    const Probe data = Probe::parse(std::ifstream(plan));
+    const auto inputs = data.at("x").get<std::vector<float>>();
+    ASSERT_EQ(inputs.size(), 8192u);
+    CudaVector<float> x(inputs.size());
+    x.upload(inputs);
+    std::vector<uint8_t> host(Nvfp4Record::raw);
+    CudaVector<uint8_t> device(host.size());
+    bool saw_split = false;
+    for (const auto& test : data.at("cases")) {
+        const auto layer = test.at("layer").get<int>(), expert = test.at("expert").get<int>();
+        SCOPED_TRACE(::testing::Message() << "layer=" << layer << " expert=" << expert);
+        // Reuse a single stream per file so the record reader checks joint extents.
+        std::map<std::string, std::ifstream> files;
+        Nvfp4Record::Source parts{};
+        ASSERT_EQ(test.at("records").size(), parts.size());
+        ASSERT_EQ(test.at("matmul").size(), parts.size());
+        for (size_t p = 0; p < parts.size(); ++p) {
+            const auto& record = test.at("records").at(p);
+            const auto path = record.at("path").get<std::string>();
+            auto it = files.try_emplace(path, path, std::ios::binary).first;
+            ASSERT_TRUE(it->second) << path;
+            ASSERT_EQ(record.at("offsets").size(), 4u);
+            const auto a = record.at("offsets").get<std::array<uint64_t,4>>();
+            parts[p] = {&it->second, a[0], a[1], a[2], a[3]};
+        }
+        std::cout << "layer=" << layer << " expert=" << expert << " shards=" << files.size() << "\n";
+        saw_split |= files.size() > 1;
+        Nvfp4Record::read(parts, host);
+        device.upload(host);
+        for (int p = 0; p < 3; ++p)
+            ASSERT_NO_FATAL_FAILURE(check_projection(device.d_ptr, p, x.d_ptr, test.at("matmul").at(p)));
+    }
+    ASSERT_TRUE(saw_split) << "No split expert exercised";
 }
 
 TEST(Q4Stage, Ple) {

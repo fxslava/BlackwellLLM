@@ -57,16 +57,27 @@ def validate_header(name, raw, size, index):
     return len(raw), header
 
 
-def audit():
+def audit(root=OUT):
+    """Audit the offline header cache or a complete, independently rehashed checkpoint."""
     headers = {}
     for name, info in PINS["files"].items():
         if name.endswith(".json"):
             continue
-        data = verified(OUT / (name + ".header"), info["read"], info["sha256"])
+        if root == OUT:
+            data = verified(root / (name + ".header"), info["read"], info["sha256"])
+        else:
+            path = root / name
+            require(path.stat().st_size == info["bytes"], f"Wrong size: {name}")
+            with path.open("rb") as f:
+                require(hashlib.file_digest(f, "sha256").hexdigest() == info["etag"], f"Digest: {name}")
+                f.seek(0)
+                data = f.read(info["read"])
+            require(digest(data) == info["sha256"], f"Header: {name}")
+            print(f"Verified {name} {info['bytes']} {info['etag']}", flush=True)
         headers[name] = data
     def metadata(name):
         info = PINS["files"][name]
-        return json.loads(verified(OUT / name, info["bytes"], info["sha256"]), object_pairs_hook=unique)
+        return json.loads(verified(root / name, info["bytes"], info["sha256"]), object_pairs_hook=unique)
     config, manifest = metadata("config.json"), metadata(INDEX)
     index = manifest["weight_map"]
     for name, raw in headers.items():

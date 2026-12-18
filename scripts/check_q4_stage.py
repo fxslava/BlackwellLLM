@@ -1,4 +1,4 @@
-"""Offline layer-0 and PLE checks using only finalized Stage 1 files."""
+"""Offline checks using only finalized, pinned Q4 checkpoint files."""
 import argparse
 import hashlib
 import json
@@ -13,7 +13,7 @@ import ml_dtypes
 import numpy as np
 
 from check_q4 import decode
-from q4_layout import INDEX, PINS, REV, digest, require, selections, validate_header, verified
+from q4_layout import INDEX, PINS, REV, audit, digest, require, selections, validate_header, verified
 
 GOLDEN = Path(__file__).resolve().parents[1]
 L0 = "model.language_model.layers.0."
@@ -21,12 +21,17 @@ PLE = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
 SHARDS = {"Layer0": "model-00002-of-00004.safetensors", "Ple": "model-00001-of-00004.safetensors"}
 
 
-def checkpoint(mode, rehash):
+def manifest():
     state = json.loads((GOLDEN / "artifacts/qwen4-nvfp4-manifest.json").read_bytes())
     require(state["model_rev"] == REV and state["stage1_allowlist"] == list(SHARDS.values()),
             "Unexpected revision or allowlist")
     root = Path(state["model_dir"])
     require(root.resolve() == Path("F:/AI/models/Qwen4-35B-A3B-NVFP4").resolve(), "Unexpected root")
+    return state, root
+
+
+def checkpoint(mode, rehash):
+    state, root = manifest()
     def metadata(name):
         row = state["files"][name]
         sha = PINS["files"][name]["sha256"] if name in PINS["files"] else row["sha256"]
@@ -120,10 +125,7 @@ def layer0(index, path, origin, h):
             first = 3 * int(expert)
             blobs = {Path(tag).stem.split("-")[-1]: read_at(f, offset, length)
                      for tag, _, offset, length in runs[first:first+3]}
-            for k, data in zip((512, 2048, 2048), decode(blobs)):
-                w = np.frombuffer(data, "<f4").reshape(-1, k)
-                y = x[:3*k].reshape(3, k).astype("d") @ w.astype("d").T
-                plan["matmul"].append(y.flatten().tolist())
+            plan["matmul"].extend(dots(x, blobs))
     print("Layer 0 router IDs", plan["ids"], "and 256 complete records")
     return plan
 
@@ -155,27 +157,98 @@ def ple(index, path, origin, h):
     return plan
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=["Layer0", "Ple", "Both"], default="Both")
-    parser.add_argument("--exe", required=True, type=Path)
-    parser.add_argument("--rehash", action="store_true", help="Stream the finalized shard SHA-256 again")
-    args = parser.parse_args()
+def complete():
+    state, root = manifest()
+    pins = {k: v for k, v in PINS["files"].items() if k.endswith(".safetensors")}
+    require(state["stage"] == "stage3_complete" and state["remaining_shards"] == []
+            and state["progress"] is None and set(state["shard_inventory"]) == set(pins),
+            "Checkpoint acquisition incomplete")
+    for name, pin in pins.items():
+        expected = {"bytes": pin["bytes"], "sha256": pin["etag"]}
+        require(state["shard_inventory"][name] == expected and
+                state["files"][name] == dict(expected, hf_etag=pin["etag"]), name)
+    for name, row in state["files"].items():
+        if name not in pins:
+            path = (root / name).resolve()
+            require(path.is_relative_to(root), "Metadata escaped model root")
+            verified(path, row["bytes"], row["sha256"])
+    return root, *audit(root)
+
+
+def cross_shard(samples):
+    root, index, headers = complete()
+    x = np.random.default_rng(411).uniform(-1, 1, 8192).astype("<f4")
+    cases = []
+    for layer, expert in samples:
+        records = []
+        planes = {"packed": bytearray(), "scales": bytearray(), "scalars": bytearray()}
+        for proj in ("down", "gate", "up"):
+            prefix = f"model.language_model.layers.{layer}.mlp.experts.{expert}.{proj}_proj."
+            name = index[prefix + "weight"]
+            origin, h = headers[name]
+            offsets = []
+            with (root / name).open("rb") as f:
+                for field, plane in (("weight", "packed"), ("weight_scale", "scales"),
+                                     ("input_scale", "scalars"), ("weight_scale_2", "scalars")):
+                    key = prefix + field
+                    require(index[key] == name, f"Split inside projection: {key}")
+                    lo, hi = h[key]["data_offsets"]
+                    offsets.append(origin + lo)
+                    planes[plane].extend(read_at(f, origin + lo, hi - lo))
+            records.append(dict(path=str(root / name), offsets=offsets))
+        print("Expert", layer, expert, [Path(r["path"]).name for r in records])
+        cases.append(dict(layer=layer, expert=expert, records=records, matmul=dots(x, planes)))
+    return dict(x=x.tolist(), cases=cases)
+
+
+def dots(x, planes):
+    rows = []
+    for k, data in zip((512, 2048, 2048), decode(planes), strict=True):
+        w = np.frombuffer(data, "<f4").reshape(-1, k)
+        y = x[:3*k].reshape(3, k).astype("d") @ w.astype("d").T
+        rows.append(y.flatten().tolist())
+    return rows
+
+
+def run_case(mode, plan, exe):
     base = GOLDEN / "dumps/qwen4/stage"
     base.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        data = Path(tmp) / "probe.json"
+        xml = Path(tmp) / "results.xml"
+        data.write_text(json.dumps(plan, allow_nan=False, separators=(",", ":")))
+        require(data.stat().st_size < 2 << 20, "Probe too large")
+        env = dict(os.environ, BLACKWELL_Q4_STAGE=str(data))
+        subprocess.run([exe, "--gtest_filter=Q4Stage." + mode, f"--gtest_output=xml:{xml}"],
+                       env=env, check=True, timeout=120)
+        cases = list(ET.parse(xml).iter("testcase"))
+        require(len(cases) == 1 and cases[0].get("result") == "completed" and
+                cases[0].get("name") == mode, "Missing or skipped staged case")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", choices=[*SHARDS, "Both", "Integrity", "CrossShard"], default="Both")
+    parser.add_argument("--exe", type=Path)
+    parser.add_argument("--rehash", action="store_true", help="Stream the finalized shard SHA-256 again")
+    parser.add_argument("--expert", nargs=2, type=int, action="append", metavar=("LAYER", "ID"))
+    args = parser.parse_args()
+    if args.expert and args.stage != "CrossShard":
+        parser.error("--expert requires CrossShard")
+    if args.stage == "Integrity":
+        complete()
+        return
+    if not args.exe:
+        parser.error("--exe required for operator checks")
+    if args.stage == "CrossShard":
+        samples = args.expert or [(0, 253), (1, 0), (3, 7), (20, 127), (33, 48), (39, 255)]
+        require(len(samples) <= 6 and all(0 <= l < 40 and 0 <= e < 256 for l, e in samples),
+                "Expected up to six valid layer/expert pairs including a split")
+        run_case(args.stage, cross_shard(samples), args.exe)
+        return
     for mode in SHARDS if args.stage == "Both" else [args.stage]:
         plan = (layer0 if mode == "Layer0" else ple)(*checkpoint(mode, args.rehash))
-        with tempfile.TemporaryDirectory(dir=base) as tmp:
-            data = Path(tmp) / "probe.json"
-            xml = Path(tmp) / "results.xml"
-            data.write_text(json.dumps(plan, allow_nan=False, separators=(",", ":")))
-            require(data.stat().st_size < 2 << 20, "Probe too large")
-            env = dict(os.environ, BLACKWELL_Q4_STAGE=str(data))
-            subprocess.run([args.exe, "--gtest_filter=Q4Stage." + mode, f"--gtest_output=xml:{xml}"],
-                           env=env, check=True, timeout=120)
-            cases = list(ET.parse(xml).iter("testcase"))
-            require(len(cases) == 1 and cases[0].get("result") == "completed" and
-                    cases[0].get("name") == mode, "Missing or skipped staged case")
+        run_case(mode, plan, args.exe)
 
 
 if __name__ == "__main__":
