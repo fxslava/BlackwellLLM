@@ -91,3 +91,45 @@ Record actual engine and Golden refs with results in `out/q4-dequant.log` (1 MiB
 [ModelOpt NVFP4](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/quantization/qtensor/nvfp4_tensor.py) defines even K in the low nibble, odd K in the high nibble and consecutive groups of 16 on the last axis. The [exporter](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/export/unified_export_hf.py) separates activation and weight scales. The independent CPU decoder uses ml_dtypes for both E2M1 and E4M3FN. It multiplies each E2M1 value by the FP32 product of its block scale and weight_scale_2. The CUDA test converts raw E4M3 through the CUDA SDK and sends identity tiles through the private GEMM. Exact numeric equality is required for every entry, including columns crossing block boundaries. A separate activation multiplier probe does not test activation quantization. Negative controls mutate only temporary output and must fail at a weight comparison.
 
 Recorded results in Golden are `out/q4-dequant.log` (9/9, 9,437,184 weights), `out/q4-regression.log` (3/3 synthetic) and `out/q4-negative.log` (range, digest and numerical rejection probes). No BF16 source checkpoint, original calibration data, or end-to-end logits were used.
+## Staged Q4 checkpoint gate
+
+Requested baseline `(132c249, 658b5e5, 00b1f612ea8c24739c2fc38d010d92ce54349e22)`. Acquisition started at `(ff82405, f73397d)`. Verification code pair `(23491a2, 71c4d25)` at the same revision. The earlier baseline predates the real-data harness. Keep the read-only model directory separate from the ignored transient Golden probes.
+
+### Acquisition outside orchestration
+
+Only the dedicated fetcher writes to `F:/AI/models/Qwen4-35B-A3B-NVFP4`. When explicitly authorized to acquire or resume Stage 1, run `python scripts/fetch_q4_staged.py --fetch` from Golden. Add `--metadata-only` for preflight only. Never invoke this from tests. The pinned allowlist is layer 0 (shard 2) followed by the PLE table (shard 1). The manifest at `artifacts/qwen4-nvfp4-manifest.json` records digest-verified files, the inventory and missing shards. Partial downloads and journals are private to the fetcher. A verified shard gets its final name only after the entire SHA-256 matches. Never execute downloaded tokenizer Python. No Stage 3 command is part of this gate.
+
+### Offline verification ladder
+
+PowerShell from Golden, with the populated offline engine cache. The normal engine build stays weight-free and drafts off. An isolated verification build opts into private operators. No application or model initialization. Serialize GPU runs and keep at least 1,536 MiB free. Use the same Python environment as the NVFP4 range gate.
+
+```powershell
+$env:HF_HUB_OFFLINE = '1'
+$env:VCToolsVersion = '14.43.34808'
+$core = 'D:/Projects/BlackwellLLM-MoE'
+$g = (Get-Location).Path
+$b = "$core/out/build/q4-verify"
+$deps = Get-Content "$core/out/build/core-Release/CMakeCache.txt" | ForEach-Object {
+    if ($_ -match '^(FETCHCONTENT_SOURCE_DIR_[^:]+):[^=]+=(.+)$') { "-D$($Matches[1])=$($Matches[2])" }
+}
+if (!$deps) { throw 'Offline cache missing' }
+cmake -S $core --preset core-release -B $b -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DFETCHCONTENT_UPDATES_DISCONNECTED=ON -DBLACKWELL_Q4_DRAFTS=ON "-DBLACKWELL_GOLDEN_DIR:PATH=$g" @deps
+if ($LASTEXITCODE) { throw 'Configure failed' }
+cmake --build $b --config Release --target validation_tests golden_tests --parallel 4
+if ($LASTEXITCODE) { throw 'Build failed' }
+$v = "$b/tests/Release/validation_tests.exe"
+$exe = "$b/tests/Release/golden_tests.exe"
+& $v '--gtest_filter=Q4Cpu*.*:Q4Cuda*.*:MoEConfig.*:MoeStorage.*:MoeRouter.*'
+if ($LASTEXITCODE) { throw 'Contract failure' }
+python scripts/check_q4_stage.py --stage Layer0 --exe $exe
+if ($LASTEXITCODE) { throw 'Layer 0 failure' }
+python scripts/check_q4_stage.py --stage Ple --exe $exe
+if ($LASTEXITCODE) { throw 'PLE failure' }
+```
+
+Layer0 runs immediately after shard 2 finalizes. Ple needs only shard 1 plus metadata. Both require the correct manifest, pinned header bytes, exact file lengths and complete coverage of that shard's indexed keys. Use `--stage Both` once both finalize. Add `--rehash` for an independent streaming SHA-256 pass over the selected files. No range-cache payloads, unselected shards or network are needed. Temporary probes stay under `dumps/qwen4/stage/`, capped at 2 MiB per plan, removed on exit. Record actual pairs and results in `out/q4-stage-*.log`, at most 1 MiB per log.
+
+1. Check Layer 0 BF16 attention, shared expert, router and hyper-connection values and shapes, the layer 3 indexer and all 256 sets of 12 routed fields. Compare a deterministic FP32 input through BF16 GEMV and top-8 against independent CPU math. Require exact IDs, logit errors ≤2e-5 and score errors ≤2e-6. Check in-place HC RMSNorm with explicit zero offset, as an operator smoke only.
+2. Preload each expert once, close the shard and run the actual top-8 through a single slot. Check 255 host owners plus one GPU owner, cancellation restoring 256 host owners, retry, and no new reads. Check a simulated split using the selected gate in an independent stream. Compare all three projections of the top expert on three dense FP32 rows to independently dequantized FP64 dot products. Require row relative L2 below 1e-5 and max absolute error below 2e-5 times row peak plus 1e-6.
+3. Validate 128 PLE part extents and the separate FP32 scalar. Compare Windows allocation-granularity-aligned read-only mappings against C++ range reads at first, middle and last rows of parts 0, 1, 63 and 127. Require exact bytes and scaled E4M3FN values. Check part and row overflow. This verifies addressing and decoding under the explicit multiplier convention. Hashing, trained scale direction and embedding semantics need a trusted model reference.
+At pair `(23491a2, 71c4d25, 00b1f612ea8c24739c2fc38d010d92ce54349e22)`, Layer0 passed before the PLE file was available. Both passed together after checksum verification. The one-slot run consumed 256 records without rereads and left 255 host owners plus one GPU owner. Worst row relative L2 was 8.49094e-7. The 12 mapped rows matched exactly at multiplier 0.005126953125. See `out/q4-stage-Both.log`. Hold Stage 3 while activation quantization, hyper-connection semantics, PLE hashing and indexer selection remain open.
