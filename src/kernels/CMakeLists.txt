@@ -14,6 +14,7 @@ set(SOURCES
     fp8_linear.cu
     full_attention.cu
     kv_evict.cu
+    moe_router.cu
     paged_flash_attention.cu
     rmsnorm.cu
     rope.cu
