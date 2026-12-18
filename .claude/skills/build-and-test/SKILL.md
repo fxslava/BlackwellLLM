@@ -47,6 +47,19 @@ Build only the target you need — a full build is slow (CUDA), and test suites 
 sources with `CONFIGURE_DEPENDS`, so a *new* test file is picked up on the next build
 without a manual CMake re-run.
 
+## Weight-free checks and external parity
+
+Use `cmake --preset core-release` then build `validation_tests integration_tests`
+in `out/build/core-Release` with `--config Release`. Use `ctest --test-dir
+out/build/core-Release -C Release -L '^integration$'` for synthetic cases.
+See [the migration plan](../../../docs/testing/golden-migration-plan.md) for
+the CPU selection and the distinction between this preset and the app builds.
+No model weights, LFS dumps, Python references or Golden checkout are required.
+
+Configure `BLACKWELL_GOLDEN_DIR` only for requested external `golden_tests`.
+Legacy B/C consumers require `-DBLACKWELL_LEGACY_PARITY=ON` and a rebuild.
+Keep both GLM-4 four-prompt cases on demand only. Avoid unfiltered legacy runs.
+
 ## MoE test audit
 
 For offline builds, point FetchContent source overrides at local dependency
@@ -54,11 +67,10 @@ trees and set `FETCHCONTENT_FULLY_DISCONNECTED=ON`. In a clean worktree
 without a verified local Silero model use `USE_SILERO_VAD=OFF` for the
 engine tests. Its explicit CMake download bypasses FetchContent settings.
 
-Before adding coverage, search existing suites for the same invariant. Extend
-`tests/integration/test_qwen3_5_hybrid_integration.cpp` and reuse
-`tests/common/engine_test_harness.h`. Parameterize checkpoint root, slice depth
-and cases. Keep existing dense and hybrid cases working. Avoid new integration
-files by default. New unit files in `tests/validation` are for distinct MoE
+Before adding coverage, search existing suites for the same invariant. Reuse
+`tests/common/engine_test_harness.h` and the external Golden prefix suite.
+Parameterize checkpoint root, slice, layers, tokens and cases. Keep dense and
+hybrid cases working. No new integration tests by default in core. New unit files in `tests/validation` are for distinct MoE
 components such as router, tensor views, dispatch, shared expert or eviction.
 
 1. Exercise deterministic CPU fixtures first. Cover malformed shapes, top-k
@@ -79,7 +91,7 @@ Test presets run from the repo root and map 1:1 onto the ctest labels:
 ```bat
 ctest --preset validation            :: fast kernel-correctness vs CPU references
 ctest --preset benchmark             :: stress shapes + CUDA-event performance
-ctest --preset integration           :: engine vs PyTorch golden dumps
+ctest --preset integration           :: synthetic by default, legacy checks opt in
 ctest --preset cloud                 :: remote-leg SSE/HTTP (needs BUILD_CLOUD_CLIENT=ON)
 ctest --preset agent                 :: tree-sitter agent core
 ctest --preset agent-env             :: sandbox OS layer
@@ -111,7 +123,7 @@ Sharp edges:
   `-DCMAKE_PREFIX_PATH=<vcpkg>/installed/x64-windows` is preferred over the toolchain
   file on an existing build tree. No GPU and no network egress: the suite targets the
   loopback discard port and never contacts a billed endpoint.
-- **Integration tests skip silently** when the local checkpoint / golden dumps are absent
+- **Legacy integration tests can skip** when the local checkpoint / golden dumps are absent
   — a green integration run on a machine without models proves nothing. Check the output
   for skip messages. Regenerating dumps: skill `golden-dumps`.
 - GPU suites (`validation`, `benchmark`, `integration`) need the Blackwell GPU free;

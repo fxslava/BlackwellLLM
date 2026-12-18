@@ -85,6 +85,23 @@
             }
         },
         {
+            "name": "core-release",
+            "displayName": "Release without model assets",
+            "inherits": "x64-release",
+            "binaryDir": "${sourceDir}/out/build/core-Release",
+            "cacheVariables": {
+                "USE_SILERO_VAD": "OFF",
+                "USE_WHISPER_CPP": "OFF",
+                "USE_WEBRTC_AEC3": "OFF",
+                "BUILD_AUDIO_SANDBOX": "OFF",
+                "BUILD_CLOUD_CLIENT": "OFF",
+                "BUILD_AGENT_PLAYGROUND": "OFF",
+                "BUILD_POC_OVERLAY": "OFF",
+                "BLACKWELL_LEGACY_PARITY": "OFF",
+                "BLACKWELL_GOLDEN_DIR": ""
+            }
+        },
+        {
             "name": "cloud",
             "hidden": true,
             "cacheVariables": {

@@ -34,6 +34,13 @@ logits_comparison.csv
 
 # Регенерируемые golden-дампы Llama (generate_golden_dumps.py) и локальный бэкап
 /dumps/
+# Local verification output and accidental checkpoint spills
+/stage*.log
+/wave*.log
+/scratch/
+/benchmarks/results/local/
+*.safetensors
+*.safetensors.part
 /backup/
 
 # Модели, скачиваемые на этапе configure (cmake/OnnxRuntime.cmake фетчит сюда

@@ -137,9 +137,16 @@ behavior, root cause, workaround, owner and regression test.
 
 ## 7. Verification
 
-- `ctest --preset validation` for kernel-level changes; `ctest --preset integration` for
-  anything touching numerics (regenerate dumps first if geometry moved — skill
-  `golden-dumps`).
+- Start with the weight-free validation and synthetic integration checks in
+  [build-and-test](../build-and-test/SKILL.md). Add unit tests only for MoE
+  components. No new integration tests by default in core.
+- For numerical changes use [Golden](../golden-dumps/SKILL.md) for PyTorch
+  references, dumps and real-checkpoint parity. Parameterize family, slice,
+  layers, token sequence and cache size. Keep legacy tests opt-in until each
+  migration gate passes. GLM-4 four-prompt generation stays on demand.
+- Reject unfamiliar families before allocation. See the [Qwen4 metadata
+  review](../../../docs/testing/qwen4-metadata.md) before adapting routing,
+  quantized expert storage, history state or tokenizer behavior.
 - Public C++ API changes: keep `include/blackwell/engine.h` light (forward declarations,
   no engine/CUDA includes) and update `docs/INFERENCE_API.md`.
 

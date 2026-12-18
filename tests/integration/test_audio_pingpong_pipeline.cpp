@@ -55,6 +55,7 @@ using blackwell::audio::WhisperEncoderConfig;
 using blackwell::audio::WhisperLayerWeights;
 using blackwell::audio::WhisperWeights;
 
+#ifdef BLACKWELL_LEGACY_PARITY
 namespace {
 
 std::string env_or(const char* name, const std::string& fallback) {
@@ -91,6 +92,7 @@ std::vector<float> load_bf16(const SafetensorsLoader& st, const std::string& nam
 }
 
 }  // namespace
+#endif // BLACKWELL_LEGACY_PARITY
 
 // -----------------------------------------------------------------------------
 // A) Pure double-buffer / event machinery: overlap two streams, verify no races.
@@ -158,6 +160,7 @@ TEST(AudioPingPong, PingPongOverlapNoRaces) {
 // -----------------------------------------------------------------------------
 // B) Real audio pipeline through the ping-pong, consumed cross-stream.
 // -----------------------------------------------------------------------------
+#ifdef BLACKWELL_LEGACY_PARITY
 TEST(AudioPingPong, RealPipelineParity) {
     if (!file_exists(dump("input_features.bin")) || !file_exists(dump("audio_embeds.bin")))
         GTEST_SKIP() << "golden dumps absent in " << dumps_dir();
@@ -248,3 +251,4 @@ TEST(AudioPingPong, RealPipelineParity) {
 
     CUDA_CHECK_THROW(cudaStreamDestroy(cons));
 }
+#endif // BLACKWELL_LEGACY_PARITY

@@ -65,6 +65,7 @@ namespace paging = blackwell::paging;
 using blackwell::EnginePrefillCoordinator;
 using TokenId = paging::TokenId;
 
+#ifdef BLACKWELL_LEGACY_PARITY
 std::string env_or(const char* name, const std::string& fallback) {
     const char* v = std::getenv(name);
     return (v && *v) ? std::string(v) : fallback;
@@ -76,7 +77,7 @@ std::string qwen_index_path() {
 }
 
 bool file_exists(const std::string& path) { return std::ifstream(path).good(); }
-
+#endif // BLACKWELL_LEGACY_PARITY
 bool cuda_available() {
     int n = 0;
     return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
@@ -89,6 +90,7 @@ void grow(paging::SequenceManager& sm, paging::SeqId s, int n) {
     for (int i = 0; i < n; ++i) sm.reserve_append_slot(s);
 }
 
+#ifdef BLACKWELL_LEGACY_PARITY
 // Snapshot the engine's logits (the distribution for the last token run with
 // want_logits). Synchronizes first: every launch in the suite rides the
 // default stream, so the copy observes a quiesced device.
@@ -139,7 +141,7 @@ double top2_gap_of(const std::vector<float>& v) {
     }
     return best - second;
 }
-
+#endif // BLACKWELL_LEGACY_PARITY
 }  // namespace
 
 // ============================================================================
@@ -386,6 +388,7 @@ TEST(LiveTrackerTruncation, PagedKVManagerTruncateSequence) {
 // Tier 2: EnginePrefillCoordinator::update_sequence — logit parity.
 // One shared engine for the whole fixture (7B AWQ load).
 // ============================================================================
+#ifdef BLACKWELL_LEGACY_PARITY
 class LiveTrackerParity : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
@@ -581,3 +584,4 @@ TEST_F(LiveTrackerParity, PageCrossingRollbackFreesPagesAndKeepsParity) {
                                "page-crossing micro-rewind vs cold prefill");
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
+#endif // BLACKWELL_LEGACY_PARITY

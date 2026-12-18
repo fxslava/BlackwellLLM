@@ -98,6 +98,7 @@ int rank_of_bytes(const TiktokenTokenizer& tok, const std::string& s) {
     return tok.token_to_id(s);
 }
 
+#ifdef BLACKWELL_LEGACY_PARITY
 // ---- tier 3 plumbing --------------------------------------------------------
 
 std::string glm4_dir() {
@@ -118,7 +119,7 @@ constexpr int kSystem    = 151335;
 constexpr int kUser      = 151336;
 constexpr int kAssistant = 151337;
 constexpr int kObserve   = 151338;
-
+#endif // BLACKWELL_LEGACY_PARITY
 } // namespace
 
 // ============================================================================
@@ -355,6 +356,7 @@ TEST(TiktokenBpe, TokenToIdCoversBothTables) {
 // 4. the real GLM-4 checkpoint
 // ============================================================================
 
+#ifdef BLACKWELL_LEGACY_PARITY
 class Glm4Tokenizer : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -523,3 +525,4 @@ TEST_F(Glm4Tokenizer, ApplyChatTemplateDoesNotDoublePrefix) {
     EXPECT_NE(ids[2], kGMask);
     EXPECT_EQ(ids.back(), kAssistant);
 }
+#endif // BLACKWELL_LEGACY_PARITY

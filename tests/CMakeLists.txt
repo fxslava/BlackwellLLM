@@ -5,15 +5,18 @@
 #                  Llama-FP8 / Qwen-AWQ target shapes  -> validation_tests
 #   benchmarks/  - stress shapes (split-K extremes, ragged groups, non-aligned
 #                  dims) and CUDA-event performance benchmarks -> benchmark_tests
-#   integration/ - end-to-end engine vs PyTorch golden dumps (skips when the
-#                  local model/dumps are absent)       -> integration_tests
+#   integration/ - synthetic cases + opt-in legacy parity -> integration_tests
+#   external Golden checkout (optional)                  -> golden_tests
 #
 # Typical invocations:
 #   ctest -L validation     # fast correctness suite
 #   ctest -L benchmark      # stress + performance suite
-#   ctest -L integration    # needs the local checkpoint + golden dumps
+#   ctest -L integration    # model-free unless legacy parity is enabled
 
 include(GoogleTest)
+
+option(BLACKWELL_LEGACY_PARITY "Build legacy checkpoint and audio dump tests during migration" OFF)
+set(BLACKWELL_GOLDEN_DIR "" CACHE PATH "Optional BlackwellLLM-Golden checkout for external parity")
 
 # Defines one GTest executable from every .cpp under source_dir, wires up
 # includes/links/runtime DLLs identically for each suite and registers the
@@ -21,7 +24,14 @@ include(GoogleTest)
 function(blackwell_add_test_suite target source_dir label)
     # CONFIGURE_DEPENDS: newly added test files are picked up on the next
     # build without a manual CMake re-run.
-    file(GLOB suite_sources CONFIGURE_DEPENDS "${source_dir}/*.cpp")
+    if(target STREQUAL "integration_tests" AND NOT BLACKWELL_LEGACY_PARITY)
+        # Keep synthetic cases available while their checkpoint peers migrate.
+        set(suite_sources "${source_dir}/live_tracker_engine_test.cpp"
+                          "${source_dir}/test_audio_pingpong_pipeline.cpp"
+                          "${source_dir}/test_whisper_encoder_buckets.cpp")
+    else()
+        file(GLOB suite_sources CONFIGURE_DEPENDS "${source_dir}/*.cpp")
+    endif()
 
     add_executable(${target} ${suite_sources})
 
@@ -45,7 +55,16 @@ function(blackwell_add_test_suite target source_dir label)
     # defined unconditionally by cmake/DirectStorage.cmake).
     blackwell_copy_dstorage_dlls(${target})
 
-    gtest_discover_tests(${target}
+    if(BLACKWELL_LEGACY_PARITY AND target MATCHES "^(validation|integration)_tests$")
+        target_compile_definitions(${target} PRIVATE BLACKWELL_LEGACY_PARITY)
+    endif()
+
+    # Four-prompt generation is always a direct, explicitly selected run.
+    set(discovery_args)
+    if(target STREQUAL "integration_tests")
+        set(discovery_args TEST_FILTER "-Glm4NativeChat.FourPrompt*:Glm4ChatRegression.FourPrompt*")
+    endif()
+    gtest_discover_tests(${target} ${discovery_args}
         PROPERTIES LABELS "${label}"
         DISCOVERY_TIMEOUT 120
     )
@@ -53,6 +72,15 @@ endfunction()
 
 blackwell_add_test_suite(validation_tests  "${CMAKE_CURRENT_SOURCE_DIR}/validation"  validation)
 blackwell_add_test_suite(benchmark_tests   "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks"  benchmark)
+if(BLACKWELL_GOLDEN_DIR)
+    set(_golden_suite "${BLACKWELL_GOLDEN_DIR}/tests/integration")
+    if(NOT EXISTS "${_golden_suite}/test_qwen36_moe.cpp")
+        message(FATAL_ERROR "Missing Golden prefix suite in ${_golden_suite}")
+    endif()
+    blackwell_add_test_suite(golden_tests "${_golden_suite}" golden)
+    target_link_libraries(golden_tests PRIVATE nlohmann_json::nlohmann_json)
+endif()
+
 blackwell_add_test_suite(integration_tests "${CMAKE_CURRENT_SOURCE_DIR}/integration" integration)
 target_link_libraries(integration_tests PRIVATE nlohmann_json::nlohmann_json)
 
@@ -82,7 +110,7 @@ endif()
 # run under CTest (`ctest -L audio`). They link blackwell_audio only (no engine /
 # no gtest) and declare their own PRIVATE src/ includes (no target exports src/ --
 # skill cmake-hygiene rule #2).
-if(TARGET blackwell_audio)
+if(BLACKWELL_LEGACY_PARITY AND TARGET blackwell_audio)
     set(_ultravox_dumps "${CMAKE_SOURCE_DIR}/tests/integration/golden_dumps/ultravox")
 
     # Common wiring for a standalone audio parity executable: includes, link, the

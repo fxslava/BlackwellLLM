@@ -1,6 +1,6 @@
 # Qwen text chat and standalone templates
 
-Resolved for text-only prompts in Wave 2a · Owner `coder-chat` · Pending Wave 3 review by `contract-guardian`
+Resolved for text-only prompts in Wave 2a · Owner `coder-chat` · Wave 3 static review complete. [GUI runtime verification remains open](qwen-gui-runtime.md).
 
 Previously `blackwell_llm --model F:/AI/models/Qwen3.6-35B-A3B --ctx 128 --serve`
 reported `template=none` because the tokenizer factory only consulted
