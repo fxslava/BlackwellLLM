@@ -407,3 +407,194 @@ INSTANTIATE_TEST_SUITE_P(Export, Q4RealWeights, ::testing::Values(0, 1, 2),
     });
 } // namespace
 #endif
+#ifdef BLACKWELL_Q4_DRAFTS
+#include <sstream>
+#include "q4_ngram.h"
+#include "q4_offload.h"
+#include "kernels/q4_mix.cuh"
+
+namespace {
+using namespace blackwell::qwen4;
+using Probe = nlohmann::json;
+
+void check_projection(const uint8_t* record, int p, const float* input, const Probe& ref) {
+    constexpr size_t rows = 3;
+    const int k = p ? 2048 : 512, n = p ? 512 : 2048;
+    const size_t count = size_t(n) * k;
+    const auto* packed = record + p * (count / 2);
+    const auto* fp8 = record + Nvfp4Record::packed + p * (count / 16);
+    const auto* pair = record + Nvfp4Record::packed + Nvfp4Record::scales + 8*p;
+    float scales[2];
+    ASSERT_EQ(cudaMemcpy(scales, pair, sizeof(scales), cudaMemcpyDeviceToHost), cudaSuccess);
+    for (float scale : scales) ASSERT_TRUE(std::isfinite(scale) && scale > 0);
+    std::vector<uint8_t> raw(count/16);
+    ASSERT_EQ(cudaMemcpy(raw.data(), fp8, raw.size(), cudaMemcpyDeviceToHost), cudaSuccess);
+    std::vector<float> block(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        __nv_fp8_e4m3 e;
+        e.__x = raw[i];
+        block[i] = static_cast<float>(e);
+    }
+    CudaVector<float> ds(block.size()), y(rows*n);
+    CudaVector<int> flag(1);
+    ds.upload(block);
+    // Input is already FP32. scales[0] belongs to activation quantization.
+    E2m1Gemm op{int(rows), n, k, 1.0f, scales[1], {input, rows*k*sizeof(float)},
+                {packed, count/2}, {ds.d_ptr, block.size()*sizeof(float)},
+                {y.d_ptr, rows*n*sizeof(float)}, {flag.d_ptr, sizeof(int)}};
+    ASSERT_EQ(launch_e2m1_gemm(op, nullptr), cudaSuccess);
+    std::vector<int> status;
+    flag.download(status);
+    ASSERT_EQ(status.at(0), 0);
+    std::vector<float> got;
+    y.download(got);
+    const auto expected = ref.get<std::vector<double>>();
+    ASSERT_EQ(expected.size(), rows*n);
+    for (size_t row = 0; row < rows; ++row) {
+        double err2 = 0, norm2 = 0, peak = 0, worst = 0;
+        for (int j = 0; j < n; ++j) {
+            const size_t i = row*n + j;
+            ASSERT_TRUE(std::isfinite(got[i]));
+            const auto delta = got[i] - expected[i];
+            err2 += delta * delta;
+            norm2 += expected[i] * expected[i];
+            peak = (std::max)(peak, std::abs(expected[i]));
+            worst = (std::max)(worst, std::abs(delta));
+        }
+        ASSERT_GT(norm2, 0);
+        std::cout << "projection=" << p << " row=" << row << " relative_l2=" << std::sqrt(err2/norm2)
+                  << " max_abs=" << worst << "\n";
+        EXPECT_LT(std::sqrt(err2/norm2), 1e-5);
+        EXPECT_LT(worst, 2e-5 * peak + 1e-6);
+    }
+}
+
+TEST(Q4Stage, Layer0) {
+    const auto plan = env_or("BLACKWELL_Q4_STAGE", "");
+    if (plan.empty()) GTEST_SKIP() << "Use check_q4_stage.py";
+    const Probe data = Probe::parse(std::ifstream(plan));
+    std::ifstream file(data.at("path").get<std::string>(), std::ios::binary);
+    ASSERT_TRUE(file);
+    const auto inputs = data.at("x").get<std::vector<float>>();
+    ASSERT_EQ(inputs.size(), 8192u);
+    CudaVector<float> x(inputs.size()), logits(256), scores(8);
+    CudaVector<int> ids(8);
+    x.upload(inputs);
+    std::vector<__nv_bfloat16> gate(256*2048);
+    ASSERT_TRUE(file.seekg(data.at("gate_offset").get<std::streamoff>())
+        .read(reinterpret_cast<char*>(gate.data()), gate.size()*sizeof(__nv_bfloat16)));
+    CudaVector<__nv_bfloat16> gate_device(gate.size());
+    gate_device.upload(gate);
+    launch_bf16_gemv_kernel(gate_device.d_ptr, x.d_ptr, logits.d_ptr, 256, 2048);
+    ASSERT_EQ(blackwell::moe::launch_router_topk(logits, ids, scores, 1, 256, 8), cudaSuccess);
+    std::vector<int> ranks;
+    std::vector<float> weights, actual;
+    ids.download(ranks);
+    scores.download(weights);
+    logits.download(actual);
+    ASSERT_EQ(ranks, data.at("ids").get<std::vector<int>>());
+    for (int j = 0; j < 256; ++j) ASSERT_NEAR(actual[j], data.at("logits").at(j).get<float>(), 2e-5);
+    for (int j = 0; j < 8; ++j) ASSERT_NEAR(weights[j], data.at("scores").at(j).get<float>(), 2e-6);
+
+    using Fields = std::array<uint64_t,4>;
+    const auto offsets = data.at("records").get<std::vector<std::array<Fields,3>>>();
+    ASSERT_EQ(offsets.size(), 256u);
+    auto describe = [&](size_t key) {
+        Nvfp4Record::Source parts{};
+        for (size_t p = 0; p < parts.size(); ++p) {
+            const auto& a = offsets.at(key)[p];
+            parts[p] = {&file, a[0], a[1], a[2], a[3]};
+        }
+        return parts;
+    };
+    {
+        // Simulate the indexed layer-33 split with a real layer-0 gate in a
+        // second stream. Explicitly exercise an 8-mod-16 byte origin.
+        auto parts = describe(ranks[0]);
+        std::vector<uint8_t> original(Nvfp4Record::raw), split(original.size());
+        Nvfp4Record::read(parts, original);
+        std::string gate_bytes(8, 0);
+        const char* bytes = reinterpret_cast<const char*>(original.data());
+        gate_bytes.append(bytes + 524288, 524288);
+        gate_bytes.append(bytes + Nvfp4Record::packed + 65536, 65536);
+        gate_bytes.append(bytes + Nvfp4Record::packed + Nvfp4Record::scales + 8, 8);
+        std::istringstream other(gate_bytes);
+        parts[1] = {&other, 8, 8+524288, 8+524288+65536, 12+524288+65536};
+        Nvfp4Record::read(parts, split);
+        ASSERT_EQ(original, split);
+        parts[1].global += 4;
+        EXPECT_THROW(Nvfp4Record::read(parts, split), std::runtime_error);
+        parts[1].global = parts[1].input;
+        EXPECT_THROW(Nvfp4Record::read(parts, split), std::runtime_error);
+    }
+    size_t reads = 0;
+    blackwell::moe::ExpertCache::Preload source{256, 256, Nvfp4Record::raw, 256*Nvfp4Record::stride,
+        [&](size_t key, std::span<uint8_t> dst) {
+            Nvfp4Record::read(describe(key), dst);
+            ++reads;
+        }};
+    ExclusiveExperts cache(source, 1);
+    file.close(); // no possible reread on miss or cancellation
+    ASSERT_EQ(cache.device_bytes(), Nvfp4Record::stride);
+    ASSERT_EQ(cache.pinned_bytes(), 2*Nvfp4Record::stride);
+    cache.dispatch(0, ranks, weights, [&](int id, float, const uint8_t* record) {
+        ASSERT_TRUE(cache.on_device(0, id));
+        ASSERT_EQ(cache.stats().host_experts, 255u);
+        ASSERT_EQ(cache.stats().device_experts, 1u);
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(record) % 16, 0u);
+        if (id == ranks[0])
+            for (int p = 0; p < 3; ++p)
+                check_projection(record, p, x.d_ptr, data.at("matmul").at(p));
+    });
+    ASSERT_EQ(cache.stats().evictions, 7u);
+    (void)cache.acquire(0, ranks[0]);
+    cache.cancel();
+    ASSERT_EQ(cache.stats().host_experts, 256u);
+    ASSERT_EQ(cache.stats().device_experts, 0u);
+    ASSERT_EQ(cache.stats().writebacks, 9u);
+    const auto* replay = cache.acquire(0, ranks[0]);
+    check_projection(replay, 0, x.d_ptr, data.at("matmul").at(0));
+    cache.release();
+    ASSERT_EQ(cache.stats().bytes_read, 256*Nvfp4Record::raw);
+    ASSERT_EQ(reads, 256u);
+    std::cout << "preload=" << cache.stats().bytes_read << " reads=" << reads
+              << " writebacks=" << cache.stats().writebacks << " evictions=" << cache.stats().evictions
+              << " host=" << cache.stats().host_experts << " gpu=" << cache.stats().device_experts << "\n";
+
+    std::vector<__nv_bfloat16> norm;
+    for (const auto& v : data.at("norm")) norm.push_back(__float2bfloat16(v.get<float>()));
+    ASSERT_EQ(norm.size(), inputs.size());
+    CudaVector<__nv_bfloat16> w(norm.size());
+    w.upload(norm);
+    ASSERT_EQ(launch_norm({x.d_ptr,inputs.size()}, {x.d_ptr,inputs.size()}, {w.d_ptr,norm.size()},
+                          1,8192,1e-6f,false), cudaSuccess);
+    x.download(actual);
+    for (size_t j = 0; j < actual.size(); ++j)
+        ASSERT_NEAR(actual[j], data.at("normalized").at(j).get<float>(), 2e-6f*(1+std::abs(actual[j])));
+}
+
+TEST(Q4Stage, Ple) {
+    const auto plan = env_or("BLACKWELL_Q4_STAGE", "");
+    if (plan.empty()) GTEST_SKIP() << "Use check_q4_stage.py";
+    const Probe data = Probe::parse(std::ifstream(plan));
+    const auto path = data.at("path").get<std::string>();
+    const float scale = data.at("scale").get<float>();
+    std::vector<NgramPart> parts;
+    for (const auto& t : data.at("parts"))
+        parts.push_back({path, t.at(0).get<uint64_t>(), t.at(1).get<uint64_t>(), 128});
+    ASSERT_EQ(parts.size(), 128u);
+    ASSERT_EQ(data.at("rows").size(), 12u);
+    for (const auto& r : data.at("rows")) {
+        const auto row = read_ngram_row(parts, r.at(0).get<size_t>(), r.at(1).get<uint64_t>());
+        ASSERT_EQ(row, r.at(2).get<std::vector<uint8_t>>());
+        for (size_t i = 0; i < row.size(); ++i) {
+            __nv_fp8_e4m3 fp;
+            fp.__x = row[i];
+            ASSERT_EQ(static_cast<float>(fp)*scale, r.at(3).at(i).get<float>());
+        }
+    }
+    EXPECT_THROW(read_ngram_row(parts, 128, 0), std::out_of_range);
+    EXPECT_THROW(read_ngram_row(parts, 127, 1250028), std::out_of_range);
+}
+} // namespace
+#endif

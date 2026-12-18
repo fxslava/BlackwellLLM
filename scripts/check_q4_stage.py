@@ -1,0 +1,180 @@
+"""Offline layer-0 and PLE checks using only finalized Stage 1 files."""
+import argparse
+import hashlib
+import json
+import mmap
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+
+import ml_dtypes
+import numpy as np
+
+from check_q4 import decode
+from q4_layout import INDEX, PINS, REV, digest, require, selections, validate_header, verified
+
+GOLDEN = Path(__file__).resolve().parents[1]
+L0 = "model.language_model.layers.0."
+PLE = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+SHARDS = {"Layer0": "model-00002-of-00004.safetensors", "Ple": "model-00001-of-00004.safetensors"}
+
+
+def checkpoint(mode, rehash):
+    state = json.loads((GOLDEN / "artifacts/qwen4-nvfp4-manifest.json").read_bytes())
+    require(state["model_rev"] == REV and state["stage1_allowlist"] == list(SHARDS.values()),
+            "Unexpected revision or allowlist")
+    root = Path(state["model_dir"])
+    require(root.resolve() == Path("F:/AI/models/Qwen4-35B-A3B-NVFP4").resolve(), "Unexpected root")
+    def metadata(name):
+        row = state["files"][name]
+        sha = PINS["files"][name]["sha256"] if name in PINS["files"] else row["sha256"]
+        return json.loads(verified(root / name, row["bytes"], sha))
+    index = metadata(INDEX)["weight_map"]
+    cfg = metadata("config.json")["text_config"]
+    require(cfg["num_experts"] == 256 and cfg["num_experts_per_tok"] == 8 and
+            cfg["hidden_size"] == 2048 and cfg["hc_count"] == 4, "Unexpected decoder")
+    quant = metadata("hf_quant_config.json")["quantization"]["quantized_layers"]
+    require(quant[L0 + "mlp.experts"] == {"quant_algo": "NVFP4", "group_size": 16}
+            and quant[PLE[:-1]]["quant_algo"] == "FP8", "Incorrect quantization")
+    name = SHARDS[mode]
+    pin = PINS["files"][name]
+    path = root / name
+    require(state["files"].get(name, {}).get("sha256") == pin["etag"] and
+            path.stat().st_size == pin["bytes"], f"Missing or incomplete verified shard: {name}")
+    with path.open("rb") as f:
+        if rehash:
+            require(hashlib.file_digest(f, "sha256").hexdigest() == pin["etag"], "Shard digest")
+            f.seek(0)
+        raw = f.read(pin["read"])
+    require(digest(raw) == pin["sha256"], "Unexpected header")
+    origin, h = validate_header(name, raw, pin["bytes"], index)
+    require(set(h) == {key for key, file in index.items() if file == name}, "Missing indexed keys")
+    return index, path, origin, h
+
+
+def read_at(f, start, size):
+    require(0 < size <= 64 << 20, "Excessive read")
+    f.seek(start)
+    data = f.read(size)
+    require(len(data) == size, "Short read")
+    return data
+
+
+def layer0(index, path, origin, h):
+    runs = list(selections(index, {path.name: (origin, h)}, [(0, i) for i in range(256)]))
+    require(len(runs) == 768 and sum(k.startswith(L0) for k in h) == 3094, "Layer coverage")
+    records = []
+    for expert in range(256):
+        projections = []
+        for proj, n, k in (("down", 2048, 512), ("gate", 512, 2048), ("up", 512, 2048)):
+            offsets = []
+            for field, dtype, shape in (("weight", "U8", [n, k // 2]),
+                                        ("weight_scale", "F8_E4M3", [n, k // 16]),
+                                        ("input_scale", "F32", []), ("weight_scale_2", "F32", [])):
+                key = f"{L0}mlp.experts.{expert}.{proj}_proj.{field}"
+                require((h[key]["dtype"], h[key]["shape"]) == (dtype, shape), key)
+                offsets.append(origin + h[key]["data_offsets"][0])
+            projections.append(offsets)
+        records.append(projections)
+    plan = {"path": str(path), "records": records}
+    with path.open("rb") as f:
+        def bf16(key):
+            t = h[key]
+            require(t["dtype"] == "BF16", key)
+            a, b = t["data_offsets"]
+            data = read_at(f, origin + a, b - a)
+            values = np.frombuffer(data, ml_dtypes.bfloat16).astype("f").reshape(t["shape"])
+            require(np.isfinite(values).all() and values.any(), key)
+            return values
+        # Every non-routed layer-0 tensor, plus the first full-attention indexer.
+        for key in h:
+            if key.startswith(L0) and ".mlp.experts." not in key:
+                bf16(key)
+        for key, shape in [("index_qk_proj", (640, 2048)), ("k_layernorm", (128,)),
+                           ("q_layernorm", (128,))]:
+            require(bf16("model.language_model.layers.3.self_attn.indexer." + key + ".weight").shape
+                    == shape, "Indexer mismatch")
+        for side in ("attn", "mlp"):
+            for key, shape in [("block_inject_weight", [4, 8192]), ("hc_norm", [8192]),
+                               ("input_mix_weight_down", [256, 8192]), ("input_mix_weight_up", [8192, 256])]:
+                require(h[f"{L0}{side}_hyper_connection.{key}.weight"]["shape"] == shape, "HC mismatch")
+        rng = np.random.default_rng(411)
+        x = rng.uniform(-1, 1, 8192).astype("<f4")
+        gate = bf16(L0 + "mlp.gate.weight")
+        plan["gate_offset"] = origin + h[L0 + "mlp.gate.weight"]["data_offsets"][0]
+        logits = gate.astype("d") @ x[:2048].astype("d")
+        ranks = np.argsort(-logits, kind="stable")[:8]
+        probs = np.exp(logits[ranks] - logits[ranks[0]])
+        norm = bf16(L0 + "attn_hyper_connection.hc_norm.weight")
+        # Explicit zero offset smoke. This does not infer a trained HC equation.
+        normalized = x.astype("d") * norm / np.sqrt(np.mean(x.astype("d")**2) + 1e-6)
+        plan.update(x=x.tolist(), norm=norm.tolist(), normalized=normalized.tolist(),
+                    logits=logits.astype("f").tolist(), ids=ranks.tolist(), scores=(probs/probs.sum()).tolist())
+        # Compare actual routed expert selected by the real router. The CPU
+        # oracle sees raw file bytes, independent of cache packing and CUDA.
+        first = 3 * int(ranks[0])
+        blobs = {Path(tag).stem.split("-")[-1]: read_at(f, offset, length)
+                 for tag, _, offset, length in runs[first:first+3]}
+        plan["matmul"] = []
+        for k, data in zip((512, 2048, 2048), decode(blobs)):
+            w = np.frombuffer(data, "<f4").reshape(-1, k)
+            y = x[:3*k].reshape(3, k).astype("d") @ w.astype("d").T
+            plan["matmul"].append(y.flatten().tolist())
+    print("Layer 0 router IDs", plan["ids"], "and 256 complete records")
+    return plan
+
+
+def ple(index, path, origin, h):
+    scale = h[PLE + "weight_scale"]
+    require((scale["dtype"], scale["shape"]) == ("F32", [1]), "PLE scale")
+    plan = {"path": str(path), "parts": [], "rows": []}
+    with path.open("rb") as f:
+        value = float(np.frombuffer(read_at(f, origin + scale["data_offsets"][0], 4), "<f4")[0])
+        require(np.isfinite(value) and value > 0, "Invalid PLE scale")
+        plan["scale"] = value
+        for part in range(128):
+            t = h[PLE + f"shard_{part}.weight"]
+            require((t["dtype"], t["shape"]) == ("F8_E4M3", [1250028, 128]), "PLE part")
+            lo, hi = t["data_offsets"]
+            plan["parts"].append([origin + lo, hi - lo])
+            if part not in (0, 1, 63, 127):
+                continue
+            for row in (0, 625014, 1250027):
+                pos = origin + lo + row * 128
+                delta = pos % mmap.ALLOCATIONGRANULARITY
+                with mmap.mmap(f.fileno(), delta + 128, access=mmap.ACCESS_READ, offset=pos-delta) as view:
+                    raw = view[delta:delta+128]
+                decoded = np.frombuffer(raw, ml_dtypes.float8_e4m3fn).astype("f") * np.float32(value)
+                require(np.isfinite(decoded).all(), "Nonfinite PLE value")
+                plan["rows"].append([part, row, list(raw), decoded.tolist()])
+    print("PLE 128 parts, 12 mapped rows, global scale", value)
+    return plan
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", choices=["Layer0", "Ple", "Both"], default="Both")
+    parser.add_argument("--exe", required=True, type=Path)
+    parser.add_argument("--rehash", action="store_true", help="Stream the finalized shard SHA-256 again")
+    args = parser.parse_args()
+    base = GOLDEN / "dumps/qwen4/stage"
+    base.mkdir(exist_ok=True, parents=True)
+    for mode in SHARDS if args.stage == "Both" else [args.stage]:
+        plan = (layer0 if mode == "Layer0" else ple)(*checkpoint(mode, args.rehash))
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            data = Path(tmp) / "probe.json"
+            xml = Path(tmp) / "results.xml"
+            data.write_text(json.dumps(plan, allow_nan=False))
+            require(data.stat().st_size < 2 << 20, "Probe too large")
+            env = dict(os.environ, BLACKWELL_Q4_STAGE=str(data))
+            subprocess.run([args.exe, "--gtest_filter=Q4Stage." + mode, f"--gtest_output=xml:{xml}"],
+                           env=env, check=True, timeout=120)
+            cases = list(ET.parse(xml).iter("testcase"))
+            require(len(cases) == 1 and cases[0].get("result") == "completed" and
+                    cases[0].get("name") == mode, "Missing or skipped staged case")
+
+
+if __name__ == "__main__":
+    main()
