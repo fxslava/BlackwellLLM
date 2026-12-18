@@ -1,13 +1,42 @@
-# Session B handoff | DeepSeek V2 Lite FP8 and exclusive experts
+# Session B handoff | DeepSeek V2 Lite FP8, exclusive experts and MLA
 
-Two waves complete in `D:\Projects\BlackwellLLM-DSV2` on `codex/dsv2-exclusive-offload`, based on `88f1291`. See [the original Wave 2 handoff](orchestrator-handoff-wave2.md) for the Qwen reference and offline CMake preset. Use this worktree for commands. Keep Session A, the original E8 and Golden worktrees, migration plan and Wave 3 review isolated. No model writes or downloads.
+Worktree `D:\Projects\BlackwellLLM-DSV2` on `codex/dsv2-exclusive-offload`. B1–B2 branched from `88f1291`. The MLA bring-up started at `9ed19dc` and the implementation is `c26da80`. Keep Session A, the original E8 and Golden migration work isolated. Use the existing offline Release cache in this worktree. Model files are read-only.
+
+**Current scope.** An internal single-sequence decoder now computes logits through all 27 layers with a compressed 128-position cache. The existing smoke verifies four forced inputs. CLI and COM MoE generation remain guarded. No sampled or greedy answers were generated. No long-context, throughput or multi-sequence claim follows from this result.
+
+## MLA and YaRN acceptance
+
+The test guardian specified the contract before the three prototypes. Each received a short review before CMake registration. No autotuning, benchmark variants or hand-written PTX were used.
+
+* **MLA.** `src/core/dsv2_mla.cpp` stores only the normalized 512-wide latent and shared rotated 64-wide K per layer and token. At capacity 128 the persistent cache is 7,962,624 bytes. A transient 4096-wide KV-B workspace expands the valid prefix for one layer on each call. There is no persistent expanded K/V. The test arena allocates zero generic KV positions. This simple approach repeats KV-B work on decode.
+* **Warp review.** Eight warps partition causal keys per query/head. A lane handles four plain and two rotary channels. Shuffle reductions, max-subtracted softmax and shared planar partial sums keep FP32 through attention. Review replaced stride-four output stores with a contiguous float4 per lane. YaRN uses 17 warps per token, paired reads and a uniform barrier before in-place split stores. Two 256-thread blocks perform contiguous float4 residual adds per hidden row. The dense layer uses FP32 SwiGLU, warp GEMV and FP32 RMSNorm output with the existing double sum of squares. No BF16 activation latch or TF32 path. Release ptxas reported 39/32/14 registers for attention/rotation/residual, 4608/256/0 shared bytes, zero spills and a 40-byte stack frame for rotation.
+* **YaRN.** The 32 pair frequencies use correction endpoints 10 and 23. The Lite amplitude ratio is 1. Multiply the combined 192-channel score by 0.11472138679 once. A first run missed the 2e-6 rotation tolerance by reaching 1.65e-5 error at position 125 under fast math. The final kernel keeps the FP32 phase and uses double sincos for range reduction and evaluation once per shared pair, then returns to FP32. The original tolerance passed.
+* **Lifecycle.** `src/core/dsv2_decoder.cpp` validates the Lite layout, exclusive owners, resident arena, contiguous cursors, IDs and bounds. An exception after a partial advance requires reset. Reset drains the cache, returns GPU owners to RAM and invalidates per-layer KV cursors. The accepted prefix is overwritten before reads. The logits buffer doubles as dense and projection scratch. Planning includes 75,016,192 decoder bytes, 2,774,100,312 bytes overall with the smoke's 64 MiB allowance, below 9 GiB with at least 1,536 MiB free required.
+* **Unit gate.** Eight synthetic tests cover latent-only normalization with BF16 coefficients, per-head K/V unpacking, causal attention vs independent FP64 including 33 rows starting at 95, future NaNs, equal and ±1000 logits, reset and single/chunk replay. YaRN checks all frequencies, unequal mscales, identity, preserved Q prefixes, split Q/K rotation at positions including 0, 1, 127 and 4095–4097, overflow and rejection before mutation. The larger positions test rotation in isolation. All five GPU tests passed memcheck, synccheck and racecheck with zero reported errors or hazards.
+* **Real smoke.** `MoeCheckpointSmoke.Dsv2Exclusive` retains its FFN-only default when an index is supplied. Add `BLACKWELL_DSV2_DECODER=1` for the decoder. A layer-1 exception tests the reset gate. Inputs [100000, 5726, 25, 37727] then run as 4, 3+1 and 1+1+1+1. All 409,600 logits matched exactly across schedules. Argmax IDs were [100000, 1193, 304, 11]. The run took 13,291 ms with 8,444 MiB sampled free, 1,775 cumulative writebacks, 1,663 host owners, one GPU owner and no additional expert reads after preload.
+* **External Golden parity.** The standalone local `D:\Projects\BlackwellLLM-Golden\scripts\check_dsv2_mla.py` runs the smoke and checks every hidden row and final logit row with independent offline CPU PyTorch FP32 using expanded causal K/V and dequantized E4M3 weights. It creates a fresh temporary directory under Golden's `dumps` for device traces and removes it on exit. Keep generated references, PyTorch code, full-layer dumps, long sweeps and golden answers outside this repository. Require exact ranked expert IDs and argmax, relative L2 below 1e-3 and max absolute error below 2e-3 times reference peak plus 1e-6 per row. All 624 ranked IDs and all four argmaxes matched.
+
+| Stage | Maximum row relative L2 | Maximum absolute error |
+| --- | ---: | ---: |
+| Layer 0 | 5.46e-7 | 3.58e-7 |
+| Layer 1 | 6.22e-7 | 5.96e-7 |
+| Layer 26 | 1.48e-6 | 1.04e-3 |
+| Logits | 1.28e-6 | 4.77e-5 |
+
+**Regression gate.** Release built for validation, integration and CLI. Validation passed 272/272 in 42,611 ms. Qwen3.5 hybrid, Qwen3.6 exclusive prefixes and chat templates passed 15/15 in 72,231 ms. Legacy disk prefixes separately passed 4/4. The default DeepSeek case skipped without the index. Explicit decoder selection without the index failed as required. CLI detected the template and its COM engine creation returned 0x80004005 before READY with exit 1. Logs are in `out/mla-*.log` and `D:/Projects/BlackwellLLM-Golden/out/dsv2-mla.log`. The external checker is a local file in the separate Golden workspace, outside the engine commit.
+
+## Follow-up boundaries
+
+**Chat.** After explicit authorization and validation of a public generation path, extend the same smoke with a second explicit chat opt-in. Use the native tokenizer to render history and the generation cue, greedy selection with a short fixed cap and EOS 100001, UTF-8 decode and re-encode, reset replay and a KV append. Fail a requested run if the guard or required checkpoint prevents execution. Do not silently skip. No active chat flag or generation bypass is implemented.
+
+**DSV4.** Use a separate future adapter and follow-up branch on the validated lifecycle and test contract. No branch or snapshot was created. Local `DeepSeek-V4-Flash/config.json` declares 43 layers, 64 heads of width 512, one KV head, query and output low-rank projections, sliding window 128, per-layer compression ratios, index selection, FP4 experts and sqrtsoftplus routing. These differ from Lite's 576-float cache, attention, tensorwise E4M3 and softmax. Reuse ownership, append/reset, budget and test principles. Verify V4 tensors and numerical semantics separately before enabling it. Only the V4 config was inspected.
+
+## Earlier Session B baseline
 
 | Wave | Commit | Result |
 | --- | --- | --- |
 | B1 | `34f2598` | Exclusive RAM cache, BF16 and split FP8 range validation, prefix opt-in and one-slot stress |
 | B2 | `3b71697` | Strict DSV2 adapter, FP32 routed FFNs, native template, two-slot reset and real smoke |
-
-**Scope.** The complete checkpoint fits this machine for short-context decoder development. Every FFN from layer 1 through 26 ran on a fixed probe. The GPU does not yet execute DSV2 MLA, YaRN, dense layer 0, the full residual chain, final logits or generation. CLI and COM generation stay guarded. Qwen3.6 parity covers the available prefixes only. No Qwen4 artifact was verified.
 
 ## Local inventory
 
@@ -32,13 +61,11 @@ The selected directory is `F:\AI\models\DeepSeek-V2-Lite-Chat-FP8`. Ignore the s
 
 Consumers use the default compute stream and release one outstanding view before acquiring again. Last-use events order eviction. Exclusive misses synchronize the transfer stream before publishing ownership. If upload fails after download, clear can recover the victim from staging after draining. A clear cancels outstanding views, returns GPU owners to RAM and keeps lifetime counters. Reconstruct the cache if CUDA cannot drain. Transfers are serialized for correctness. Do not retain pointers after release or reset. Multi-sequence concurrency, injected CUDA failures, throughput optimization and true peak memory remain unverified. OS filesystem caching is outside these pools.
 
-## Next decoder work
+## Decoder mapping used in this implementation
 
-1. Validate MLA against a local offline FP32 reference. Map `self_attn.q_proj.weight` [3072,2048] directly to 16 heads of 192. Split off the final 64 rotary channels. `kv_a_proj_with_mqa` [576,2048] emits a 512 latent and 64 shared rotary K channels. Normalize only the latent with `kv_a_layernorm`, then use `kv_b_proj` [4096,512] to emit 16 pairs of 128 non-rotary K and 128 V. Project concatenated values with `o_proj` [2048,2048].
-2. Follow local `modeling_deepseek.py` for the even/odd rearrangement before rotate-half on the rotary suffix and YaRN frequencies. Theta 10000, factor 40, original context 4096, beta fast/slow 32/1, mscale and mscale_all_dim both 0.707. The attention multiplier is `(1 + 0.1 * 0.707 * log(40))^2 / sqrt(192)`. Start with explicit FP32 K/V and causal prefill/decode at 128 tokens. Replan memory before increasing context. Config lists 163840 and tokenizer metadata lists 16384.
-3. Compare layer 0, a first sparse layer and the full stack against independent references. Exercise replay and reset, then final norm and LM head. Keep generation guarded until separately authorized and validated. Preserve Qwen's normalized top-k, sigmoid shared gate and fused BF16 layout. Add future layouts only from verified metadata.
-
-## Verification
+1. Map `self_attn.q_proj.weight` [3072,2048] directly to 16 heads of 192. Split off the final 64 rotary channels. `kv_a_proj_with_mqa` [576,2048] emits a 512 latent and 64 shared rotary K channels. Normalize only the latent with `kv_a_layernorm`, then use `kv_b_proj` [4096,512] to emit 16 pairs of 128 non-rotary K and 128 V. Project concatenated values with `o_proj` [2048,2048].
+2. Follow local `modeling_deepseek.py` for the even/odd rearrangement before rotate-half on the rotary suffix and YaRN frequencies. Theta 10000, factor 40, original context 4096, beta fast/slow 32/1, mscale and mscale_all_dim both 0.707. The attention multiplier is `(1 + 0.1 * 0.707 * log(40))^2 / sqrt(192)`. Use expanded FP32 K/V in scratch for causal prefill/decode at up to 128 tokens. Replan memory before increasing context. Config lists 163840 and tokenizer metadata lists 16384.
+## B1–B2 verification
 
 The Release targets built. The focused Compute Sanitizer memcheck passed 7/7 GPU storage and FFN tests with zero reported errors. This includes a 97-acquisition one-slot test that truncates its synthetic checkpoint after preload, cancels and cold-resets midway and checks bytes, a two-slot LRU test, and a scalar reference for E4M3 gate/up/down scales and shared output.
 
@@ -49,7 +76,7 @@ The Release targets built. The focused Compute Sanitizer memcheck passed 7/7 GPU
 
 ## Reproduce locally
 
-The Release cache uses the handoff's disconnected preset, local dependency sources as read-only inputs, CUDA 13.2 and SM 120. Run GPU checks serially. The two optional Qwen dump directories are existing ignored reference data read from the MoE tree. No reference regeneration is needed.
+The Release cache uses the [Wave 2 handoff](orchestrator-handoff-wave2.md) disconnected preset, local dependency sources as read-only inputs, CUDA 13.2 and SM 120. Run GPU checks serially. The two optional Qwen dump directories come from the separate Golden workspace. No reference regeneration is needed.
 
 ```powershell
 Set-Location 'D:\Projects\BlackwellLLM-DSV2'
@@ -64,9 +91,15 @@ $t = 'out/build/x64-Release/tests/Release/integration_tests.exe'
 compute-sanitizer --tool memcheck --error-exitcode 50 $v '--gtest_filter=MoeStorage.*:MoeFfn.*'
 & $v
 $env:BLACKWELL_DSV2_INDEX = 'F:/AI/models/DeepSeek-V2-Lite-Chat-FP8/model.safetensors.index.json'
+$env:BLACKWELL_DSV2_DECODER = '1'
 & $t '--gtest_filter=MoeCheckpointSmoke.Dsv2Exclusive'
-$env:BLACKWELL_MOE_DUMPS_4 = 'D:/Projects/BlackwellLLM-MoE/dumps/qwen36_moe_4'
-$env:BLACKWELL_MOE_DUMPS_8 = 'D:/Projects/BlackwellLLM-MoE/dumps/qwen36_moe_8'
+foreach ($tool in 'memcheck','synccheck','racecheck') {
+    compute-sanitizer --tool $tool --error-exitcode 50 $v '--gtest_filter=Dsv2Mla.*:Dsv2Yarn.*'
+}
+# Optional independent parity runs the same smoke again.
+python -B D:/Projects/BlackwellLLM-Golden/scripts/check_dsv2_mla.py --model-dir F:/AI/models/DeepSeek-V2-Lite-Chat-FP8 --exe $t
+$env:BLACKWELL_MOE_DUMPS_4 = 'D:/Projects/BlackwellLLM-Golden/dumps/qwen36_moe_4'
+$env:BLACKWELL_MOE_DUMPS_8 = 'D:/Projects/BlackwellLLM-Golden/dumps/qwen36_moe_8'
 $env:BLACKWELL_QWEN35_DUMPS_DIR = (Resolve-Path tests/integration/golden_dumps/qwen3.5_hybrid).Path
 $env:BLACKWELL_MOE_EXCLUSIVE = '1'
 & $t '--gtest_filter=*QwenMoePrefix*:Qwen35Hybrid.*:*QwenHybridChat*'
@@ -75,4 +108,4 @@ $env:BLACKWELL_MOE_EXCLUSIVE = '0'
 '' | & out/build/x64-Release/src/apps/Release/blackwell_llm.exe --model F:/AI/models/DeepSeek-V2-Lite-Chat-FP8 --ctx 128 --serve
 ```
 
-The last command expects exit 1 with the explicit MoE generation refusal before READY. The DeepSeek case skips without its opt-in variable. The two Qwen depths skip independently without dumps. All new fixture tests are MoE-specific. The real smoke is inside the existing hybrid integration harness.
+The last command expects exit 1 with the explicit MoE generation refusal before READY. The DeepSeek case skips by default. An explicit decoder request without an index fails. The two Qwen depths skip independently without dumps. New fixture coverage in the decoder wave is limited to MLA and YaRN. The real smoke is inside the existing hybrid integration harness.
