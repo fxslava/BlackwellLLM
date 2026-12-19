@@ -82,3 +82,15 @@ Captured-input localization never qualifies as uninterrupted parity.
 Retain existing long-context selection probes. Four rows alone cannot
 verify ranking between multiple complete groups. Never infer upstream
 serving precision or public readiness from a hardware-order match.
+
+### Portable follow-up
+
+Preserve the frozen inputs, reference, exact choices, finite checks, per-row
+bounds and all 1812 comparisons. Run the unchanged default q4_decoder.py
+against out/q4-portable, produced by BLACKWELL_Q4_NUMPY=1 in Q4Stage.Decoder.
+Run --ordered separately against out/q4-decoder from the default session.
+Never mix captures across policy, model or input. Preserve the earlier
+cross-policy failure for diagnosis. Recheck reset, split, cancellation,
+retry and complete top-eight order. Test PortablePanelAndWideAccumulatorRounding
+in the existing Q4CudaGemm host, including rejection beyond the four-token
+context. A portable pass applies to the tested arithmetic policy only.

@@ -1,6 +1,63 @@
 # Session Q4 · private operator drafts
 
-## Current checkpoint · PLE residency and ordered full-model replay
+## Current checkpoint · independent NumPy verification
+
+Continuation from Engine fb76652 and Golden 701d1be on codex/qwen-moe.
+Implementation pair b3c2ed8f0c76ccbce63e92a088b8120b756f4b58 /
+620b63a621020f2c8e5322d359272799a0bb12f0, model
+00b1f612ea8c24739c2fc38d010d92ce54349e22.
+Use Golden README, [arithmetic design](../testing/qwen4-fusion.md)
+and [verification matrix](../testing/qwen4-test-matrix.md).
+The earlier portable NO-GO is superseded **only for the new private
+NumPy arithmetic policy**. Hardware-order and portable captures are
+different numerical trajectories. Their cross-comparison still fails.
+
+### Evidence and scope
+
+- NumPy policy GO for the four-row fixture [9707,11,1879,0] on this
+  Windows x64 RTX 5070 host. Python 3.11.9, NumPy 2.4.4, OpenBLAS
+  0.3.31.188.0 SkylakeX with OPENBLAS_NUM_THREADS=4. Explicitly select
+  BLACKWELL_Q4_NUMPY=1 for Q4Stage.Decoder. Separate output out/q4-portable.
+  The original Q4Stage.Decoder hardware policy defaults to out/q4-decoder.
+  Reject portable row five before staging. No public generation or timing
+  mode is enabled by the new selector.
+- Golden out/q4-np-final.log and q4-np-compare.log. Fresh checkpoint
+  rehash and uninterrupted default CPU reference from the original Python
+  scripts. q4_decoder.py SHA-256
+  f8418fe7bb46940c1e72db3913991fdb1f7d08f0d5392f97259b6aa695b8d437.
+  All 1812 comparisons across 40 layers and final mixer/head have zero
+  max absolute and relative L2 error, exact choices and top-eight order.
+  Independent byte comparison against a separate CPU dump also passed.
+  All four 248320-logit vectors match. First token top eight
+  13,6,3296,17,14,321,16,15. Forced decode after three tokens gives
+  38789,3336,5659,724,20147,89383,174545,85046. Split 1+2+1, reset,
+  cancellation after layer 39, position rollback and retry passed.
+- The previous failure at L7/t1 shared, FP4 transition at L11/t1 and
+  L12/t0 routed all now match exactly. Synthetic probes established
+  different dot reduction orders for narrow and wide CPU projections.
+  Matching those orders, separate operations, host scalar softplus,
+  FP32 elementary functions and FP64 expert accumulation prevents small
+  pre-quantization errors from changing later discrete choices.
+  No captured values enter the decoder. No thresholds, oracle code,
+  input IDs or comparison sites changed.
+- Hardware-order regression GO by byte-exact replay against the
+  previously verified captures (BLACKWELL_Q4_REPLAY_ONLY=1, NumPy
+  selector off). See Golden out/q4-np-ordered-replay.log. This is
+  evidence for the existing --ordered result. The ordered oracle was not rerun.
+- Engine out/q4-np-*.log. Default 29 CPU, 14 CUDA, draft 40 CPU,
+  29 CUDA. Both integration suites 13/13. Synthetic memcheck 19 and
+  synccheck 16 with zero errors. Default drafts OFF, Golden path empty.
+  Review covered the new internal policy, preserved FP32 FMA, scratch,
+  four-row checks, regression test and separate Golden capture paths.
+  The independent reviewer also verified the unchanged Golden scripts
+  tree, all 1812 comparisons, replay and suite logs and approved this scope.
+
+No claim for different BLAS builds, longer contexts, native serving or
+portable and hardware-order equality. Public generation remains NO-GO.
+No performance or optimization work in this continuation. No push.
+The unrelated untracked Golden DSV2 script remains untouched.
+
+## Historical checkpoint · PLE residency and ordered full-model replay
 
 Three waves complete. Start pair 01ffbca / eefb267 confirmed on
 codex/qwen-moe. Both repositories are local. Protected worktrees, shared

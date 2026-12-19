@@ -328,3 +328,34 @@ and 8 GiB OS margin. Count PLE backing once including tags. Before loading,
 require the sum to fit available physical and commit headroom, with a
 64 GiB plan cap. Full RAM thus needs about 46.04 GiB available. Recheck
 before each large host reservation. Explicit modes never fall back.
+
+## Portable arithmetic verification policy
+
+The internal session fixes its arithmetic policy at construction. The default
+keeps the existing hardware order. Golden's BLACKWELL_Q4_NUMPY=1 selects
+a four-position verification mode. Both share token history, state transactions,
+PLE reader, real indexer, top-eight selection, exclusive cache, ModelOpt
+activation quantizer, FP4 decoding and decoder graph. No input comes from
+an oracle or a reference trace. The portable mode changes arithmetic in the
+engine. It cannot consume row five or run the timing baseline.
+
+The NumPy CPU gate projects four rows together. Using the four-row arithmetic
+for each independent row preserves split execution. Synthetic probes identified
+448-column FP32 FMA panels with balanced last panels on the pinned SkylakeX
+OpenBLAS build. The narrow projections reduce 16 partials, the shared scalar
+gate eight. RMS and softmax use pairwise sums with eight accumulators per
+128-element leaf. Normalize by division after FP32 square root. Preserve
+rounding between separate array operations, especially HC joins, GDN state
+updates and residual paths. The 32 logaddexp values per linear layer use
+scalar host libm. Expert projection operands round to FP32 before widening
+for FP64 accumulation, then round the output once. This policy adds explicit
+host transfers in the linear branch. No throughput inference is intended.
+
+The SIMD polynomial constants follow NumPy's
+[exponential data](https://github.com/numpy/numpy/blob/main/numpy/_core/src/umath/npy_simd_data.h)
+and [trigonometric functions](https://github.com/numpy/numpy/blob/main/numpy/_core/src/umath/loops_trigonometric.dispatch.cpp).
+See [NumPy license](../../src/kernels/NUMPY-LICENSE.txt).
+The pinned numerical gate is authoritative for compatibility. A different
+CPU, math library, BLAS build or tile may change the result. Tiny differences
+at activation midpoints can alter subsequent discrete routes, even when
+both floating-point calculations pass independent local operator tests.

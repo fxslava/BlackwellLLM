@@ -82,3 +82,8 @@ Keep synthetic inputs weight-free. State is single-owner, non-reentrant,
 and requires explicit transfer completion before layer 1. Never publish
 an aborted chunk by changing the position alone. Use Golden for all
 real decoder captures, replay, independent arithmetic and Nsight timings.
+
+For b3c2ed8 add Q4CudaGemm.PortablePanelAndWideAccumulatorRounding
+through the existing wildcard. Expect 40 CPU, 29 CUDA, memcheck 19 and
+synccheck 16. The opt-in portable mode has a four-position bound. Keep
+the default hardware-order trace and independent NumPy replay distinct.

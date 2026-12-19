@@ -82,8 +82,10 @@ Follow the external README section Session Q4 full decoder verification
 for explicit, authorized offline runs. Use Q4Stage.Decoder only from Golden
 with the draft build. Run Integrity first. Require fresh captures before
 comparing, switching modes for replay or timing. Preserve the portable and
-ordered results separately. The portable mismatch starting at layer 7 is
-open. Ordered FP32 is specific to the tested CUDA arithmetic schedule.
+ordered results separately. Use BLACKWELL_Q4_NUMPY=1
+to produce out/q4-portable for the unchanged NumPy oracle. Leave it unset
+for out/q4-decoder and --ordered. The cross-policy mismatch beginning at
+layer 7 is retained. Neither mode certifies other numerical schedules.
 Never replace a reference with captured layer inputs for acceptance.
 The decoder CPM switch expects eight ranges (first and three repeats for
 both prefill and forced decode). Preserve independent cold-cache labels,
