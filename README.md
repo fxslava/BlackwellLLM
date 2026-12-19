@@ -377,3 +377,10 @@ at 1024 slots matched all 21440 hit and victim decisions, with 7991,
 The full 67-step capture compares to synchronous ordered execution.
 The independently verified arithmetic gate covers four rows. Compare
 only within a policy. Never use future-aware eviction for live inference.
+
+## Session Hybrid-MoE
+
+See [held-out decoder verification and results](HYBRID.md), the
+[GPU-only control](HYBRID_BASELINE.md) and [independent component replay](HYBRID_REFERENCE.md).
+The hybrid modes exist only in the private draft build. Keep the synchronous
+control capture separate from connected trial files.

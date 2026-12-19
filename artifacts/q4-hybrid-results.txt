@@ -1,0 +1,130 @@
+held-dynamic.log
+mode=dynamic limit=8 teams=4 workers=1
+init_ms=14503.2 free_device=3940548608 pinned=28517088
+compared=24380 changed=0 failed=0 routes_changed=0 worst_rel=0 worst_abs=0
+[  PASSED  ] 1 test.
+held-dynamic3.log
+mode=dynamic limit=8 teams=3 workers=1
+init_ms=14477.5 free_device=3940548608 pinned=28517088
+compared=24380 changed=0 failed=0 routes_changed=0 worst_rel=0 worst_abs=0
+[  PASSED  ] 1 test.
+held-first.log
+mode=first limit=8 teams=4 workers=1
+init_ms=14541.4 free_device=3940548608 pinned=28517088
+compared=24380 changed=0 failed=0 routes_changed=0 worst_rel=0 worst_abs=0
+[  PASSED  ] 1 test.
+held-fixed.log
+mode=fixed limit=4 teams=4 workers=1
+init_ms=14472.9 free_device=3940548608 pinned=28517088
+compared=24380 changed=0 failed=0 routes_changed=0 worst_rel=0 worst_abs=0
+[  PASSED  ] 1 test.
+held-gpu.log
+mode=gpu limit=8 teams=4 workers=1
+init_ms=14525.7 free_device=3940548608 pinned=28443360
+compared=24380 changed=0 failed=0 routes_changed=0 worst_rel=0 worst_abs=0
+[  PASSED  ] 1 test.
+
+connected-dynamic-3 P50/P95, ms per token, us per layer
+repeat [(52.681, 55.681), (52.606, 56.653), (53.05, 57.455)]
+seq [(51.938, 54.908), (52.771, 57.766), (52.871, 57.735)]
+first (55.858, 59.613) decode 135 (52.716, 56.768) tok/s 18.884
+decode totals {'cpu': 31707, 'hits': 6084, 'misses': 5409, 'upload': 9571247136, 'download': 0}
+peak WS/commit, min free 18446397440 26307592192 3938451456
+host intervals {'host_us': (1259.25, 1520.5), 'lookup': (6.0, 7.4), 'assignment': (5.3, 6.4), 'input_wait': (0.5, 0.8), 'dispatch': (4.6, 5.6), 'gpu_issue': (379.0, 745.9), 'cpu_wait': (260.2, 566.0), 'return_issue': (6.2, 7.2), 'status': (29.3, 39.7), 'cpu_span': (631.4, 795.1), 'cpu_work': (1634.75, 1969.5), 'prepare': (41.9, 51.1)}
+cpu counts Counter({'6': 4821, '5': 480, '4': 87, '3': 9, '2': 3}) mixed 5400 observed cpu/gpu stalls 3161 7
+worker wall occupancy % 41.56
+connected-dynamic-4 P50/P95, ms per token, us per layer
+repeat [(49.726, 52.622), (50.057, 51.471), (49.795, 51.171)]
+seq [(49.6, 51.497), (49.738, 51.387), (50.347, 52.679)]
+first (51.975, 52.336) decode 135 (49.892, 51.85) tok/s 19.999
+decode totals {'cpu': 37104, 'hits': 3237, 'misses': 2859, 'upload': 5059011936, 'download': 0}
+peak WS/commit, min free 18447405056 26294980608 3938451456
+host intervals {'host_us': (1182.85, 1421.5), 'lookup': (6.0, 7.3), 'assignment': (5.8, 6.9), 'input_wait': (0.5, 0.8), 'dispatch': (5.8, 6.8), 'gpu_issue': (356.5, 463.4), 'cpu_wait': (333.85, 576.3), 'return_issue': (6.2, 7.0), 'status': (26.0, 31.3), 'cpu_span': (586.65, 696.3), 'cpu_work': (1918.0, 2161.1), 'prepare': (55.1, 65.6)}
+cpu counts Counter({'7': 4782, '6': 543, '5': 72, '4': 3}) mixed 5400 observed cpu/gpu stalls 2749 0
+worker wall occupancy % 36.81
+connected-first-4 P50/P95, ms per token, us per layer
+repeat [(47.096, 49.914), (46.357, 48.471), (46.504, 48.097)]
+seq [(46.637, 49.321), (46.495, 49.538), (46.54, 49.42)]
+first (46.731, 48.202) decode 135 (46.551, 49.385) tok/s 21.291
+decode totals {'cpu': 43200, 'hits': 0, 'misses': 0, 'upload': 0, 'download': 0}
+peak WS/commit, min free 18447147008 26325590016 3938451456
+host intervals {'host_us': (1075.05, 1388.6), 'lookup': (5.8, 6.9), 'assignment': (6.4, 7.5), 'input_wait': (0.6, 0.8), 'dispatch': (5.7, 6.8), 'gpu_issue': (0.0, 0.0), 'cpu_wait': (473.7, 650.5), 'return_issue': (7.8, 8.7), 'status': (0.0, 0.0), 'cpu_span': (466.9, 641.1), 'cpu_work': (1834.35, 2190.5), 'prepare': (55.5, 68.0)}
+cpu counts Counter({'8': 5400}) mixed 0 observed cpu/gpu stalls 0 0
+worker wall occupancy % 40.23
+connected-fixed-4 P50/P95, ms per token, us per layer
+repeat [(57.219, 72.749), (58.935, 72.307), (58.442, 71.013)]
+seq [(56.376, 71.013), (59.684, 72.749), (57.736, 72.822)]
+first (74.95, 75.647) decode 135 (58.418, 72.67) tok/s 17.022
+decode totals {'cpu': 21306, 'hits': 10959, 'misses': 10935, 'upload': 19349526240, 'download': 5589863136}
+peak WS/commit, min free 18447642624 26318819328 3938451456
+host intervals {'host_us': (1374.3, 1924.3), 'lookup': (6.1, 7.3), 'assignment': (3.4, 4.0), 'input_wait': (0.5, 0.7), 'dispatch': (5.8, 6.8), 'gpu_issue': (790.1, 1315.8), 'cpu_wait': (1.9, 375.6), 'return_issue': (2.8, 6.5), 'status': (22.45, 45.0), 'cpu_span': (509.6, 712.0), 'cpu_work': (1455.9, 1769.2), 'prepare': (53.6, 67.8)}
+cpu counts Counter({'4': 5160, '3': 195, '2': 36, '1': 9}) mixed 5400 observed cpu/gpu stalls 578 325
+worker wall occupancy % 24.35
+connected-gpu-4 P50/P95, ms per token, us per layer
+repeat [(90.926, 105.774), (90.077, 106.458), (92.999, 107.406)]
+seq [(92.175, 104.523), (92.818, 106.458), (87.045, 107.932)]
+first (111.243, 121.195) decode 135 (90.926, 106.844) tok/s 11.001
+decode totals {'cpu': 0, 'hits': 15168, 'misses': 28032, 'upload': 49602736128, 'download': 38391158784}
+peak WS/commit, min free 18446835712 26289733632 3938451456
+host intervals {'host_us': (2245.75, 2948.4), 'lookup': (0.0, 0.0), 'assignment': (0.0, 0.0), 'input_wait': (0.0, 0.0), 'dispatch': (0.0, 0.0), 'gpu_issue': (0.0, 0.0), 'cpu_wait': (0.0, 0.0), 'return_issue': (0.0, 0.0), 'status': (0.0, 0.0), 'cpu_span': (0.0, 0.0), 'cpu_work': (0.0, 0.0), 'prepare': (0.0, 0.0)}
+cpu counts Counter({'0': 5400}) mixed 0 observed cpu/gpu stalls 0 0
+worker wall occupancy % 0.0
+
+
+q4-decode sample 1 repeat
+layer_us layer_to_layer n 39 p50 1220.62 p95 1422.538
+layer_us ffn_host n 40 p50 1056.074 p95 1263.118
+layer_us router_gpu n 40 p50 5.664 p95 6.082
+layer_us route_host n 40 p50 276.236 p95 344.444
+layer_us route_tail n 40 p50 29.26 p95 60.527
+layer_us route_dma n 40 p50 0.544 p95 0.704
+layer_us activation_D2H n 40 p50 0.544 p95 0.704
+layer_us result_H2D n 40 p50 2.784 p95 3.142
+layer_us scatter_kernel n 40 p50 7.072 p95 7.139
+layer_us finish_kernel n 40 p50 0.736 p95 0.896
+layer_us continuation_host n 40 p50 17.241 p95 21.355
+layer_us continuation_gpu n 40 p50 0.96 p95 1.026
+union_us {'MEMCPY': 371.654, 'gpu': 13757.71, 'launch': 9295.088, 'KERNEL': 13235.332, 'ple_H2D': 1.12, 'cudaEventRecord': 202.265, 'sync': 17491.174, 'MEMSET': 150.724, 'cudaStreamWaitEvent': 106.524, 'cudaEventSynchronize': 51.192, 'cudaStreamSynchronize': 2895.43, 'activation_D2H': 22.432, 'result_H2D': 113.762, 'wall': 52385.792, 'idle': 38628.082, 'ple_compute_overlap': 0.0, 'compute_copy_overlap': 0.0, 'upload_compute_overlap': 0.0, 'recovery_compute_overlap': 0.0, 'duplex_overlap': 0.0, 'activation_compute_overlap': 0.0, 'result_compute_overlap': 0.0}
+observed_critical_path_us {'host': 22635.725, 'device_gap': 11493.42, 'MEMCPY': 307.812, 'KERNEL': 11471.506, 'sync_tail': 3854.749, 'launch': 2601.716, 'MEMSET': 20.864}
+q4-decode sample 2 repeat
+layer_us layer_to_layer n 39 p50 1193.996 p95 1552.444
+layer_us ffn_host n 40 p50 1045.376 p95 1321.868
+layer_us router_gpu n 40 p50 5.6 p95 6.051
+layer_us route_host n 40 p50 275.717 p95 343.341
+layer_us route_tail n 40 p50 26.424 p95 46.63
+layer_us route_dma n 40 p50 0.544 p95 0.96
+layer_us activation_D2H n 40 p50 0.544 p95 0.778
+layer_us result_H2D n 40 p50 2.784 p95 2.88
+layer_us scatter_kernel n 40 p50 7.04 p95 7.14
+layer_us finish_kernel n 40 p50 0.736 p95 0.864
+layer_us continuation_host n 40 p50 17.02 p95 33.639
+layer_us continuation_gpu n 40 p50 0.96 p95 1.026
+union_us {'MEMCPY': 372.391, 'gpu': 13774.765, 'launch': 8596.817, 'KERNEL': 13248.325, 'ple_H2D': 1.28, 'cudaEventRecord': 166.335, 'sync': 17860.13, 'MEMSET': 154.049, 'cudaStreamWaitEvent': 100.033, 'cudaEventSynchronize': 51.1, 'cudaStreamSynchronize': 2824.711, 'activation_D2H': 23.233, 'result_H2D': 111.491, 'wall': 51650.433, 'idle': 37875.668, 'ple_compute_overlap': 0.0, 'compute_copy_overlap': 0.0, 'upload_compute_overlap': 0.0, 'recovery_compute_overlap': 0.0, 'duplex_overlap': 0.0, 'activation_compute_overlap': 0.0, 'result_compute_overlap': 0.0}
+observed_critical_path_us {'host': 22367.77, 'device_gap': 11619.47, 'MEMCPY': 305.83, 'KERNEL': 11480.08, 'sync_tail': 3607.088, 'launch': 2249.427, 'MEMSET': 20.768}
+q4-decode sample 3 repeat
+layer_us layer_to_layer n 39 p50 1188.876 p95 1491.372
+layer_us ffn_host n 40 p50 1056.086 p95 1238.803
+layer_us router_gpu n 40 p50 5.729 p95 6.019
+layer_us route_host n 40 p50 277.587 p95 361.054
+layer_us route_tail n 40 p50 26.605 p95 56.426
+layer_us route_dma n 40 p50 0.544 p95 0.678
+layer_us activation_D2H n 40 p50 0.544 p95 0.674
+layer_us result_H2D n 40 p50 2.816 p95 2.918
+layer_us scatter_kernel n 40 p50 7.04 p95 7.138
+layer_us finish_kernel n 40 p50 0.736 p95 0.834
+layer_us continuation_host n 40 p50 16.915 p95 21.452
+layer_us continuation_gpu n 40 p50 0.96 p95 0.992
+union_us {'MEMCPY': 375.331, 'gpu': 13765.055, 'launch': 8789.293, 'KERNEL': 13237.724, 'ple_H2D': 1.088, 'cudaEventRecord': 180.857, 'sync': 17389.072, 'MEMSET': 152.0, 'cudaStreamWaitEvent': 103.984, 'cudaEventSynchronize': 46.302, 'cudaStreamSynchronize': 2903.78, 'activation_D2H': 22.368, 'result_H2D': 112.608, 'wall': 52084.104, 'idle': 38319.049, 'ple_compute_overlap': 0.0, 'compute_copy_overlap': 0.0, 'upload_compute_overlap': 0.0, 'recovery_compute_overlap': 0.0, 'duplex_overlap': 0.0, 'activation_compute_overlap': 0.0, 'result_compute_overlap': 0.0}
+observed_critical_path_us {'host': 23120.652, 'device_gap': 11359.277, 'MEMCPY': 305.314, 'KERNEL': 11461.256, 'sync_tail': 3502.769, 'launch': 2314.516, 'MEMSET': 20.32}
+
+SHA-256 of local data files
+7c23bac2f46649fb936e0fb7f9e6a2bdd6d35b93a44dbf9d864fa65d220208c4 connected-dynamic-3-layers.csv
+fe889989dbaa894083b37b96ebc248bc16e60876194c9dc9ee3ae9374b949162 connected-dynamic-3.csv
+5237f58c0617094492b4cc03bd1ab12cab820414b5b83bde13a37c1f4680c8cf connected-dynamic-4-layers.csv
+9adf16e42cb11a571542750c3830e9a10c9ef4a3cb75731e1242e2863eb66420 connected-dynamic-4.csv
+913688ef1a5766a9030da79c5a595052bbfc9d5d8567aa48c18a5d65cc82deda connected-first-4-layers.csv
+e94fcec6e6e5308ab870ff4f51189c3fd666e7117c266bfb40ac1a3adb6f21a3 connected-first-4.csv
+58f85ed1d603db12491bf1acdc6404ef5226d19bc07d9dffb879023935decc26 connected-fixed-4-layers.csv
+81ebc0ea43b84d3045518fb2f66360a9b46421557989cea3c4ccdd52049dbf34 connected-fixed-4.csv
+3043ff472c421f1032db27df959651fe89e098b60d7bed843cf01a50ad2a09b9 connected-gpu-4-layers.csv
+e4036af00a8bbeabed778a925406bd53ff713f9aa87d4194e1c0635c2450b458 connected-gpu-4.csv

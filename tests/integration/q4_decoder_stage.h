@@ -11,6 +11,49 @@ constexpr size_t dense_limit = 5389 * mib;
 const std::string language = "model.language_model.";
 const std::string ngram = language + "layers.1.ple.ple_embedding.";
 
+// Separate diagnostic only. Cost of a real MLP row and result-sized batches,
+// with one explicit event completion per copy and no expert arithmetic.
+struct TransferProbe {
+    static constexpr size_t row = 2048*sizeof(float);
+    PinnedHostPool host{8*row};
+    blackwell::DeviceBuffer<float> device;
+    struct Event {
+        cudaEvent_t value{};
+        Event() { CUDA_CHECK_THROW(cudaEventCreate(&value)); }
+        ~Event() { cudaEventDestroy(value); }
+    } start, end;
+    std::ofstream csv{"out/q4-transfer.csv"};
+    int repeat{}, position{};
+
+    TransferProbe() {
+        csv.exceptions(std::ios::badbit | std::ios::failbit);
+        csv << "repeat,position,layer,copy,rows,event_us,host_us\n";
+        device.allocate(8*row/sizeof(float));
+    }
+
+    void sample(int layer, const void* input, size_t bytes) {
+        if (bytes != row) throw std::runtime_error("Expected one MLP row");
+        auto copy = [&](void* dst, const void* src, cudaMemcpyKind kind, int rows) {
+            using Clock = std::chrono::steady_clock;
+            auto t = Clock::now();
+            CUDA_CHECK_THROW(cudaEventRecord(start.value));
+            CUDA_CHECK_THROW(cudaMemcpyAsync(dst,src,rows*row,kind));
+            CUDA_CHECK_THROW(cudaEventRecord(end.value));
+            CUDA_CHECK_THROW(cudaEventSynchronize(end.value));
+            auto wall = std::chrono::duration<double,std::micro>(Clock::now()-t).count();
+            float ms{};
+            CUDA_CHECK_THROW(cudaEventElapsedTime(&ms,start.value,end.value));
+            csv << repeat << ',' << position << ',' << layer << ','
+                << (kind==cudaMemcpyDeviceToHost?"D2H":"H2D") << ','
+                << rows << ',' << ms*1000 << ',' << wall << '\n';
+        };
+        copy(host.base(),input,cudaMemcpyDeviceToHost,1);
+        for (int i=1;i<8;++i)
+            std::memcpy(static_cast<char*>(host.base())+i*row,host.base(),row);
+        for (int rows : {1,4,8}) copy(device.get(),host.base(),cudaMemcpyHostToDevice,rows);
+    }
+};
+
 size_t free_device() {
     size_t available, total;
     CUDA_CHECK_THROW(cudaMemGetInfo(&available, &total));
@@ -153,7 +196,18 @@ TEST(Q4Stage, Decoder) {
     Cache::Preload source{records,256,Nvfp4Record::raw,bank,
         [&](size_t i, std::span<uint8_t> dst) { weights.preload(i,dst); }};
     Cache::MigrationConfig config{depth,slots*Nvfp4Record::stride};
-    auto owner = async ? std::make_unique<ExclusiveExperts>(source,slots,config)
+    const auto path_mode = env_or("BLACKWELL_Q4_HYBRID","gpu");
+    ASSERT_TRUE(path_mode=="gpu" || (async && !routes && (path_mode=="first" ||
+                path_mode=="fixed" || path_mode=="dynamic")));
+    HybridConfig hybrid{path_mode=="first" ? HybridMode::first :
+                        path_mode=="fixed" ? HybridMode::fixed :
+                        path_mode=="dynamic" ? HybridMode::dynamic : HybridMode::gpu,
+                        std::stoull(env_or("BLACKWELL_Q4_LIMIT",path_mode=="fixed"?"4":"8")),
+                        std::stoull(env_or("BLACKWELL_Q4_TEAMS","4")),
+                        std::stoull(env_or("BLACKWELL_Q4_THREADS","1"))};
+    std::cout << "mode=" << path_mode << " limit=" << hybrid.limit << " teams=" << hybrid.teams
+              << " workers=" << hybrid.threads << std::endl;
+    auto owner = async ? std::make_unique<ExclusiveExperts>(source,slots,config,hybrid)
                        : std::make_unique<ExclusiveExperts>(source,slots);
     auto& experts = *owner;
     ASSERT_EQ(experts.device_bytes(),slots*Nvfp4Record::stride);
@@ -172,7 +226,8 @@ TEST(Q4Stage, Decoder) {
     auto run = [&](std::span<const uint32_t> chunk, const Trace& trace) {
         return session.run(chunk,reader,weights.hash,weights.scale,experts,lookup,trace);
     };
-    if (routes) {
+    const bool connected = env_or("BLACKWELL_Q4_CONNECTED","")=="1";
+    if (routes || connected) {
         ASSERT_FALSE(numpy);
         // Teacher-forced text, code and multilingual continuations encoded by
         // tokenizer-compat/tokenizer.json. Cold cache per sequence.
@@ -180,6 +235,140 @@ TEST(Q4Stage, Decoder) {
             {760,6511,314,9338,369,11751,13,561,6511,314,9564,369,19241,13,561,6511,314,14898,369,21047,13},
             {727,51184,1393,1590,198,262,413,307,2564,220,16,25,198,285,460,220,16,198,262,460,307,348,51184,1393,471,220,16,8},
             {48,16451,19,11,195139,0,198,109266,6115,178007,170220,30,178499,11,3847,36691,10840,30}};
+        if (connected) {
+            ASSERT_TRUE(async && !routes);
+            // New teacher-forced continuations, held out from model calibration.
+            const std::vector<std::vector<uint32_t>> held{
+                {5836,279,11456,47698,11,279,14367,11354,2526,22371,3162,279,2235,9506,13759,13},
+                {727,31456,19490,1590,198,262,460,2542,3553,348,1857,364,1857,11,869,303,12867,19490,578},
+                {2229,5257,16821,3656,52225,13,188853,172507,156975,171149,150438,68335,30}};
+            using Clock = std::chrono::steady_clock;
+            const auto stem = std::string("out/connected-")+path_mode+"-"+std::to_string(hybrid.teams);
+            std::ofstream tokens_csv(stem+".csv"), layers(stem+"-layers.csv");
+            tokens_csv << "repeat,seq,t,ms,cpu,hits,misses,upload,download,free_device,peak_ws,commit\n";
+            layers << "repeat,seq,t,layer,host_us,cpu,mask,hot,lookup,assignment,input_wait,dispatch,"
+                      "gpu_issue,cpu_wait,return_issue,status,cpu_span,cpu_work,prepare,cpu_late,gpu_late,"
+                      "join50,join95,reason\n";
+            // Touch runtime and PLE, then start each trial with empty expert slots.
+            run(tokens.first(1),{});
+            for (int repeat=0; repeat<3; ++repeat) {
+                for (size_t seq=0; seq<held.size(); ++seq) {
+                    session.reset();
+                    experts.cancel();
+                    for (size_t t=0; t<held[seq].size(); ++t) {
+                        std::array<HybridRow,40> rows{};
+                        std::array<double,40> wall{};
+                        Clock::time_point layer_start;
+                        const Trace measure = [&](int l,const char* op,const void*,size_t) {
+                            if (std::string_view(op)=="input") layer_start=Clock::now();
+                            if (std::string_view(op)=="output") {
+                                wall.at(l)=std::chrono::duration<double,std::micro>(Clock::now()-layer_start).count();
+                                if (experts.hybrid()) rows.at(l)=experts.last_row();
+                            }
+                        };
+                        const auto before=experts.stats();
+                        const auto begin=Clock::now();
+                        const auto* logits=run(std::span(held[seq]).subspan(t,1),measure);
+                        const auto ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+                        const auto after=experts.stats();
+                        size_t cpu=0;
+                        for (size_t l=0; l<40; ++l) {
+                            const auto& r=rows[l];
+                            cpu+=r.plan.cpu;
+                            layers << repeat << ',' << seq << ',' << t << ',' << l << ',' << wall[l] << ','
+                                   << r.plan.cpu << ',' << r.plan.cpu_mask << ',' << r.hot_mask << ','
+                                   << r.lookup_us << ',' << r.assignment_us << ',' << r.input_wait_us << ','
+                                   << r.dispatch_us << ',' << r.gpu_issue_us << ',' << r.cpu_wait_us << ','
+                                   << r.return_issue_us << ',' << r.status_us << ',' << r.cpu_span_us << ','
+                                   << r.cpu_work_us << ',' << r.prepare_us << ',' << r.cpu_late << ','
+                                   << r.gpu_late << ',' << r.plan.p50.join_us << ',' << r.plan.p95.join_us
+                                   << ',' << r.plan.reason << '\n';
+                        }
+                        ASSERT_NE(logits,nullptr);
+                        ASSERT_EQ(session.position(),t+1);
+                        ASSERT_EQ(cpu+after.hits-before.hits+after.misses-before.misses,320u);
+                        ASSERT_EQ(after.device_experts+after.host_experts,records);
+                        ASSERT_EQ(after.upload_bytes-before.upload_bytes,(after.misses-before.misses)*Nvfp4Record::stride);
+                        ASSERT_EQ(after.download_bytes-before.download_bytes,(after.evictions-before.evictions)*Nvfp4Record::stride);
+                        PROCESS_MEMORY_COUNTERS memory{};
+                        ASSERT_TRUE(K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)));
+                        tokens_csv << repeat << ',' << seq << ',' << t << ',' << ms << ',' << cpu << ','
+                                   << after.hits-before.hits << ',' << after.misses-before.misses << ','
+                                   << after.upload_bytes-before.upload_bytes << ',' << after.download_bytes-before.download_bytes
+                                   << ',' << free_device() << ',' << memory.PeakWorkingSetSize << ','
+                                   << memory.PeakPagefileUsage << '\n';
+                    }
+                }
+            }
+            ASSERT_TRUE(tokens_csv.flush() && layers.flush());
+
+            // Separate replay, covering the historical corpus and the new trials.
+            // Experimental paths can never create their own control.
+            const bool verify=experts.hybrid();
+            std::fstream ref("out/connected-reference.bin",std::ios::binary |
+                (verify ? std::ios::in : (std::ios::out|std::ios::trunc)));
+            ASSERT_TRUE(ref);
+            size_t changed=0, routes_changed=0, compared=0, failed=0;
+            double worst=0, peak_error=0;
+            for (const auto* corpus : {&prompts,&held}) {
+                for (size_t seq=0; seq<corpus->size(); ++seq) {
+                    session.reset();
+                    experts.cancel();
+                    const auto& prompt=(*corpus)[seq];
+                    for (size_t t=0; t<prompt.size(); ++t) {
+                        const Trace compare = [&](int l,const char* op,const void* ptr,size_t size) {
+                            const std::string_view key(op);
+                            if (key!="ids" && key!="scores" && key!="router" && key!="index_ids" &&
+                                key!="routed" && key!="output" && key!="hidden" && key!="logits") return;
+                            ++compared;
+                            std::vector<float> data(size/4), expected(size/4);
+                            CUDA_CHECK_THROW(cudaMemcpy(data.data(),ptr,size,cudaMemcpyDeviceToHost));
+                            if (!verify) {
+                                if (!ref.write(reinterpret_cast<char*>(data.data()),size))
+                                    throw std::runtime_error("Control write");
+                                return;
+                            }
+                            if (!ref.read(reinterpret_cast<char*>(expected.data()),size))
+                                throw std::runtime_error("Missing connected reference");
+                            const bool exact=!std::memcmp(data.data(),expected.data(),size);
+                            if (!exact) ++changed;
+                            bool bad=false;
+                            if (key=="ids" || key=="index_ids") {
+                                if (!exact) {
+                                    if (!routes_changed++) std::cout << "first discrete change seq=" << seq
+                                        << " t=" << t << " layer=" << l << " key=" << key << std::endl;
+                                    bad=true;
+                                }
+                            } else {
+                                double ss=0, err=0, peak=0, delta=0;
+                                for (size_t i=0;i<data.size();++i) {
+                                    const double x=expected[i], d=data[i]-x;
+                                    if (!std::isfinite(x) || !std::isfinite(d)) bad=true;
+                                    ss+=x*x; err+=d*d;
+                                    peak=(std::max)(peak,std::abs(x));
+                                    delta=(std::max)(delta,std::abs(d));
+                                }
+                                const double rel=ss ? std::sqrt(err/ss) : std::sqrt(err);
+                                worst=(std::max)(worst,rel);
+                                peak_error=(std::max)(peak_error,delta);
+                                if (key=="scores" || key=="router") bad |= delta>(key=="scores"?2e-6:2e-5);
+                                else bad |= ss ? (rel>=1e-5 || delta>=2e-5*peak+1e-6) : err!=0;
+                            }
+                            if (bad && !failed++) std::cout << "first failure held=" << (corpus==&held)
+                                << " seq=" << seq << " t=" << t << " layer=" << l << " key=" << key << std::endl;
+                        };
+                        run(std::span(prompt).subspan(t,1),compare);
+                    }
+                }
+            }
+            if (verify) EXPECT_EQ(ref.peek(),std::char_traits<char>::eof());
+            else ASSERT_TRUE(ref.flush());
+            std::cout << "compared=" << compared << " changed=" << changed << " failed=" << failed
+                      << " routes_changed=" << routes_changed << " worst_rel=" << worst
+                      << " worst_abs=" << peak_error << std::endl;
+            EXPECT_EQ(failed,0u);
+            return;
+        }
         const bool verify = replay_only;
         if (async) {
             // Validate actual transferred records, padding and a split-shard
@@ -282,13 +471,18 @@ TEST(Q4Stage, Decoder) {
         // Keep trace I/O and numerical comparisons out of the measured ranges.
         // Match every timed row against the existing verified capture afterward.
         using Clock = std::chrono::steady_clock;
-        const Trace ranges = [](int layer, const char* op, const void*, size_t) {
+        const auto probe = env_or("BLACKWELL_Q4_TRANSFER_PROBE","")=="1"
+            ? std::make_unique<TransferProbe>() : nullptr;
+        const Trace ranges = [&](int layer, const char* op, const void* ptr, size_t bytes) {
             const std::string_view name(op);
+            if (probe && name == "mlp_input") probe->sample(layer,ptr,bytes);
             if (name == "input") {
                 nvtxRangePushA(("q4-L" + std::to_string(layer)).c_str());
                 if (layer == 1) nvtxRangePushA("q4-ple");
             } else if (name == "scores") nvtxRangePushA("q4-ffn");
             else if (name == "output" || name == "routed" || name == "ple") {
+                if (name=="routed" && experts.hybrid())
+                    nvtxMarkA(("cpu="+std::to_string(experts.last_row().plan.cpu)).c_str());
                 nvtxRangePop();
                 if (layer == 39 && name == "output") nvtxRangePushA("q4-head");
             } else if (name == "logits") nvtxRangePop();
@@ -299,6 +493,10 @@ TEST(Q4Stage, Decoder) {
                 const auto before = experts.stats();
                 const auto io = reader.stats();
                 const auto label = t == 0 ? "q4-prefill" : t == 3 ? "q4-decode" : "q4-context";
+                if (probe) {
+                    probe->repeat = repeat;
+                    probe->position = int(t);
+                }
                 nvtxRangePushA(label);
                 const auto begin = Clock::now();
                 const float* result = run(tokens.subspan(t,1), ranges);
@@ -308,7 +506,7 @@ TEST(Q4Stage, Decoder) {
                 const auto reads = reader.stats();
                 PROCESS_MEMORY_COUNTERS memory{};
                 ASSERT_TRUE(K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)));
-                std::cout << label << " repeat=" << repeat << " t=" << t << " ms=" << ms
+                std::cout << (probe ? "probe-only " : "") << label << " repeat=" << repeat << " t=" << t << " ms=" << ms
                           << " hits=" << after.hits-before.hits << " misses=" << after.misses-before.misses
                           << " evictions=" << after.evictions-before.evictions
                           << " ple_bytes=" << reads.source_bytes-io.source_bytes
