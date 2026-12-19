@@ -264,11 +264,12 @@ __global__ void selected(SelectedAttention op, const float* gate) {
     op.output.data[h*256+j] = v * sig(gate[h*256+j]);
 }
 
-__global__ void product(const float* gate, const float* up, float* y, bool expert) {
+__global__ void product(const float* gate, const float* up, float* y, bool expert, bool native) {
     int j = blockIdx.x*blockDim.x+threadIdx.x;
     float g = gate[j];
     // Expert quantization uses division, shared activation uses reciprocal.
-    y[j] = expert ? activation::swiglu(g, up[j]) : (g*sig(g))*up[j];
+    if (native) y[j] = activation::native_swiglu(g, up[j]);
+    else y[j] = expert ? activation::swiglu(g, up[j]) : (g*sig(g))*up[j];
 }
 
 __global__ void probabilities(const float* logits, const int* ids, float* weights) {
@@ -284,8 +285,24 @@ __global__ void probabilities(const float* logits, const int* ids, float* weight
                      ((weights[4]+weights[5])+(weights[6]+weights[7]));
     for (int i = 0; i < 8; ++i) weights[i] = __fdiv_rn(weights[i],selected);
 }
-__global__ void merge(const float* routed, float* shared, const float* scalar, float* y) {
+__global__ void cast_scores(float* scores) {
+    scores[threadIdx.x] = activation::bf16(scores[threadIdx.x]);
+}
+
+// Upstream index_add_ visits experts in ascending ID order. Round each
+// weighted row and each addition independently before the next expert.
+__global__ void scatter(const float* row, const int* rank, const float* scores, float* routed) {
+    const int i = blockIdx.x*blockDim.x+threadIdx.x;
+    routed[i] = activation::bf16(routed[i] + activation::bf16(row[i] * scores[*rank]));
+}
+
+__global__ void merge(const float* routed, float* shared, const float* scalar, float* y, bool native) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (native) {
+        shared[i] = activation::bf16(shared[i] * activation::bf16(sig(*scalar)));
+        y[i] = activation::bf16(routed[i] + shared[i]);
+        return;
+    }
     shared[i] = __fmul_rn(shared[i],sig(*scalar));
     y[i] = routed[i]+shared[i];
 }
@@ -320,13 +337,19 @@ void attend(SelectedAttention op, const float* gate) {
         throw std::invalid_argument("Portable Q4 attention context");
     selected<<<16,256>>>(op,gate);
 }
-void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream) {
-    product<<<2,256,0,stream>>>(gate,up,mid,expert);
+void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream, bool native) {
+    product<<<2,256,0,stream>>>(gate,up,mid,expert,native);
+}
+void round_scores(float* scores) {
+    cast_scores<<<1,8>>>(scores);
+}
+void scatter_bf16(const float* row, const int* rank, const float* scores, float* routed, cudaStream_t stream) {
+    scatter<<<H/256,256,0,stream>>>(row,rank,scores,routed);
 }
 void scores(const float* logits, const int* ids, float* weights) {
     probabilities<<<1,1>>>(logits,ids,weights);
 }
-void finish(const float* routed, float* shared, const float* scalar, float* result) {
-    merge<<<H/256,256>>>(routed,shared,scalar,result);
+void finish(const float* routed, float* shared, const float* scalar, float* result, bool native) {
+    merge<<<H/256,256>>>(routed,shared,scalar,result,native);
 }
 } // namespace blackwell::qwen4::portable

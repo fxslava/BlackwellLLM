@@ -10,8 +10,9 @@
 namespace blackwell::qwen4::cpu {
 
 // Disjoint spans. All entry points require RN-even, FTZ and DAZ off.
+// Native restores only local scales. Codes and scale bytes are unchanged.
 void quantize(std::span<const float> x, float global, std::span<float> restored,
-              std::span<uint8_t> packed = {}, std::span<uint8_t> scales = {});
+              std::span<uint8_t> packed = {}, std::span<uint8_t> scales = {}, bool native = false);
 
 struct Result {
     std::array<float, 512> gate, up, product;

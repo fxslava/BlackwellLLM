@@ -14,13 +14,15 @@ bool overlaps(std::span<A> a, std::span<B> b) {
     return p <= q ? q - p < a.size_bytes() : p - q < b.size_bytes();
 }
 
-enum class Isa { automatic, scalar, avx2, avx512, ordered };
+enum class Isa { automatic, scalar, avx2, avx512, ordered, native };
 
 // Capabilities here include OS state. Never execute a simulated selection.
 Isa select_isa(Isa requested, bool avx2_fma_f16c, bool wide) noexcept;
 Isa resolve(Isa requested = Isa::automatic) noexcept;
 
 // N = y.size(), K = x.size(). x has already been quantized and restored.
+// Isa::native expects x restored with local scales only and global equal to
+// the product of the input and weight tensor scales. It returns BF16 in float.
 // Packed, local scales, x and y must be disjoint. Discard y on any error.
 void gemv(std::span<const uint8_t> packed, std::span<const uint8_t> scales,
           float global, std::span<const float> x, std::span<float> y,

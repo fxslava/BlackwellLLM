@@ -1,4 +1,5 @@
 #include "q4_gemv.h"
+#include "../kernels/q4_activation.h"
 
 #ifdef BLACKWELL_Q4_DRAFTS
 #include <array>
@@ -175,7 +176,7 @@ void finite(std::span<const float> values) {
 } // namespace
 
 Isa select_isa(Isa requested, bool avx2_fma_f16c, bool wide) noexcept {
-    if (requested == Isa::ordered && avx2_fma_f16c && wide) return requested;
+    if ((requested == Isa::ordered || requested == Isa::native) && avx2_fma_f16c && wide) return requested;
     if (!avx2_fma_f16c) return Isa::scalar;
     if (requested == Isa::automatic) return wide ? Isa::avx512 : Isa::avx2;
     if (requested == Isa::avx2 || (requested == Isa::avx512 && wide)) return requested;
@@ -205,10 +206,16 @@ void gemv(std::span<const uint8_t> packed, std::span<const uint8_t> scales,
         throw std::invalid_argument("Invalid NVFP4 matrix");
     finite(x);
     Matrix m{packed.data(), scales.data(), global, x.data(), y.data(), n, k/16};
-    if (isa == Isa::ordered && resolve(isa) != isa)
+    if ((isa == Isa::ordered || isa == Isa::native) && resolve(isa) != isa)
         throw std::runtime_error("Ordered Q4 CPU requires AVX-512F/DQ");
     switch (resolve(isa)) {
 #if defined(_MSC_VER) && defined(_M_X64)
+    case Isa::native:
+        // Match the native GEMM's local-only accumulation and epilogue.
+        m.global = 1.f;
+        ordered<false>(m);
+        for (auto& value : y) value = activation::bf16(value * global);
+        break;
     case Isa::ordered:
         if (wide_accumulator) ordered<true>(m);
         else ordered<false>(m);

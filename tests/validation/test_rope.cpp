@@ -80,7 +80,7 @@ TEST_F(RopeValidation, PositionZeroIsIdentityRotation) {
 
 #ifdef BLACKWELL_Q4_DRAFTS
 // (c5858c5, q4-synthetic-v1)
-#include "kernels/q4_mix.cuh"
+#include "kernels/q4_indexer.cuh"
 #include <climits>
 
 namespace {
@@ -113,6 +113,44 @@ TEST_F(Q4CudaRope, SplitPositionsAndUntouchedSuffix) {
     EXPECT_NE(a[row], input[row]);
     for (size_t i = 0; i < n; ++i)
         if (i < row || i % 256 >= 64) EXPECT_EQ(a[i], input[i]);
+}
+
+TEST_F(Q4CudaRope, NativeHeadAndRoundedProbabilities) {
+    CudaVector<float> head(512);
+    CudaVector<__nv_bfloat16> norm(256);
+    head.upload(std::vector<float>(512, 1.f));
+    norm.upload(std::vector<__nv_bfloat16>(256, __float2bfloat16(0.f)));
+    EXPECT_EQ(launch_native_qk({head.d_ptr,511},{norm.d_ptr,256},2,1,nullptr), cudaErrorInvalidValue);
+    ASSERT_EQ(launch_native_qk({head.d_ptr,512},{norm.d_ptr,256},2,1,nullptr), cudaSuccess);
+    std::vector<float> data;
+    head.download(data);
+    for (size_t h : {0u, 256u}) {
+        EXPECT_EQ(data[h], -.30078125f); // rounded cos(1) - rounded sin(1)
+        EXPECT_EQ(data[h+32], 1.375f);
+        EXPECT_EQ(data[h+64], 1.f);
+    }
+
+    CudaVector<float> q(4096), k(2048), v(2048), gate(4096), out(4096);
+    CudaVector<int> ids(2051);
+    q.upload(std::vector<float>(4096, 0.f));
+    k.upload(std::vector<float>(2048, 0.f));
+    gate.upload(std::vector<float>(4096, 0.f));
+    std::vector<float> values(2048, 2.f);
+    std::fill_n(values.begin(), 512, 1.f);
+    std::fill_n(values.begin()+1536, 512, 1000.f);
+    v.upload(values);
+    std::vector<int> selected(2051, -1);
+    selected[2048] = 0;
+    selected[2049] = 1;
+    selected[2050] = 2;
+    ids.upload(selected);
+    SelectedAttention op{2,1,4,{q.d_ptr,4096},{k.d_ptr,2048},{v.d_ptr,2048},
+        {ids.d_ptr,2051},{out.d_ptr,4096}};
+    EXPECT_EQ(launch_selected_attention(op,nullptr,{out.d_ptr,4096}), cudaErrorInvalidValue);
+    ASSERT_EQ(launch_selected_attention(op,nullptr,{gate.d_ptr,4096}), cudaSuccess);
+    out.download(data);
+    // BF16(1/3) = 0.333984375. Rounding only after V would give 0.83203125.
+    EXPECT_EQ(data, std::vector<float>(4096, .8359375f));
 }
 } // namespace
 #endif

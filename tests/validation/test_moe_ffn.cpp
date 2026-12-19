@@ -188,6 +188,8 @@ TEST(Q4CpuGemm, DispatchRequiresOperatingSystemAndInstructionSupport) {
 TEST(Q4CpuGemm, OrderedMatchesAdjacentPairWarpAndShuffleTree) {
     EXPECT_EQ(cpu::select_isa(Isa::ordered, true, false), Isa::scalar);
     EXPECT_EQ(cpu::select_isa(Isa::ordered, true, true), Isa::ordered);
+    EXPECT_EQ(cpu::select_isa(Isa::native, true, false), Isa::scalar);
+    EXPECT_EQ(cpu::select_isa(Isa::native, true, true), Isa::native);
     constexpr float global = .713f;
     for (size_t k : {64u,512u,2048u}) {
         std::vector<uint8_t> w(3*k/2), s(3*k/16);
@@ -369,6 +371,14 @@ TEST(Q4CpuGemm, CompleteExpertSharedAndDistinctActivationScales) {
         // The down quantizer rounds abs(product)/6 to 0.28125 or
         // 0.1171875, then restores -6 times that scale. Weights are +/-3.
         const float down = shared ? -5.0625f : -2.109375f;
+        if (cpu::resolve(Isa::native) == Isa::native) {
+            const auto native = cpu::expert(record, x, Isa::native);
+            const float act = __bfloat162float(__float2bfloat16(-1.5f / (1 + std::exp(1.5f))));
+            EXPECT_EQ(native.gate[0], -1.5f);
+            EXPECT_EQ(native.up[0], up);
+            EXPECT_EQ(native.product[0], __bfloat162float(__float2bfloat16(act * up)));
+            EXPECT_EQ(native.down[0], down);
+        }
         for (bool fused : {true, false}) {
             const auto result = cpu::expert(record, x, fused ? Isa::automatic : Isa::scalar, fused);
             for (size_t j = 0; j < result.gate.size(); ++j) {
@@ -405,34 +415,62 @@ TEST(Q4CpuGemm, CollectorPairsScoresAndUsesExpertOrder) {
 TEST_F(Q4CudaActivation, RoutedProductAndDownQuantizerAgreeOnNonblockingStream) {
     constexpr size_t n = 512;
     std::vector<float> gate(n), up(n), host(n), expected(n), actual;
-    for (size_t i = 0; i < n; ++i) {
-        gate[i] = (int(i) - 256) / 31.f;
-        up[i] = (int(i*47 % 89) - 44) / 11.f;
-        host[i] = blackwell::qwen4::activation::swiglu(gate[i],up[i]);
-    }
     std::vector<uint8_t> expected_codes(n/2), scales(n/16), bytes;
-    cpu::quantize(host,.013f,expected,expected_codes,scales);
     CudaVector<float> g(n), u(n), mid(n), restored(n);
     CudaVector<uint8_t> packed(n/2), local(n/16);
     CudaVector<int> flag(1);
-    g.upload(gate);
-    u.upload(up);
+    for (bool native : {false,true}) {
+        for (size_t i = 0; i < n; ++i) {
+            gate[i] = (int(i) - 256) / 31.f;
+            up[i] = (int(i*47 % 89) - 44) / 11.f;
+            if (native) {
+                gate[i] = __bfloat162float(__float2bfloat16(gate[i]));
+                up[i] = __bfloat162float(__float2bfloat16(up[i]));
+                host[i] = blackwell::qwen4::activation::native_swiglu(gate[i],up[i]);
+            } else host[i] = blackwell::qwen4::activation::swiglu(gate[i],up[i]);
+        }
+        cpu::quantize(host,.013f,expected,expected_codes,scales,native);
+        g.upload(gate);
+        u.upload(up);
+        ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+        blackwell::qwen4::portable::swiglu(g.d_ptr,u.d_ptr,mid.d_ptr,true,stream,native);
+        ASSERT_EQ(blackwell::qwen4::launch_nvfp4_activation({1,512,.013f,{mid.d_ptr,n*4},{packed.d_ptr,n/2},
+            {local.d_ptr,n/16},{restored.d_ptr,n*4},{flag.d_ptr,4}},stream,native),cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+        std::vector<int> status;
+        flag.download(status);
+        ASSERT_EQ(status[0],0);
+        mid.download(actual);
+        EXPECT_EQ(actual,host);
+        local.download(bytes);
+        EXPECT_EQ(bytes,scales);
+        packed.download(bytes);
+        EXPECT_EQ(bytes,expected_codes);
+        restored.download(actual);
+        EXPECT_EQ(actual,expected);
+    }
+    // BF16 rounds each weighted contribution, then rounds the running
+    // sum before the next expert. Check that the selected rank is used.
+    CudaVector<float> row(2048), routed(2048), scores(8);
+    CudaVector<int> rank(1);
+    row.upload(std::vector<float>(2048, 1.125f));
+    routed.upload(std::vector<float>(2048, .5f));
+    std::vector<float> probs(8, .1f);
+    probs[5] = .3f;
+    scores.upload(probs);
+    rank.upload(std::vector<int>{5});
+    namespace port = blackwell::qwen4::portable;
+    port::round_scores(scores.d_ptr);
     ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
-    blackwell::qwen4::portable::swiglu(g.d_ptr,u.d_ptr,mid.d_ptr,true,stream);
-    ASSERT_EQ(blackwell::qwen4::launch_nvfp4_activation({1,512,.013f,{mid.d_ptr,n*4},{packed.d_ptr,n/2},
-        {local.d_ptr,n/16},{restored.d_ptr,n*4},{flag.d_ptr,4}},stream),cudaSuccess);
+    auto bf = [](float x) { return __bfloat162float(__float2bfloat16_rn(x)); };
+    float reference = .5f;
+    for (int i = 0; i < 2; ++i) {
+        port::scatter_bf16(row.d_ptr,rank.d_ptr,scores.d_ptr,routed.d_ptr,stream);
+        reference = bf(reference + bf(1.125f * bf(.3f)));
+    }
     ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
-    std::vector<int> status;
-    flag.download(status);
-    ASSERT_EQ(status[0],0);
-    mid.download(actual);
-    EXPECT_EQ(actual,host);
-    local.download(bytes);
-    EXPECT_EQ(bytes,scales);
-    packed.download(bytes);
-    EXPECT_EQ(bytes,expected_codes);
-    restored.download(actual);
-    EXPECT_EQ(actual,expected);
+    routed.download(actual);
+    EXPECT_EQ(actual,std::vector<float>(2048,reference));
 }
 
 TEST_F(Q4CudaActivation, EvenTiesSignedZeroScaleLimitsAndRetry) {
@@ -508,6 +546,28 @@ TEST_F(Q4CudaGemm, PortablePanelAndWideAccumulatorRounding) {
         ASSERT_EQ(status[0],0);
         result.download(got);
         EXPECT_EQ(got[0],wide ? 1.f : 0.f);
+    }
+    // Native applies the product of the tensor scales after the local
+    // FP32 dot. These two exact halfway cases round to opposite neighbors.
+    op.input_scale = .5f;
+    op.global_scale = .25f;
+    ASSERT_EQ(launch_e2m1_gemm(op,nullptr,true,true),cudaErrorInvalidValue);
+    row.assign(k,0.f);
+    for (float value : {8.03125f,8.09375f}) {
+        row[0] = value;
+        x.upload(row);
+        ASSERT_EQ(launch_e2m1_gemm(op,nullptr,false,true),cudaSuccess);
+        std::vector<int> status;
+        flag.download(status);
+        ASSERT_EQ(status[0],0);
+        result.download(got);
+        EXPECT_EQ(got[0],value == 8.03125f ? 1.f : 1.015625f);
+        if (cpu::resolve(Isa::native) == Isa::native) {
+            float host[1]{};
+            cpu::gemv(std::vector<uint8_t>(k/2,0x22),std::vector<uint8_t>(k/16,0x38),
+                      op.input_scale * op.global_scale,row,host,Isa::native);
+            EXPECT_EQ(host[0],got[0]);
+        }
     }
     blackwell::qwen4::SelectedAttention invalid{};
     invalid.tokens = 1;

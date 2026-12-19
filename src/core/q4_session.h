@@ -18,7 +18,7 @@ class DecoderSession {
         return next.fetch_add(1,std::memory_order_relaxed);
     }
     uint64_t sequence_ = next_sequence();
-    const bool numpy_;
+    const Arithmetic arithmetic_;
     DecoderState state_;
     PinnedHostPool staging_{tile * row};
     DeviceBuffer<uint8_t> rows_{tile * row};
@@ -29,7 +29,10 @@ class DecoderSession {
     bool healthy_ = true, running_ = false;
 
 public:
-    explicit DecoderSession(int capacity, bool numpy = false) : numpy_(numpy), state_(capacity) {
+    explicit DecoderSession(int capacity, Arithmetic arithmetic = Arithmetic::ordered)
+        : arithmetic_(arithmetic), state_(capacity) {
+        if (arithmetic != Arithmetic::ordered && arithmetic != Arithmetic::numpy && arithmetic != Arithmetic::bf16)
+            throw std::invalid_argument("Unsupported Q4 arithmetic");
         CUDA_CHECK_THROW(cudaGetDevice(&device_));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
         try {
@@ -40,6 +43,7 @@ public:
         }
     }
 
+    Arithmetic arithmetic() const noexcept { return arithmetic_; }
     ~DecoderSession() {
         cudaEventDestroy(ready_);
         cudaStreamDestroy(transfer_);
@@ -90,8 +94,8 @@ public:
         if (!healthy_) throw std::logic_error("Rebuild Q4 session after drain failure");
         if (ids.empty() || ids.size() > tile || ids.size() > size_t(state_.capacity()) - position())
             throw std::out_of_range("Q4 tile");
-        if (numpy_ && experts.stream()) throw std::invalid_argument("Migration requires ordered Q4 arithmetic");
-        if (numpy_ && position() + ids.size() > 4) throw std::out_of_range("Q4 NumPy verification context");
+        if (arithmetic_ == Arithmetic::numpy && experts.stream()) throw std::invalid_argument("Migration requires ordered Q4 arithmetic");
+        if (arithmetic_ == Arithmetic::numpy && position() + ids.size() > 4) throw std::out_of_range("Q4 NumPy verification context");
         std::array<std::array<uint64_t,16>,tile> hashes;
         auto history = state_.previous();
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -124,7 +128,7 @@ public:
                 check();
                 experts.begin_token(sequence_);
                 result = forward_one(int(ids[i]), p, state_, experts, weights, rows_.get() + i*row,
-                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, numpy_, stop);
+                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop);
                 check();
             });
         } catch (...) {

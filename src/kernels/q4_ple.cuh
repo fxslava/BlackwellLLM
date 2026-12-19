@@ -7,7 +7,8 @@ namespace blackwell::qwen4 {
 // disjoint. Check invalid after stream completion before using any output.
 // A NaN in the input sets it to one, otherwise it is reset to zero.
 [[nodiscard]] cudaError_t launch_ple_decode(MixView<const uint8_t> rows,
-    MixView<float> embedding, float scale, MixView<int> invalid, cudaStream_t stream) noexcept;
+    MixView<float> embedding, float scale, MixView<int> invalid, cudaStream_t stream,
+    bool native = false) noexcept;
 
 // T=tokens, H=2048, D=4H. All views disjoint with exact element counts.
 // Initialize history to zero, oldest row first. Keep pending next_history
@@ -27,6 +28,7 @@ struct Ple {
 
 // Inputs, outputs and scratch must stay live until stream completion.
 // The key and query scratch retain their normalized values.
-[[nodiscard]] cudaError_t launch_ple(Ple op, cudaStream_t stream) noexcept;
+// Native stores BF16-rounded activations and history in the same float views.
+[[nodiscard]] cudaError_t launch_ple(Ple op, cudaStream_t stream, bool native = false) noexcept;
 
 } // namespace blackwell::qwen4

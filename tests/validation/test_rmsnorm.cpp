@@ -96,6 +96,7 @@ TEST_F(RmsnormValidation, DirectNormPreservesInput) {
 #ifdef BLACKWELL_Q4_DRAFTS
 // (c5858c5, q4-synthetic-v1)
 #include "kernels/q4_mix.cuh"
+#include "kernels/q4_ple.cuh"
 #include "kernels/ssm_kernels.cuh"
 
 namespace {
@@ -104,14 +105,16 @@ using Q4CudaNorm = test_utils::CudaTest;
 using Q4CudaHc = test_utils::CudaStreamTest;
 
 TEST_F(Q4CudaHc, PerHeadSigmoidAndLegacySiluGateAfterNormalization) {
-    constexpr int heads = 2, width = 128, n = heads * width;
+    constexpr int heads = 32, width = 128, n = heads * width;
     std::vector<float> input(n), gate(n), gamma(width);
     for (int i = 0; i < n; ++i) {
-        input[i] = (i < width ? .25f : -1.f) * (1 + i % 4);
+        // The small final head distinguishes Q4's 1e-6 from the legacy epsilon.
+        const float scale = i >= n - width ? 1.f / 1024 : i < width ? .25f : -1.f;
+        input[i] = scale * (1 + i % 4);
         gate[i] = float(i % 5 - 2);
     }
     for (int j = 0; j < width; ++j) gamma[j] = .5f + .25f * (j % 3);
-    CudaVector<float> x(n), z(n), w(width), sigmoid(n), silu(n);
+    CudaVector<float> x(n), z(n), w(width), sigmoid(n), silu(n), native(n);
     x.upload(input);
     z.upload(gate);
     w.upload(gamma);
@@ -121,7 +124,10 @@ TEST_F(Q4CudaHc, PerHeadSigmoidAndLegacySiluGateAfterNormalization) {
     blackwell::ssm::launch_gated_rmsnorm_per_head(
         x.d_ptr, z.d_ptr, w.d_ptr, silu.d_ptr, heads, width, kEps, stream);
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-    std::vector<float> current, legacy;
+    blackwell::ssm::launch_q4_gdn_norm(x.d_ptr, z.d_ptr, w.d_ptr, native.d_ptr, stream);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<float> current, legacy, rounded;
+    native.download(rounded);
     sigmoid.download(current);
     silu.download(legacy);
     for (int h = 0; h < heads; ++h) {
@@ -136,6 +142,9 @@ TEST_F(Q4CudaHc, PerHeadSigmoidAndLegacySiluGateAfterNormalization) {
             const double expected = norm / (1 + std::exp(-double(gate[i])));
             EXPECT_NEAR(current[i], expected, 2e-6) << i;
             EXPECT_NEAR(legacy[i], expected * gate[i], 2e-6) << i;
+            auto bf = [](float v) { return __bfloat162float(__float2bfloat16_rn(v)); };
+            const float q = bf(input[i] / float(std::sqrt(sum / width + 1.e-6)));
+            EXPECT_EQ(rounded[i], bf(bf(q * gamma[j]) / (1.f + std::exp(-gate[i])))) << i;
         }
     }
 }
@@ -195,6 +204,50 @@ TEST_F(Q4CudaHc, GroupNormalizationGatesJoinAndCollapse) {
             }
         }
     }
+    // Native HC rounds gate products before the FP32 mean and rounds the
+    // injected update separately from the residual addition.
+    ASSERT_EQ(launch_hc_read(op, stream, true), cudaSuccess);
+    ASSERT_EQ(launch_hc_join({x,n},{mix,6},{gates,8},{y,n},2,3,stream,true), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<float> native_mix, normalized;
+    z.download(normalized);
+    mix.download(native_mix);
+    gates.download(injection);
+    y.download(actual);
+    auto bf = [](double v) { return __bfloat162float(__float2bfloat16(float(v))); };
+    const float hidden = bf(.5 * sigmoid(.5));
+    for (int h = 0; h < 3; ++h) {
+        const float gate = bf(sigmoid((h-1)*hidden));
+        float sum = 0;
+        for (int s = 0; s < 4; ++s) sum += bf(gate * (1 + .5*s));
+        const float expected = bf(sum / 4);
+        EXPECT_EQ(native_mix[h], expected);
+        EXPECT_EQ(native_mix[3+h], 0.f);
+        for (int s = 0; s < 4; ++s) {
+            const int i = s*3 + h;
+            const double scale = 1 + .5*s;
+            const float factor = 2 * bf(sigmoid(-scale / 4));
+            EXPECT_EQ(normalized[i], scale);
+            EXPECT_EQ(injection[s], factor);
+            EXPECT_EQ(actual[i], bf(input[i] + bf(factor * expected)));
+            EXPECT_EQ(actual[12+i], 0.f);
+        }
+    }
+
+    // Check an FP8 PLE value at the exact BF16 midpoint before key/value GEMV.
+    CudaVector<uint8_t> rows(2048);
+    CudaVector<float> embedding(2048);
+    CudaVector<int> flag(1);
+    ASSERT_EQ(cudaMemsetAsync(rows.d_ptr, 0x38, 2048, stream), cudaSuccess);
+    ASSERT_EQ(launch_ple_decode({rows,2048}, {embedding,2048}, 1.00390625f,
+                                {flag,1}, stream, true), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<int> ple_status;
+    flag.download(ple_status);
+    ASSERT_EQ(ple_status[0], 0);
+    embedding.download(actual);
+    EXPECT_EQ(actual, std::vector<float>(2048, 1.f));
+
     op.inject = {};
     op.injection = {};
     ASSERT_EQ(cudaMemsetAsync(mix.d_ptr, 0xff, 6*sizeof(float), stream), cudaSuccess);

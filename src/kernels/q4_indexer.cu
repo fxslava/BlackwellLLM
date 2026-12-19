@@ -1,4 +1,5 @@
 #include "q4_indexer.cuh"
+#include "q4_activation.h"
 #include "rmsnorm.cuh"
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_reduce.cuh>
@@ -6,13 +7,14 @@
 
 namespace blackwell::qwen4 {
 namespace {
+using activation::bf16;
 
 bool geometry(int p, int t, int c) {
     return c >= 4 && c <= 4096 && p >= 0 && p < c && t > 0 && t <= c - p;
 }
 
 // Only the first new group can need rows from the previous append.
-__global__ void pool_keys(Indexer op) {
+__global__ void pool_keys(Indexer op, bool native) {
     const int group = op.start / 4 + blockIdx.x;
     const int d = threadIdx.x;
     float sum = 0;
@@ -20,7 +22,7 @@ __global__ void pool_keys(Indexer op) {
         const int row = group * 4 + j - op.start;
         sum += row < 0 ? op.tail.data[j*128+d] : op.projected.data[row*640+512+d];
     }
-    op.keys.data[group*128+d] = sum * 0.25f;
+    op.keys.data[group*128+d] = native ? bf16(sum * 0.25f) : sum * 0.25f;
 }
 
 // Writes the new tail only after all users of the old one have finished.
@@ -37,10 +39,10 @@ __global__ void split_rows(Indexer op) {
 
 // Query positions advance by one, pooled keys by four. Round the frequency
 // ladder to FP32 before scaling the absolute text position.
-__global__ void index_rope(float* rows, int first, int step) {
+__global__ void index_rope(float* rows, int first, int step, int width, bool native) {
     const int d = threadIdx.x;
     const int pos = first + step * blockIdx.y;
-    float* row = rows + (blockIdx.y * gridDim.x + blockIdx.x) * 128;
+    float* row = rows + (blockIdx.y * gridDim.x + blockIdx.x) * width;
     const float freq = __frcp_rn(static_cast<float>(pow(1.0e7, double(d)/32.0)));
     // Round the angle first. Fast-math sincosf loses phase at long prefixes.
     const float angle = __fmul_rn(float(pos), freq);
@@ -48,8 +50,14 @@ __global__ void index_rope(float* rows, int first, int step) {
     sincos(double(angle), &sd, &cd);
     const float s = float(sd), c = float(cd);
     const float a = row[d], b = row[d+32];
-    row[d] = a*c - b*s;
-    row[d+32] = b*c + a*s;
+    if (native) {
+        // Upstream stores the phase, each product, and the sum in BF16.
+        row[d] = bf16(bf16(a*bf16(c)) - bf16(b*bf16(s)));
+        row[d+32] = bf16(bf16(b*bf16(c)) + bf16(a*bf16(s)));
+    } else {
+        row[d] = a*c - b*s;
+        row[d+32] = b*c + a*s;
+    }
 }
 
 __global__ void group_scores(Indexer op) {
@@ -99,11 +107,9 @@ __global__ void select_groups(Indexer op) {
     if (j < 3) ids[2048+j] = j < end%4 ? end/4*4+j : -1;
 }
 
-__global__ void attend(SelectedAttention op) {
-    const int row = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
+__device__ void mark_selected(SelectedAttention op, unsigned* mask) {
+    const int row = blockIdx.y, d = threadIdx.x;
     const int pos = op.start + row;
-    const int i = (row*16+h)*256+d;
-    __shared__ unsigned mask[4096/32];
     if (d < 128) mask[d] = 0;
     __syncthreads();
     for (int j = d; j < 2051; j += 256) {
@@ -111,6 +117,14 @@ __global__ void attend(SelectedAttention op) {
         if (id >= 0 && id <= pos) atomicOr(mask+id/32, 1u << (id%32));
     }
     __syncthreads();
+}
+
+__global__ void attend(SelectedAttention op) {
+    const int row = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
+    const int pos = op.start + row;
+    const int i = (row*16+h)*256+d;
+    __shared__ unsigned mask[4096/32];
+    mark_selected(op, mask);
 
     // Same online softmax recurrence as full_attention_decode, with a
     // physical-order selection mask and token-major KV instead of head-major.
@@ -135,9 +149,75 @@ __global__ void attend(SelectedAttention op) {
     op.output.data[i] = denominator > 0 ? acc / denominator : 0;
 }
 
+// The native attention path materializes rounded probabilities before
+// multiplying V. A running online numerator would skip this cast.
+struct Maximum {
+    __device__ float operator()(float a, float b) const { return fmaxf(a, b); }
+};
+
+__global__ void native_attend(SelectedAttention op, const float* gate) {
+    const int row = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
+    const int pos = op.start + row, base = (row*16+h)*256;
+    __shared__ unsigned mask[4096/32];
+    mark_selected(op, mask);
+
+    // One warp per score, scaling by 1/sqrt(256) after the BF16 dot.
+    __shared__ float weight[4096];
+    const int lane = d % 32;
+    for (int t = d/32; t <= pos; t += 8) {
+        if (!(mask[t/32] & (1u << (t%32)))) {
+            if (!lane) weight[t] = -CUDART_INF_F;
+            continue;
+        }
+        float dot = 0;
+        for (int j = lane; j < 256; j += 32)
+            dot += op.q.data[base+j] * op.k.data[(t*2+h/8)*256+j];
+        for (int delta = 16; delta; delta /= 2)
+            dot += __shfl_down_sync(0xffffffffu, dot, delta);
+        if (!lane) weight[t] = bf16(dot) / 16.f;
+    }
+    __syncthreads();
+    using Reduce = cub::BlockReduce<float, 256>;
+    __shared__ typename Reduce::TempStorage storage;
+    __shared__ float peak, denominator;
+    float high = -CUDART_INF_F;
+    for (int t = d; t <= pos; t += 256) high = fmaxf(high, weight[t]);
+    high = Reduce(storage).Reduce(high, Maximum{});
+    if (d == 0) peak = high;
+    __syncthreads();
+    float sum = 0;
+    for (int t = d; t <= pos; t += 256) {
+        weight[t] = weight[t] == -CUDART_INF_F ? 0.f : expf(weight[t] - peak);
+        sum += weight[t];
+    }
+    sum = Reduce(storage).Sum(sum);
+    if (d == 0) denominator = sum;
+    __syncthreads();
+    for (int t = d; t <= pos; t += 256)
+        weight[t] = denominator > 0 ? bf16(__fdiv_rn(weight[t], denominator)) : 0.f;
+    __syncthreads();
+
+    float acc = 0;
+    for (int t = 0; t <= pos; ++t)
+        if (weight[t] != 0.f) acc += weight[t] * op.v.data[(t*2+h/8)*256+d];
+    const float g = bf16(__frcp_rn(1.f + expf(-gate[base+d])));
+    op.output.data[base+d] = bf16(bf16(acc) * g);
+}
+
 } // namespace
 
-cudaError_t launch_indexer(Indexer op, cudaStream_t stream) noexcept {
+cudaError_t launch_native_qk(MixView<float> rows, MixView<const __nv_bfloat16> norm,
+    int heads, int position, cudaStream_t stream) noexcept {
+    if ((heads != 2 && heads != 16) || position < 0 || position >= 4096 ||
+        !valid(rows, heads*256) || !valid(norm, 256) || overlaps(rows, norm))
+        return cudaErrorInvalidValue;
+    launch_grouped_rmsnorm_fp32(rows.data, rows.data, norm.data, heads, 1, 256, 1e-6f, stream, true);
+    if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+    index_rope<<<heads,32,0,stream>>>(rows.data, position, 1, 256, true);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_indexer(Indexer op, cudaStream_t stream, bool native) noexcept {
     if (!geometry(op.start, op.tokens, op.capacity)) return cudaErrorInvalidValue;
     const int t = op.tokens, groups = op.capacity/4;
     if (!valid(op.projected, t*640) || !valid(op.q_norm, 128) || !valid(op.k_norm, 128) ||
@@ -149,20 +229,20 @@ cudaError_t launch_indexer(Indexer op, cudaStream_t stream) noexcept {
     const int first = op.start/4;
     const int count = (op.start+t)/4 - first;
     if (count) {
-        pool_keys<<<count,128,0,stream>>>(op);
+        pool_keys<<<count,128,0,stream>>>(op, native);
         if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
         float* keys = op.keys.data + first*128;
-        launch_grouped_rmsnorm_fp32(keys, keys, op.k_norm.data, count, 1, 128, 1e-6f, stream);
+        launch_grouped_rmsnorm_fp32(keys, keys, op.k_norm.data, count, 1, 128, 1e-6f, stream, native);
         if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
-        index_rope<<<dim3(1,count),32,0,stream>>>(keys, first*4, 4);
+        index_rope<<<dim3(1,count),32,0,stream>>>(keys, first*4, 4, 128, native);
         if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
     }
     split_rows<<<t,128,0,stream>>>(op);
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
     auto* q = op.queries.data;
-    launch_grouped_rmsnorm_fp32(q, q, op.q_norm.data, t*4, 1, 128, 1e-6f, stream);
+    launch_grouped_rmsnorm_fp32(q, q, op.q_norm.data, t*4, 1, 128, 1e-6f, stream, native);
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
-    index_rope<<<dim3(4,t),32,0,stream>>>(q, op.start, 1);
+    index_rope<<<dim3(4,t),32,0,stream>>>(q, op.start, 1, 128, native);
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
     group_scores<<<dim3(groups,t),32,0,stream>>>(op);
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
@@ -170,14 +250,20 @@ cudaError_t launch_indexer(Indexer op, cudaStream_t stream) noexcept {
     return cudaGetLastError();
 }
 
-cudaError_t launch_selected_attention(SelectedAttention op, cudaStream_t stream) noexcept {
+cudaError_t launch_selected_attention(SelectedAttention op, cudaStream_t stream,
+    MixView<const float> native_gate) noexcept {
     if (!geometry(op.start, op.tokens, op.capacity)) return cudaErrorInvalidValue;
     if (!valid(op.q, op.tokens*4096) || !valid(op.k, op.capacity*512) ||
         !valid(op.v, op.capacity*512) || !valid(op.ids, op.tokens*2051) ||
         !valid(op.output, op.tokens*4096) ||
         !disjoint(op.q, op.k, op.v, op.ids, op.output))
         return cudaErrorInvalidValue;
-    attend<<<dim3(16,op.tokens),256,0,stream>>>(op);
+    if (native_gate.data || native_gate.count) {
+        if (!valid(native_gate, op.tokens*4096) ||
+            !disjoint(native_gate, op.q, op.k, op.v, op.ids, op.output))
+            return cudaErrorInvalidValue;
+        native_attend<<<dim3(16,op.tokens),256,0,stream>>>(op, native_gate.data);
+    } else attend<<<dim3(16,op.tokens),256,0,stream>>>(op);
     return cudaGetLastError();
 }
 

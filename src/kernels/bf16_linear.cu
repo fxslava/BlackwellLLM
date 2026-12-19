@@ -10,7 +10,7 @@ __device__ __forceinline__ float gemv_to_fp32(__half v)        { return __half2f
 // ============================================================================
 // ЭТАЛОННОЕ ЯДРО GEMV ДЛЯ ПОЛОВИННЫХ ТИПОВ (Warp-Level Reduction) - МАКСИМАЛЬНАЯ ТОЧНОСТЬ
 // ============================================================================
-template <typename WT>
+template <typename WT, bool Round = false>
 __global__ void half_gemv_warp_kernel(const WT* __restrict__ W_half,
                                       const float* __restrict__ X,
                                       float* __restrict__ Y,
@@ -55,7 +55,8 @@ __global__ void half_gemv_warp_kernel(const WT* __restrict__ W_half,
     if (lane == 0) {
         // 🎯 ИСПРАВЛЕНО: Пишем чистый FP32 без искусственного урезания до BF16!
         // Теперь Softmax механизма внимания получит идеальные, неискаженные данные.
-        Y[row] = dot;
+        if constexpr (Round) Y[row] = __bfloat162float(__float2bfloat16_rn(dot));
+        else Y[row] = dot;
     }
 }
 
@@ -105,6 +106,21 @@ void launch_bf16_gemv_batched(const void* d_W_bf16, const float* d_X, float* d_Y
         d_X, d_Y, M, K
     );
 }
+
+#ifdef BLACKWELL_Q4_DRAFTS
+void launch_bf16_gemv_batched(const void* w, const float* x, float* y, size_t m, size_t k,
+                              size_t tokens, cudaStream_t stream, bool native)
+{
+    if (!native) {
+        launch_bf16_gemv_batched(w, x, y, m, k, tokens, stream);
+        return;
+    }
+    if (!m || !tokens) return;
+    dim3 grid(static_cast<unsigned>((m + 7) / 8), static_cast<unsigned>(tokens));
+    half_gemv_warp_kernel<__nv_bfloat16,true><<<grid,256,0,stream>>>(
+        static_cast<const __nv_bfloat16*>(w), x, y, m, k);
+}
+#endif
 
 // FP16 вариант: lm_head/embed у AWQ-чекпойнтов хранятся в half
 void launch_fp16_gemv_kernel(const void* d_W_fp16,

@@ -58,3 +58,10 @@ void launch_rmsnorm_fp16_kernel(const float* d_input,
 void launch_grouped_rmsnorm_fp32(const float* x, float* y, const void* weights,
                                  size_t tokens, size_t groups, size_t width,
                                  float eps, cudaStream_t stream);
+
+#ifdef BLACKWELL_Q4_DRAFTS
+// Native consumes BF16-grid input in float storage and rounds only after weighting.
+void launch_grouped_rmsnorm_fp32(const float* x, float* y, const void* weights,
+                                 size_t tokens, size_t groups, size_t width,
+                                 float eps, cudaStream_t stream, bool native);
+#endif

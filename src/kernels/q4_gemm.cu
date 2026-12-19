@@ -1,4 +1,5 @@
 #include "q4_gemm.cuh"
+#include "q4_activation.h"
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cfloat>
@@ -81,7 +82,7 @@ __device__ float local_scale(float peak, float global) {
     return fminf(448.0f, fmaxf(0x1p-9f, local));
 }
 
-__global__ void quantize(Nvfp4Activation op) {
+__global__ void quantize(Nvfp4Activation op, bool native) {
     // Eight lanes per block of 16. The loop bound is a multiple of eight
     // even for the final partial warp, so every subgroup has all its peers.
     const size_t pairs = op.packed.bytes;
@@ -103,8 +104,9 @@ __global__ void quantize(Nvfp4Activation op) {
         const __nv_fp4x2_e2m1 codes(make_float2(product(x, inv), product(y, inv)));
         op.packed.data[i] = codes.__x;
         const float2 values = static_cast<float2>(codes);
-        op.restored.data[2*i] = product(values.x, scale);
-        op.restored.data[2*i + 1] = product(values.y, scale);
+        const float factor = native ? static_cast<float>(local) : scale;
+        op.restored.data[2*i] = product(values.x, factor);
+        op.restored.data[2*i + 1] = product(values.y, factor);
     }
 }
 
@@ -115,7 +117,7 @@ __global__ void check_scales(const float* scales, size_t count, int* invalid) {
     }
 }
 
-template<class Sum>
+template<class Sum, bool Native = false>
 __device__ void accumulate(E2m1Gemm op) {
     if (*op.invalid_scale.data) return;
     const size_t m = op.m, n = op.n, k = op.k;
@@ -132,8 +134,11 @@ __device__ void accumulate(E2m1Gemm op) {
             __nv_fp4x2_e2m1 pair;
             pair.__x = weights[j];
             const float2 w = static_cast<float2>(pair);
-            const float scale = scales[j / 8] * op.global_scale;
-            if constexpr (sizeof(Sum) == sizeof(float)) {
+            const float scale = Native ? scales[j / 8] : scales[j / 8] * op.global_scale;
+            if constexpr (Native) {
+                sum = fmaf(x[2*j], w.x * scale, sum);
+                sum = fmaf(x[2*j + 1], w.y * scale, sum);
+            } else if constexpr (sizeof(Sum) == sizeof(float)) {
                 sum = fmaf(x[2*j] * op.input_scale, w.x * scale, sum);
                 sum = fmaf(x[2*j + 1] * op.input_scale, w.y * scale, sum);
             } else {
@@ -145,26 +150,34 @@ __device__ void accumulate(E2m1Gemm op) {
         // Even a short last group participates with zero in the unused lanes.
         for (int delta = lanes / 2; delta; delta /= 2)
             sum += __shfl_down_sync(0xffffffffu, sum, delta);
-        if (lane == 0) op.y.data[i] = float(sum);
+        if (lane == 0) {
+            if constexpr (Native) {
+                const float alpha = __fmul_rn(op.input_scale, op.global_scale);
+                op.y.data[i] = activation::bf16(__fmul_rn(sum, alpha));
+            } else op.y.data[i] = float(sum);
+        }
     }
 }
 
 // Retain the original kernel name for hardware-order trace consumers.
 __global__ void gemm(E2m1Gemm op) { accumulate<float>(op); }
 __global__ void gemm64(E2m1Gemm op) { accumulate<double>(op); }
+__global__ void gemm_native(E2m1Gemm op) { accumulate<float,true>(op); }
 
 } // namespace
 
-cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream) noexcept {
+cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream, bool native) noexcept {
     if (!valid(op)) return cudaErrorInvalidValue;
     auto err = cudaMemsetAsync(op.invalid.data, 0, sizeof(int), stream);
     if (err != cudaSuccess) return err;
-    quantize<<<blocks(op.packed.bytes, threads), threads, 0, stream>>>(op);
+    quantize<<<blocks(op.packed.bytes, threads), threads, 0, stream>>>(op, native);
     return cudaGetLastError();
 }
 
-cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64) noexcept {
-    if (!valid(op)) return cudaErrorInvalidValue;
+cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64, bool native) noexcept {
+    if (!valid(op) || (native && (fp64 || !(op.input_scale * op.global_scale > 0) ||
+                                  !std::isfinite(op.input_scale * op.global_scale))))
+        return cudaErrorInvalidValue;
     auto err = cudaMemsetAsync(op.invalid_scale.data, 0, sizeof(int), stream);
     if (err != cudaSuccess) return err;
     const size_t count = op.block_scales.bytes / sizeof(float);
@@ -172,7 +185,8 @@ cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64) noexce
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
     const auto grid = blocks(op.y.bytes / sizeof(float), warps);
-    if (fp64) gemm64<<<grid, threads, 0, stream>>>(op);
+    if (native) gemm_native<<<grid, threads, 0, stream>>>(op);
+    else if (fp64) gemm64<<<grid, threads, 0, stream>>>(op);
     else gemm<<<grid, threads, 0, stream>>>(op);
     return cudaGetLastError();
 }

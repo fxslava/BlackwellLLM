@@ -54,7 +54,7 @@ public:
     template<class Prepare, class GPU, class Status>
     std::array<size_t,8> run(moe::ExpertCache& cache, cudaStream_t stream, size_t layer,
             std::span<const int> ids, const float* x, float* down, Prepare&& prepare,
-            GPU&& gpu, Status&& status, std::stop_token stop) {
+            GPU&& gpu, Status&& status, std::stop_token stop, bool native) {
         if (running_ || !x || !down || ids.size()!=8) throw std::logic_error("Invalid hybrid row");
         running_ = true;
         struct Guard { bool& active; ~Guard() { active = false; } } guard{running_};
@@ -105,7 +105,7 @@ public:
                     const size_t first = count*i/lanes, length = count*(i+1)/lanes-first;
                     pending[i] = teams_[i]->submit_batch(std::span(records).subspan(first,length),
                         input,io_.output().subspan(first*width,length*width),
-                        cpu::Isa::ordered,stop,&times[i]);
+                        native ? cpu::Isa::native : cpu::Isa::ordered,stop,&times[i]);
                 }
                 row.dispatch_us = elapsed(start);
             }

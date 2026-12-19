@@ -21,7 +21,12 @@ struct Indexer {
 // Before append, keys[0:p/4] and tail[0:p%4] are live. After append the
 // same rule applies at p+T. Reset at p=0 ignores all old contents. Lower
 // group index wins exact ties. The last three IDs hold the unpooled tail.
-[[nodiscard]] cudaError_t launch_indexer(Indexer op, cudaStream_t stream) noexcept;
+[[nodiscard]] cudaError_t launch_indexer(Indexer op, cudaStream_t stream, bool native = false) noexcept;
+
+// Q4 full-attention head prep. In-place unit-offset normalization followed
+// by partial RoPE, with BF16 round trips through float buffers.
+[[nodiscard]] cudaError_t launch_native_qk(MixView<float> rows, MixView<const __nv_bfloat16> norm,
+    int heads, int position, cudaStream_t stream) noexcept;
 
 struct SelectedAttention {
     int start, tokens, capacity;
@@ -32,6 +37,9 @@ struct SelectedAttention {
 
 // Q and K are already normalized and rotated. Append KV through p+T before
 // launching. Set semantics, physical order, no reads of masked or future KV.
-[[nodiscard]] cudaError_t launch_selected_attention(SelectedAttention op, cudaStream_t stream) noexcept;
+// Supplying a native gate selects BF16 score/probability/output boundaries
+// and includes the final BF16 sigmoid multiply. Without it return FP32 pre-gate.
+[[nodiscard]] cudaError_t launch_selected_attention(SelectedAttention op, cudaStream_t stream,
+    MixView<const float> native_gate = {}) noexcept;
 
 } // namespace blackwell::qwen4

@@ -6,6 +6,9 @@ namespace blackwell { namespace ssm {
 // ----------------------------------------------------------------------------
 // numerically-stable softplus and silu (device).
 // ----------------------------------------------------------------------------
+__device__ __forceinline__ float round_bf16(float x) {
+    return __bfloat162float(__float2bfloat16_rn(x));
+}
 __device__ __forceinline__ float softplus_stable(float x) {
     // log1p(exp(x)) with the large-x linear branch to avoid exp() overflow.
     return x > 20.0f ? x : log1pf(__expf(x));
@@ -17,6 +20,7 @@ __device__ __forceinline__ float silu(float x) {
 // ============================================================================
 // 1. Causal depthwise conv1d — one thread per channel.
 // ============================================================================
+template<bool Native>
 __global__ void causal_conv1d_update_kernel(const float* __restrict__ x_new,
                                             float* __restrict__ conv_state,
                                             const float* __restrict__ weight,
@@ -41,7 +45,10 @@ __global__ void causal_conv1d_update_kernel(const float* __restrict__ x_new,
     for (int j = 0; j < K - 2; ++j) sc[j] = sc[j + 1];
     if (K >= 2) sc[K - 2] = xc;
 
-    out[c] = apply_silu ? silu(acc) : acc;
+    // Native conv1d and its subsequent activation each return BF16.
+    if constexpr (Native) acc = round_bf16(acc);
+    const float y = apply_silu ? silu(acc) : acc;
+    out[c] = Native ? round_bf16(y) : y;
 }
 
 // ============================================================================
@@ -162,7 +169,7 @@ void launch_causal_conv1d_update(const float* d_x_new, float* d_conv_state,
                                  bool apply_silu, cudaStream_t stream) {
     const int threads = 256;
     const int blocks  = (conv_dim + threads - 1) / threads;
-    causal_conv1d_update_kernel<<<blocks, threads, 0, stream>>>(
+    causal_conv1d_update_kernel<false><<<blocks, threads, 0, stream>>>(
         d_x_new, d_conv_state, d_weight, d_bias, d_out,
         conv_dim, kernel_width, apply_silu);
 }
@@ -412,9 +419,12 @@ __global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ in,
     if (i < n) out[i] = __bfloat162float(in[i]);
 }
 
+template<bool Native>
 __global__ void sigmoid_inplace_kernel(float* __restrict__ x, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = 1.0f / (1.0f + __expf(-x[i]));
+    if (i >= n) return;
+    const float y = 1.0f / (1.0f + __expf(-x[i]));
+    x[i] = Native ? round_bf16(y) : y;
 }
 
 // One block per (value head, token); blockDim.x = head_dim. L2-normalizes the
@@ -465,7 +475,7 @@ __global__ void split_norm_broadcast_kernel(const float* __restrict__ qkv,
 }
 
 // Normalize, scale by gamma, then apply the model-specific output gate.
-template<bool Sigmoid>
+template<bool Sigmoid, bool Native = false>
 __global__ void gated_rmsnorm_per_head_kernel(const float* __restrict__ x,
                                               const float* __restrict__ z,
                                               const float* __restrict__ gamma,
@@ -475,14 +485,17 @@ __global__ void gated_rmsnorm_per_head_kernel(const float* __restrict__ x,
     const int t = threadIdx.x;
     if (t >= dv) return;
     // Qwen3.5 RMSNormGated: normalize FIRST, scale by gamma, THEN apply the gate.
-    const float xv = x[h * dv + t];
+    const float xv = Native ? round_bf16(x[h * dv + t]) : x[h * dv + t];
     __shared__ float red[1024];
     red[t] = xv * xv; __syncthreads();
     for (int s = blockDim.x >> 1; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; __syncthreads(); }
     const float inv = rsqrtf(red[0] / dv + eps);
-    const float normed = xv * inv * gamma[t];
+    // GDN rounds the normalized value *before* gamma, unlike attention
+    // RMSNorm. Its output gate uses FP32 sigmoid, then a final BF16 cast.
+    const float normed = Native ? round_bf16(round_bf16(xv * inv) * gamma[t]) : xv * inv * gamma[t];
     const float gate = z[h * dv + t];
-    out[h * dv + t] = normed * (Sigmoid ? 1.f / (1.f + __expf(-gate)) : silu(gate));
+    const float y = normed * (Sigmoid ? 1.f / (1.f + __expf(-gate)) : silu(gate));
+    out[h * dv + t] = Native ? round_bf16(y) : y;
 }
 
 void launch_bf16_to_f32(const void* d_in_bf16, float* d_out, int n, cudaStream_t stream) {
@@ -492,7 +505,7 @@ void launch_bf16_to_f32(const void* d_in_bf16, float* d_out, int n, cudaStream_t
 }
 void launch_sigmoid_inplace(float* d_x, int n, cudaStream_t stream) {
     const int threads = 256, blocks = (n + threads - 1) / threads;
-    sigmoid_inplace_kernel<<<blocks, threads, 0, stream>>>(d_x, n);
+    sigmoid_inplace_kernel<false><<<blocks, threads, 0, stream>>>(d_x, n);
 }
 void launch_ssm_split_norm_broadcast(const float* d_qkv, float* d_q_out, float* d_k_out,
                                      float* d_v_out, int num_key_heads, int num_value_heads,
@@ -520,5 +533,19 @@ void launch_sigmoid_rmsnorm_per_head(const float* d_x, const float* d_z, const f
                                    cudaStream_t stream) {
     gated_rmsnorm_per_head_kernel<true><<<num_heads, dv, 0, stream>>>(d_x, d_z, d_gamma, d_out, dv, eps);
 }
+
+#ifdef BLACKWELL_Q4_DRAFTS
+void launch_q4_gdn_inputs(const float* raw, float* history, const float* conv,
+                          float* qkv, float* beta, cudaStream_t stream) {
+    causal_conv1d_update_kernel<true><<<32, 256, 0, stream>>>(
+        raw, history, conv, nullptr, qkv, 8192, 4, true);
+    sigmoid_inplace_kernel<true><<<1, 32, 0, stream>>>(beta, 32);
+}
+
+void launch_q4_gdn_norm(const float* x, const float* z, const float* gamma,
+                        float* out, cudaStream_t stream) {
+    gated_rmsnorm_per_head_kernel<true, true><<<32, 128, 0, stream>>>(x, z, gamma, out, 128, 1.e-6f);
+}
+#endif
 
 }} // namespace blackwell::ssm

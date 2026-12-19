@@ -150,7 +150,7 @@ public:
     template<class Prepare, class Consume>
     std::array<size_t,8> hybrid_dispatch(size_t layer, std::span<const int> ids,
             std::span<const float> scores, const float* x, float* down, int* flags,
-            Prepare&& prepare, Consume&& consume, std::stop_token stop = {}) {
+            Prepare&& prepare, Consume&& consume, std::stop_token stop = {}, bool native = false) {
         if (!hybrid() || !flags) throw std::logic_error("Missing hybrid runtime or status");
         validate(ids,scores);
         return hybrid_->run(cache_,stream(),layer,ids,x,down,[&] {
@@ -158,7 +158,7 @@ public:
             fence_inputs();
         },[&](size_t ordinal,int id,const uint8_t* src,float* dst) {
             consume(id,src,dst,flags+flags_per_expert*ordinal);
-        },[&] { check_batch(flags); },stop);
+        },[&] { check_batch(flags); },stop,native);
     }
 
 private:

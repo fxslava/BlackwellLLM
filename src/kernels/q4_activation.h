@@ -1,5 +1,10 @@
 #pragma once
+#include <bit>
 #include <cmath>
+#include <limits>
+#ifdef __CUDACC__
+#include <cuda_bf16.h>
+#endif
 
 namespace blackwell::qwen4::activation {
 #ifdef __CUDACC__
@@ -20,7 +25,13 @@ Q4_INLINE float divide(float a, float b) {
 
 // NumPy FP32 rational approximation from npy_simd_data.h. See NUMPY-LICENSE.txt.
 Q4_INLINE float exponential(float x) {
-    if (x >= 88.72283935546875f) return INFINITY;
+    if (x >= 88.72283935546875f) {
+#ifdef __CUDA_ARCH__
+        return __int_as_float(0x7f800000);
+#else
+        return std::numeric_limits<float>::infinity();
+#endif
+    }
     if (x <= -103.972084f) return 0;
     float n = rintf(x * 1.4426950408889634f);
     float t = fmaf(n, -0.693145752f, x);
@@ -36,6 +47,23 @@ Q4_INLINE float exponential(float x) {
 
 Q4_INLINE float swiglu(float gate, float up) {
     return divide(gate, 1.f + exponential(-gate)) * up;
+}
+
+// Keep the decoder's float views while rounding at BF16 storage boundaries.
+Q4_INLINE float bf16(float x) {
+#ifdef __CUDA_ARCH__
+    return __bfloat162float(__float2bfloat16_rn(x));
+#else
+    const auto bits = std::bit_cast<unsigned>(x);
+    if ((bits & 0x7f800000u) == 0x7f800000u) return x;
+    return std::bit_cast<float>((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+#endif
+}
+
+// Gate and up are already rounded by the projection. Upstream materializes
+// SiLU before multiplication and the product before the down quantizer.
+Q4_INLINE float native_swiglu(float gate, float up) {
+    return bf16(bf16(divide(gate, 1.f + exponential(-gate))) * up);
 }
 
 #undef Q4_INLINE

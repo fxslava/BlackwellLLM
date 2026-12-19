@@ -14,9 +14,9 @@ struct Scratch {
 
 // same_input requires a completed previous row on the same immutable activation.
 void prepare(Scratch&, std::span<const uint8_t> record, std::span<const float> x,
-             bool fused, bool same_input = false);
+             bool fused, bool same_input, Isa);
 void gate_up(const Scratch&, Result&, size_t worker, size_t count, Isa);
-void prepare_down(Scratch&, const Result&);
+void prepare_down(Scratch&, const Result&, Isa);
 void down(const Scratch&, Result&, size_t worker, size_t count, Isa);
 
 } // namespace blackwell::qwen4::cpu::detail

@@ -189,4 +189,14 @@ void launch_sigmoid_rmsnorm_per_head(
     const float* d_x, const float* d_z, const float* d_gamma, float* d_out,
     int num_heads, int dv, float eps, cudaStream_t stream = 0);
 
+#ifdef BLACKWELL_Q4_DRAFTS
+// Native Q4 activation boundaries. Float storage, single token, 8192
+// channels with 4 taps, 32 beta values and 32 heads of 128 values.
+// Q/K normalization, decay and recurrent state remain FP32.
+void launch_q4_gdn_inputs(const float* raw, float* history, const float* conv,
+                          float* qkv, float* beta, cudaStream_t stream);
+void launch_q4_gdn_norm(const float* x, const float* z, const float* gamma,
+                        float* out, cudaStream_t stream);
+#endif
+
 }} // namespace blackwell::ssm

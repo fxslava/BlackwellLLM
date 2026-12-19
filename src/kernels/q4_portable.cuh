@@ -2,7 +2,7 @@
 #include "q4_ple.cuh"
 #include "q4_indexer.cuh"
 
-// Internal arithmetic policy for the four-row FP32 verification contract.
+// Internal arithmetic helpers for four-row NumPy replay and BF16 execution.
 // The owning decoder supplies validated views and orders all operations
 // on its legacy expert stream. No external runtime or reference data.
 namespace blackwell::qwen4::portable {
@@ -16,7 +16,10 @@ void linear(const float* raw, const float* a, const float* b, const float* z,
             float* history, float* state, float* qkv, float* output);
 void prepare(float* x, const Bf* w, int heads, int position);
 void attend(SelectedAttention op, const float* gate);
-void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream = nullptr);
+void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream = nullptr,
+            bool native = false);
+void round_scores(float* scores);
+void scatter_bf16(const float* row, const int* rank, const float* scores, float* routed, cudaStream_t stream);
 void scores(const float* logits, const int* ids, float* weights);
-void finish(const float* routed, float* shared, const float* scalar, float* result);
+void finish(const float* routed, float* shared, const float* scalar, float* result, bool native = false);
 } // namespace blackwell::qwen4::portable

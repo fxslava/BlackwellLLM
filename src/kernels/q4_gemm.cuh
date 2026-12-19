@@ -22,13 +22,16 @@ struct Nvfp4Activation {
     GemmView<const float> x;              // [m,k]
     GemmView<uint8_t> packed;             // [m,k/2], low nibble first
     GemmView<uint8_t> scales;             // [m,k/16], E4M3FN
-    GemmView<float> restored;             // [m,k], pass to GEMM with input_scale=1
+    GemmView<float> restored;             // [m,k], local-only when native
     GemmView<int> invalid;                // [1], overwritten on each launch
 };
 
 // Caller owns views through stream completion. Success means queued.
 // Nonfinite X sets invalid=1. Discard all outputs unless invalid=0.
-[[nodiscard]] cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream) noexcept;
+// Native restores codes with local scales only. Pass the original input_scale
+// to the corresponding GEMM in this mode, otherwise pass 1.
+[[nodiscard]] cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream,
+                                                  bool native = false) noexcept;
 
 struct E2m1Gemm {
     int m, n, k;                           // positive, k divisible by 16
@@ -44,6 +47,9 @@ struct E2m1Gemm {
 // Success means enqueued. Check invalid_scale after completion BEFORE using Y.
 // 1 = invalid block scale anywhere, Y unchanged. 0 = Y written.
 // fp64 widens only the dot accumulator for gate/up and the portable NumPy contract.
-[[nodiscard]] cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64 = false) noexcept;
+// Native uses local scales in the FP32 dot, applies both tensor scales once
+// and rounds to BF16. It is mutually exclusive with the fp64 diagnostic.
+[[nodiscard]] cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64 = false,
+                                          bool native = false) noexcept;
 
 } // namespace blackwell::qwen4

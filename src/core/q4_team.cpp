@@ -123,7 +123,7 @@ struct Team::Impl {
             for (size_t r = 0; r < rows; ++r) {
                 if (worker == 0) j.attempt([&] {
                     const auto begin = j.timing ? Clock::now() : Clock::time_point{};
-                    detail::prepare(scratch, j.records[r].bytes(), j.input, true, r != 0);
+                    detail::prepare(scratch, j.records[r].bytes(), j.input, true, r != 0, j.isa);
                     if (j.timing) j.timing->prepare_us +=
                         std::chrono::duration<double, std::micro>(Clock::now()-begin).count();
                 });
@@ -131,7 +131,7 @@ struct Team::Impl {
                 j.attempt([&] { detail::gate_up(scratch, result, worker, count, j.isa); });
                 phase.arrive_and_wait();
                 if (worker == 0)
-                    j.attempt([&] { detail::prepare_down(scratch, result); });
+                    j.attempt([&] { detail::prepare_down(scratch, result, j.isa); });
                 phase.arrive_and_wait();
                 j.attempt([&] { detail::down(scratch, result, worker, count, j.isa); });
                 phase.arrive_and_wait();

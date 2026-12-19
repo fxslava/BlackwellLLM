@@ -36,3 +36,9 @@ void launch_bf16_gemv_batched(const void* d_W_bf16,
 // Caller-stream variant with identical layouts and reduction order.
 void launch_bf16_gemv_batched(const void* weights, const float* x, float* y,
                               size_t M, size_t K, size_t num_tokens, cudaStream_t stream);
+
+#ifdef BLACKWELL_Q4_DRAFTS
+// Same FP32 reduction, optionally round the final output to the BF16 grid.
+void launch_bf16_gemv_batched(const void* weights, const float* x, float* y,
+                              size_t M, size_t K, size_t num_tokens, cudaStream_t stream, bool native);
+#endif

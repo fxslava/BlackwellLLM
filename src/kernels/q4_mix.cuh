@@ -61,11 +61,12 @@ struct HcRead {
     MixView<float> mixed, injection;                   // [T,H], [T,4]
 };
 
-[[nodiscard]] cudaError_t launch_hc_read(HcRead op, cudaStream_t stream) noexcept;
+// Native uses BF16-grid values in FP32 storage at each upstream BF16 boundary.
+[[nodiscard]] cudaError_t launch_hc_read(HcRead op, cudaStream_t stream, bool native = false) noexcept;
 
 // Disjoint FP32 [T,4,H] result = original x + [T,4] injection * [T,H] block.
 [[nodiscard]] cudaError_t launch_hc_join(MixView<const float> x, MixView<const float> block,
     MixView<const float> injection, MixView<float> result, int tokens, int width,
-    cudaStream_t stream) noexcept;
+    cudaStream_t stream, bool native = false) noexcept;
 
 } // namespace blackwell::qwen4

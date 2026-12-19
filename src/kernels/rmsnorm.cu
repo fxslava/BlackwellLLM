@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <type_traits>
 
 // Распаковка/защелкивание половинных типов для шаблонного RMSNorm
 __device__ __forceinline__ float rms_to_fp32(__nv_bfloat16 v) { return __bfloat162float(v); }
@@ -11,8 +12,9 @@ __device__ __forceinline__ float rms_latch(float v, __half*)        { return __h
 
 #define RMSNORM_BLOCK_SIZE 256
 
-// Нативная редукция суммы внутри варпа в double
-__inline__ __device__ double warp_reduce_sum_double(double val) {
+// Warp and block reduction in the caller's accumulator type.
+template<class T>
+__inline__ __device__ T rms_warp_sum(T val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         val += __shfl_xor_sync(0xFFFFFFFF, val, offset);
@@ -20,21 +22,21 @@ __inline__ __device__ double warp_reduce_sum_double(double val) {
     return val;
 }
 
-// Редукция суммы по всему блоку в double
-__inline__ __device__ double block_reduce_sum_double(double val, double* shared_warp_sums) {
+template<class T>
+__inline__ __device__ T rms_block_sum(T val, T* shared_warp_sums) {
     int warp_id = threadIdx.x >> 5;
     int lane_id = threadIdx.x & 31;
 
-    val = warp_reduce_sum_double(val);
+    val = rms_warp_sum(val);
 
     if (lane_id == 0) {
         shared_warp_sums[warp_id] = val;
     }
     __syncthreads();
 
-    double warp_val = (threadIdx.x < (RMSNORM_BLOCK_SIZE / 32)) ? shared_warp_sums[lane_id] : 0.0;
+    T warp_val = (threadIdx.x < (RMSNORM_BLOCK_SIZE / 32)) ? shared_warp_sums[lane_id] : T(0);
     if (warp_id == 0) {
-        warp_val = warp_reduce_sum_double(warp_val);
+        warp_val = rms_warp_sum(warp_val);
     }
     return warp_val; 
 }
@@ -64,7 +66,7 @@ __global__ void rmsnorm_residual_bf16_weight_kernel(float* x,
     }
 
     __shared__ double shared_warp_sums[RMSNORM_BLOCK_SIZE / 32];
-    double block_sum_sq = block_reduce_sum_double(thread_sum_sq, shared_warp_sums);
+    double block_sum_sq = rms_block_sum(thread_sum_sq, shared_warp_sums);
 
     __shared__ float s_rsqrt;
     if (threadIdx.x == 0) {
@@ -109,20 +111,27 @@ __global__ void rmsnorm_half_weight_kernel(const float* input,
     const float* cur_input = input + row_offset;
     float* cur_output = output + row_offset;
 
-    // 🎯 Редукция суммы квадратов строго в double
-    double thread_sum_sq = 0.0;
+    // Q4 native grouped norm reduces in FP32 before casting the weighted result.
+    // Preserve the double reduction and reciprocal square root on all other paths.
+    constexpr bool native = GROUPED && !FP32;
+    using Acc = std::conditional_t<native, float, double>;
+    Acc thread_sum_sq = 0;
     for (size_t idx = threadIdx.x; idx < hidden_dim; idx += blockDim.x) {
-        double val = static_cast<double>(cur_input[idx]);
+        Acc val = cur_input[idx];
         thread_sum_sq += val * val;
     }
 
-    __shared__ double shared_warp_sums[RMSNORM_BLOCK_SIZE / 32];
-    double block_sum_sq = block_reduce_sum_double(thread_sum_sq, shared_warp_sums);
+    __shared__ Acc shared_warp_sums[RMSNORM_BLOCK_SIZE / 32];
+    Acc block_sum_sq = rms_block_sum(thread_sum_sq, shared_warp_sums);
 
     __shared__ float s_rsqrt;
     if (threadIdx.x == 0) {
-        double variance = block_sum_sq / static_cast<double>(hidden_dim);
-        s_rsqrt = static_cast<float>(1.0 / sqrt(variance + static_cast<double>(eps)));
+        if constexpr (native) {
+            s_rsqrt = rsqrtf(__fdiv_rn(block_sum_sq, float(hidden_dim)) + eps);
+        } else {
+            double variance = block_sum_sq / static_cast<double>(hidden_dim);
+            s_rsqrt = static_cast<float>(1.0 / sqrt(variance + static_cast<double>(eps)));
+        }
     }
     __syncthreads();
 
@@ -225,3 +234,19 @@ void launch_grouped_rmsnorm_fp32(const float* x, float* y, const void* weights,
         <<<grid, RMSNORM_BLOCK_SIZE, 0, stream>>>(
             x, y, static_cast<const __nv_bfloat16*>(weights), width, eps, true);
 }
+
+#ifdef BLACKWELL_Q4_DRAFTS
+void launch_grouped_rmsnorm_fp32(const float* x, float* y, const void* weights,
+                                 size_t tokens, size_t groups, size_t width,
+                                 float eps, cudaStream_t stream, bool native)
+{
+    if (!native) {
+        launch_grouped_rmsnorm_fp32(x, y, weights, tokens, groups, width, eps, stream);
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(tokens));
+    rmsnorm_half_weight_kernel<__nv_bfloat16, false, false, true>
+        <<<grid, RMSNORM_BLOCK_SIZE, 0, stream>>>(
+            x, y, static_cast<const __nv_bfloat16*>(weights), width, eps, true);
+}
+#endif
