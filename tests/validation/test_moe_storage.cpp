@@ -163,10 +163,15 @@ TEST_F(MoeStorage, FailedReadPreservesResidentExpert) {
 
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "q4_offload.h"
+#include "q4_cpu.h"
+#include "q4_schedule.h"
+#include "q4_transport.h"
+#include "kernels/moe_experts.cuh"
 #include "moe_policy.h"
 
 namespace {
 using blackwell::qwen4::ExclusiveExperts;
+namespace cpu = blackwell::qwen4::cpu;
 using Q4CudaOffload = test_utils::CudaTest;
 
 ExpertCache::Preload synthetic_bank(size_t experts = 2) {
@@ -178,6 +183,85 @@ ExpertCache::Preload synthetic_bank(size_t experts = 2) {
 using blackwell::moe::ExpertPolicy;
 using blackwell::moe::MigrationQueue;
 using Q4CudaMigration = test_utils::CudaStreamTest;
+
+namespace q4 = blackwell::qwen4;
+using q4::HybridMode;
+
+TEST(Q4CpuOffload, HybridAssignmentsMinimizeJoinAcrossEligibleMasks) {
+    std::array<int,8> ids{1,2,7,9,65,123,192,255};
+    q4::HybridConfig cfg{HybridMode::dynamic};
+    for (unsigned hot = 0; hot < 256; ++hot) {
+        for (size_t free : {0u,4u,8u}) {
+            const auto plan = q4::schedule(cfg,ids,hot,free,4);
+            EXPECT_EQ(plan.cpu_mask & hot,0u);
+            EXPECT_EQ(size_t(std::popcount(plan.cpu_mask)),plan.cpu);
+            EXPECT_LE(plan.score,plan.gpu_only_score);
+            EXPECT_EQ(plan.score,3*plan.p50.join_us+plan.p95.join_us);
+            // Equal-size RAM records have the same cost for each cardinality.
+            // Iterate every eligible assignment and break ties by count then ID.
+            uint64_t best = UINT64_MAX;
+            unsigned mask = 0;
+            for (unsigned candidate = 0; candidate < 256; ++candidate) {
+                if (candidate & hot) continue;
+                const auto n = size_t(std::popcount(candidate));
+                const auto fixed = q4::schedule({HybridMode::fixed,n},ids,hot,free,4);
+                ASSERT_EQ(fixed.cpu,n);
+                if (fixed.score < best) {
+                    best = fixed.score;
+                    mask = candidate;
+                }
+            }
+            EXPECT_EQ(plan.score,best);
+            EXPECT_EQ(plan.cpu_mask,mask);
+        }
+    }
+    EXPECT_EQ(q4::schedule({},ids,0,0,4).cpu,0u);
+    EXPECT_EQ(q4::schedule({HybridMode::first,1},ids,0x55,0,4).cpu_mask,0xaau);
+    EXPECT_EQ(q4::schedule(cfg,ids,0,0,0).cpu,0u);
+    EXPECT_EQ(q4::schedule(cfg,ids,0,0,4,10000).cpu,0u);
+    EXPECT_GT(q4::schedule(cfg,ids,0,0,4).cpu,0u);
+    cfg.limit = 2;
+    EXPECT_LE(q4::schedule(cfg,ids,0,0,1).cpu,2u);
+    EXPECT_THROW(q4::schedule(cfg,ids,0,0,5),std::invalid_argument);
+    EXPECT_THROW(q4::schedule(cfg,ids,256,0,4),std::invalid_argument);
+    cfg.threads = 2;
+    EXPECT_THROW(q4::schedule(cfg,ids,0,0,4),std::invalid_argument);
+    cfg.threads = 1;
+    ids[6] = 255;
+    EXPECT_THROW(q4::schedule(cfg,ids,0,0,4),std::invalid_argument);
+}
+
+TEST_F(Q4CudaOffload, SharedActivationAndPartialBatchesFenceReuse) {
+    q4::HybridTransport transfer;
+    constexpr size_t width = 2048;
+    CudaVector<float> x(width), y(8*width+2);
+    x.upload(std::vector<float>(width,6));
+    y.upload(std::vector<float>(8*width+2,-1));
+    EXPECT_EQ(transfer.pinned_bytes(),9*width*sizeof(float));
+    EXPECT_THROW(transfer.input(),std::logic_error);
+    EXPECT_THROW(transfer.download(nullptr),std::invalid_argument);
+    transfer.download(x.d_ptr);
+    transfer.drain(); // discard a pending activation
+    for (size_t count = 8; count; --count) {
+        transfer.download(x.d_ptr);
+        EXPECT_THROW(transfer.download(x.d_ptr),std::logic_error);
+        EXPECT_THROW(transfer.upload(y.d_ptr,1),std::logic_error);
+        const auto input = transfer.input();
+        ASSERT_EQ(input.size(),width);
+        ASSERT_EQ(input.back(),6);
+        EXPECT_EQ(transfer.input().data(),input.data());
+        std::fill_n(transfer.output().data(),count*width,float(count));
+        EXPECT_THROW(transfer.upload(y.d_ptr,9),std::invalid_argument);
+        transfer.upload(y.d_ptr+1,count);
+        EXPECT_THROW(transfer.output(),std::logic_error);
+    }
+    transfer.drain();
+    std::vector<float> rows;
+    y.download(rows);
+    EXPECT_EQ(rows.front(),-1);
+    EXPECT_EQ(rows.back(),-1);
+    for (size_t i = 0; i < width*8; ++i) ASSERT_EQ(rows[i+1],float(i/width+1));
+}
 
 TEST(Q4CpuOffload, ProtectionAgeFrequencyAndSequence) {
     EXPECT_THROW(ExpertPolicy(4,3), std::invalid_argument);
@@ -232,6 +316,27 @@ TEST(Q4CpuOffload, BoundedRequestsPromotionAndBackpressure) {
     EXPECT_EQ(queue.state(pending),State::Cancelled);
     EXPECT_EQ(queue.next(),0u);
     EXPECT_THROW(queue.complete(pending),std::logic_error);
+}
+
+TEST_F(Q4CudaMigration, ActiveReaderBlocksOnlyItsOwnMove) {
+    ExpertCache cache(synthetic_bank(4),1,{2});
+    cache.begin_token(1);
+    auto hold = cache.lease_host(0,0);
+    const std::array<int,2> conflict{2,0}, other{1,2};
+    int calls = 0;
+    const auto consume = [&](size_t,const uint8_t*) {
+        ++calls;
+        EXPECT_THROW((void)cache.lease_host(0,3),std::logic_error);
+    };
+    EXPECT_THROW(cache.migrate(0,conflict,stream,consume),std::logic_error);
+    EXPECT_EQ(calls,0);
+    cache.migrate(0,other,stream,consume);
+    EXPECT_EQ(calls,2);
+    EXPECT_EQ(hold.bytes().back(),63);
+    hold = {};
+    cache.migrate(0,conflict,stream,consume);
+    EXPECT_TRUE(cache.on_device(0,0));
+    EXPECT_THROW((void)cache.lease_host(0,0),std::logic_error);
 }
 
 TEST_F(Q4CudaMigration, OneSlotReuseAndSameBatchEviction) {
@@ -373,6 +478,202 @@ TEST_F(Q4CudaOffload, PreloadPadsOnceAndNeverRereadsOnReset) {
     EXPECT_EQ(cache.stats().device_experts, 0u);
     EXPECT_EQ(cache.stats().host_experts, 3u);
     EXPECT_EQ(calls, 3u);
+}
+
+TEST_F(Q4CudaOffload, HostReadersPinOnlyTheirOwnRecord) {
+    blackwell::moe::HostLease survivor;
+    {
+        auto source = synthetic_bank();
+        source.raw_bytes = 55;
+        ExclusiveExperts cache(source, 1);
+        auto first = cache.lease_host(0, 0);
+        auto second = cache.lease_host(0, 0);
+        EXPECT_EQ(first.bytes().data(), second.bytes().data());
+        ASSERT_EQ(first.bytes().size(), 55u);
+        EXPECT_THROW((void)cache.acquire(0, 0), std::logic_error);
+        (void)cache.acquire(0, 1);
+        cache.release();
+        EXPECT_THROW((void)cache.lease_host(0, 1), std::logic_error);
+        EXPECT_EQ(cache.stats().host_leases, 2u);
+        EXPECT_EQ(cache.stats().device_experts, 1u);
+        first = {};
+        EXPECT_THROW((void)cache.acquire(0, 0), std::logic_error);
+        cache.cancel();
+        EXPECT_EQ(second.bytes().back(), 54);
+        second = {};
+        (void)cache.acquire(0, 0);
+        cache.release();
+        EXPECT_TRUE(cache.on_device(0, 0));
+        cache.cancel();
+        survivor = cache.lease_host(0, 0);
+    }
+    ASSERT_EQ(survivor.bytes().size(), 55u);
+    for (size_t i = 0; i < 55; ++i) EXPECT_EQ(survivor.bytes()[i], i);
+}
+
+TEST_F(Q4CudaOffload, WorkerTeamsDrainCancelFailAndRetry) {
+    using Record = blackwell::qwen4::Nvfp4Record;
+    ExpertCache::Preload source{2, 2, Record::raw, 2*Record::stride,
+        [](size_t id, std::span<uint8_t> dst) {
+            test_utils::fill_cpu_expert(dst, false);
+            if (id == 1) dst[Record::pair_offset(0)-1] = 0; // invalid final up scale
+        }};
+    ExclusiveExperts cache(source, 1);
+    EXPECT_THROW((void)cpu::Team(0), std::invalid_argument);
+    std::array<float, 2048> input{6};
+    cpu::Team team(3);
+    ASSERT_TRUE(team.available());
+    EXPECT_THROW((void)team.submit(cache.lease_host(0, 0), {}), std::invalid_argument);
+    auto invalid = team.submit(cache.lease_host(0, 1), input);
+    EXPECT_THROW((void)invalid.get(), std::invalid_argument);
+    EXPECT_EQ(cache.host_completions(0, 1), 0u);
+    EXPECT_TRUE(team.available());
+    std::stop_source stop;
+    stop.request_stop();
+    auto cancelled = team.submit(cache.lease_host(0, 0), input, cpu::Isa::automatic, stop.get_token());
+    EXPECT_THROW((void)cancelled.get(), std::runtime_error);
+    EXPECT_EQ(cache.host_completions(0, 0), 0u);
+    std::future<cpu::Result> pending;
+    {
+        cpu::Team other(1);
+        pending = other.submit(cache.lease_host(0, 0), input);
+        auto retry = team.submit(cache.lease_host(0, 0), input);
+        input.fill(0); // both submissions own their input by now
+        auto result = retry.get();
+        EXPECT_EQ(result.down.front(), -2.109375f);
+        EXPECT_TRUE(team.available());
+        EXPECT_EQ(team.submit(cache.lease_host(0, 0), input).get().down.front(), 0);
+    }
+    // Both records can migrate immediately, even before retrieving pending.
+    EXPECT_EQ(cache.stats().device_experts, 0u);
+    for (int id : {0, 1}) {
+        (void)cache.acquire(0, id);
+        cache.release();
+    }
+    EXPECT_EQ(pending.get().down.front(), -2.109375f);
+    EXPECT_EQ(cache.host_completions(0, 0), 3u);
+}
+
+TEST_F(Q4CudaOffload, BoundedTeamBatchSharesInputAndDrainsBeforeRelease) {
+    using Record = q4::Nvfp4Record;
+    ExpertCache::Preload source{2, 2, Record::raw, 2*Record::stride,
+        [](size_t id, std::span<uint8_t> dst) { test_utils::fill_cpu_expert(dst,id==0); }};
+    ExclusiveExperts cache(source,1);
+    std::array<float,2048> input{6};
+    std::vector<float> rows(8*2048);
+    std::array<blackwell::moe::HostLease,9> leases;
+    for (int i=0; i<9; ++i) leases[i] = cache.lease_host(0,i%2);
+    std::future<void> pending;
+    cpu::BatchTiming times;
+    {
+        cpu::Team team(2);
+        const auto batch = std::span(leases).first(8);
+        EXPECT_THROW(team.submit_batch(batch,input,std::span(rows).first(1),cpu::Isa::automatic),
+                     std::invalid_argument);
+        EXPECT_THROW(team.submit_batch(batch,std::span(rows).first(2048),rows,cpu::Isa::automatic),
+                     std::invalid_argument);
+        rows.resize(9*2048);
+        EXPECT_THROW(team.submit_batch(leases,input,rows,cpu::Isa::automatic),std::invalid_argument);
+        rows.resize(8*2048);
+        pending = team.submit_batch(batch,input,rows,cpu::Isa::automatic,{},&times);
+        EXPECT_THROW(leases[0].bytes(),std::logic_error);
+    }
+    pending.get();
+    EXPECT_LE(times.started,times.finished);
+    for (size_t i=0; i<8; ++i) {
+        EXPECT_EQ(rows[i*2048],i%2 ? -2.109375f : -5.0625f);
+        EXPECT_EQ(rows[i*2048+2047],-rows[i*2048]);
+    }
+    EXPECT_EQ(cache.host_completions(0,0),4u);
+    EXPECT_EQ(cache.host_completions(0,1),4u);
+}
+
+TEST_F(Q4CudaOffload, HybridOneSlotOrderedJoinAbortAndReuse) {
+    using Record = q4::Nvfp4Record;
+    ExpertCache::Preload source{8,8,Record::raw,8*Record::stride,
+        [](size_t id, std::span<uint8_t> dst) { test_utils::fill_cpu_expert(dst,id%2==0); }};
+    if (cpu::resolve(cpu::Isa::ordered) != cpu::Isa::ordered) {
+        EXPECT_THROW(ExclusiveExperts(source,1,{2},{HybridMode::dynamic}),std::runtime_error);
+        return;
+    }
+    constexpr size_t width = 2048;
+    CudaVector<float> x(width), down(8*width), gpu(8*width), join(width), scores(8);
+    CudaVector<int> flags(ExclusiveExperts::batch_flags), ranks(8);
+    std::vector<float> input(width), gpu_rows(8*width);
+    input[0] = 6;
+    std::array<int,8> ids{0,1,2,3,4,5,6,7};
+    std::array<float,8> weights{1,2,3,4,5,6,7,4};
+    for (int j=0; j<8; ++j) {
+        weights[j] /= 32;
+        std::fill_n(gpu_rows.data()+width*j,width,float(10+j));
+    }
+    gpu.upload(gpu_rows);
+    scores.upload(std::vector<float>(weights.rbegin(),weights.rend()));
+    ranks.upload({7,6,5,4,3,2,1,0});
+    enum class Fault { None, Before, Download, Worker, Compute, Status };
+    for (auto mode : {HybridMode::fixed,HybridMode::dynamic,HybridMode::first}) {
+        ExclusiveExperts cache(source,1,{2},{mode,4});
+        auto run = [&](Fault fault) {
+            std::stop_source stop;
+            if (fault == Fault::Before) stop.request_stop();
+            input[0] = fault == Fault::Worker ? std::numeric_limits<float>::infinity() : 6.f;
+            x.upload(input);
+            cache.begin_token(1);
+            return cache.hybrid_dispatch(0,ids,weights,x.d_ptr,down.d_ptr,flags.d_ptr,[&] {
+                if (fault == Fault::Download) stop.request_stop();
+                EXPECT_EQ(cudaMemsetAsync(flags.d_ptr,0,ExclusiveExperts::batch_flags*sizeof(int)),cudaSuccess);
+                EXPECT_EQ(cudaMemsetAsync(join.d_ptr,0,width*sizeof(float)),cudaSuccess);
+            },[&](int id,const uint8_t*,float* out,int* status) {
+                if (fault == Fault::Compute) stop.request_stop();
+                EXPECT_EQ(cudaMemcpyAsync(out,gpu.d_ptr+id*width,width*sizeof(float),
+                                          cudaMemcpyDeviceToDevice,cache.stream()),cudaSuccess);
+                EXPECT_EQ(cudaMemsetAsync(status,fault == Fault::Status ? 1 : 0,
+                         ExclusiveExperts::flags_per_expert*sizeof(int),cache.stream()),cudaSuccess);
+            },stop.get_token());
+        };
+        if (mode == HybridMode::fixed) {
+            ids[7] = 6;
+            EXPECT_THROW(run(Fault::None),std::invalid_argument);
+            ids[7] = 7;
+            EXPECT_EQ(cache.stats().host_leases,0u);
+            for (auto f : {Fault::Before,Fault::Download,Fault::Worker,Fault::Compute,Fault::Status}) {
+                if (f == Fault::Worker) {
+                    EXPECT_THROW(run(f),std::invalid_argument);
+                } else {
+                    EXPECT_THROW(run(f),std::runtime_error);
+                }
+                cache.cancel();
+                EXPECT_EQ(cache.stats().host_experts,8u);
+            }
+        }
+        for (int iter=0; iter<4; ++iter) {
+            const auto offsets = run(Fault::None);
+            const auto plan = cache.last_row().plan;
+            if (mode == HybridMode::fixed) EXPECT_EQ(plan.cpu,4u);
+            if (mode == HybridMode::first) EXPECT_EQ(plan.cpu,8u);
+            EXPECT_EQ(cache.stats().host_experts+cache.stats().device_experts,8u);
+            std::bitset<8> seen;
+            float expected[2]{};
+            for (size_t i=0; i<8; ++i) {
+                ASSERT_LT(offsets[i],8u);
+                EXPECT_FALSE(seen.test(offsets[i]));
+                seen.set(offsets[i]);
+                blackwell::moe::scatter_add(down.d_ptr+width*offsets[i],ranks.d_ptr+i,
+                    scores.d_ptr,1,width,8,join.d_ptr,nullptr);
+                const bool on_cpu = plan.cpu_mask & (1u<<i);
+                if (on_cpu) EXPECT_FALSE(cache.on_device(0,int(i)));
+                const float v = on_cpu ? (i%2 ? -2.109375f : -5.0625f) : float(10+i);
+                expected[0] += weights[i]*v;
+                expected[1] += weights[i]*(on_cpu ? -v : v);
+            }
+            std::vector<float> actual;
+            join.download(actual);
+            for (size_t j=0; j<width; ++j) ASSERT_EQ(actual[j],expected[j%2]);
+        }
+        cache.cancel();
+        EXPECT_EQ(cache.stats().host_experts,8u);
+        EXPECT_EQ(cache.stats().bytes_read,8*Record::raw);
+    }
 }
 
 TEST_F(Q4CudaOffload, ExclusiveOneSlotCancellationAndRetry) {

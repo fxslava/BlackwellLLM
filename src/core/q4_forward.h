@@ -14,6 +14,7 @@
 #include "kernels/ssm_kernels.cuh"
 #include <algorithm>
 #include <functional>
+#include <type_traits>
 #include <string>
 
 namespace blackwell::qwen4 {
@@ -271,57 +272,87 @@ struct Step {
         emit("router", logits, 256);
         emit("ids", ids, 8);
         emit("scores", scores, 8);
-        std::array<int,8> chosen;
-        std::array<float,8> probabilities;
-        check(cudaMemcpy(chosen.data(), ids, sizeof(chosen), cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(probabilities.data(), scores, sizeof(probabilities), cudaMemcpyDeviceToHost));
+        const bool hybrid = experts.hybrid();
+        struct Route {
+            std::array<int,8> ids;
+            std::array<float,8> scores;
+        } route;
+        static_assert(std::is_trivially_copyable_v<Route> && sizeof(Route) == 16*sizeof(float));
+        if (hybrid) {
+            // The two adjacent scratch slices form one router row.
+            check(cudaMemcpy(&route, ids, sizeof(route), cudaMemcpyDeviceToHost));
+        } else {
+            check(cudaMemcpy(route.ids.data(), ids, sizeof(route.ids), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(route.scores.data(), scores, sizeof(route.scores), cudaMemcpyDeviceToHost));
+        }
 
         auto* gate = tmp.take(I);
         auto* up = tmp.take(I);
         auto* mid = tmp.take(I);
         auto* shared = tmp.take(H);
         auto* scalar = tmp.take(1);
-        project(base+"shared_expert.gate_proj", x, gate, I);
-        project(base+"shared_expert.up_proj", x, up, I);
-        if (numpy) portable::swiglu(gate,up,mid,false);
-        else moe::expert_swiglu(gate, up, I, 1, I, mid);
-        check(cudaGetLastError());
-        project(base+"shared_expert.down_proj", mid, shared, H, I);
-        project(base+"shared_expert_gate", x, scalar, 1);
+        const auto project_shared = [&] {
+            project(base+"shared_expert.gate_proj", x, gate, I);
+            project(base+"shared_expert.up_proj", x, up, I);
+            if (numpy) portable::swiglu(gate,up,mid,false);
+            else moe::expert_swiglu(gate, up, I, 1, I, mid);
+            check(cudaGetLastError());
+            project(base+"shared_expert.down_proj", mid, shared, H, I);
+            project(base+"shared_expert_gate", x, scalar, 1);
+        };
+        if (!hybrid) project_shared();
 
         // Visit experts in ascending ID order. Keep the original route rank
         // for scatter_add so its score stays paired with the right expert.
         std::array<int,8> ranks{0,1,2,3,4,5,6,7};
-        std::sort(ranks.begin(), ranks.end(), [&](int a, int b) { return chosen[a] < chosen[b]; });
+        std::sort(ranks.begin(), ranks.end(), [&](int a, int b) { return route.ids[a] < route.ids[b]; });
         std::array<int,8> ordered;
         std::array<float,8> weights;
         for (size_t j = 0; j < ranks.size(); ++j) {
-            ordered[j] = chosen[ranks[j]];
-            weights[j] = probabilities[ranks[j]];
+            ordered[j] = route.ids[ranks[j]];
+            weights[j] = route.scores[ranks[j]];
         }
         auto* routes = tmp.take<int>(8);
         auto* routed = tmp.take(H);
-        auto* down = tmp.take(H);
-        check(cudaMemcpy(routes, ranks.data(), sizeof(ranks), cudaMemcpyHostToDevice));
-        check(cudaMemsetAsync(routed, 0, H*sizeof(float)));
-        size_t j = 0;
+        auto* down = tmp.take(hybrid ? ranks.size()*H : H);
         const auto compute = experts.stream();
         auto* flags = compute ? tmp.take<int>(ExclusiveExperts::batch_flags) : nullptr;
-        if (flags) {
-            // Invalid scales/activations can suppress writes before the batch
-            // status join. Initialize provisional scratch once for all ranks.
-            Scratch region = tmp;
-            region.take(Nvfp4Record::scales);
-            region.take<uint8_t>(H/2 + H/16);
-            region.take(H + 3*I);
-            check(cudaMemsetAsync(down, 0, (region.free.data() - down)*sizeof(float)));
+        const auto prepare = [&] {
+            if (hybrid) project_shared();
+            check(cudaMemcpy(routes, ranks.data(), sizeof(ranks), cudaMemcpyHostToDevice));
+            check(cudaMemsetAsync(routed, 0, H*sizeof(float)));
+            if (flags) {
+                // Invalid scales/activations can suppress writes. Clear all
+                // provisional rows, including flags for unused GPU ranks.
+                Scratch region = tmp;
+                region.take(Nvfp4Record::scales);
+                region.take<uint8_t>(H/2 + H/16);
+                region.take(H + 3*I);
+                check(cudaMemsetAsync(down, 0, (region.free.data() - down)*sizeof(float)));
+            }
+        };
+        if (hybrid) {
+            const auto offsets = experts.hybrid_dispatch(layer, ordered, weights, x, down, flags,
+                prepare, [&](int id, const uint8_t* record, float* row, int* status) {
+                    expert(record, x, row, tmp, compute, experts.factors(layer,id), status);
+                }, stop);
+            // The GPU status join is complete. The batched CPU upload and
+            // these ordered adds share the legacy stream with the residual.
+            for (size_t j = 0; j < ranks.size(); ++j) {
+                moe::scatter_add(down + offsets[j]*H, routes + j, scores, 1, H, 8, routed, nullptr);
+                check(cudaGetLastError());
+            }
+        } else {
+            prepare();
+            size_t j = 0;
+            experts.dispatch(layer, ordered, weights, [&](int id, float, const uint8_t* record) {
+                expert(record, x, down, tmp, compute, experts.factors(layer,id),
+                       flags ? flags+ExclusiveExperts::flags_per_expert*j : nullptr);
+                moe::scatter_add(down, routes + j++, scores, 1, H, 8, routed, compute);
+                check(cudaGetLastError());
+            },stop);
+            if (flags) experts.check_batch(flags);
         }
-        experts.dispatch(layer, ordered, weights, [&](int id, float, const uint8_t* record) {
-            expert(record, x, down, tmp, compute, experts.factors(layer,id), flags ? flags+ExclusiveExperts::flags_per_expert*j : nullptr);
-            moe::scatter_add(down, routes + j++, scores, 1, H, 8, routed, compute);
-            check(cudaGetLastError());
-        },stop);
-        if (flags) experts.check_batch(flags);
         check(cudaMemsetAsync(result, 0, H*sizeof(float)));
         if (numpy) portable::finish(routed,shared,scalar,result);
         else moe::finish_ffn(routed, shared, scalar, 1, H, result);

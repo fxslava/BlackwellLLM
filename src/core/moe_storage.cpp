@@ -251,7 +251,9 @@ void ExpertCache::validate(const ModelConfig& cfg, const SafetensorsLoader& expe
 struct ExpertCache::Impl {
     const std::vector<Bank> banks;
     const size_t count;
-    std::vector<std::unique_ptr<uint8_t[]>> host;
+    std::vector<std::shared_ptr<HostLease::Block>> host;
+    std::shared_ptr<std::atomic<size_t>[]> completions;
+    size_t raw = 0;
     Slot* restore = nullptr; // victim saved in pinned memory if H2D fails
     const size_t stride;
     DeviceBuffer<uint8_t> device;
@@ -277,13 +279,15 @@ struct ExpertCache::Impl {
     }
 
     Impl(const Preload& source, size_t capacity, const MigrationConfig* config)
-        : count(source.experts_per_layer), host(source.records), stride(aligned_stride(source.raw_bytes)),
+        : count(source.experts_per_layer), host(source.records),
+          completions(std::make_shared<std::atomic<size_t>[]>(source.records)), raw(source.raw_bytes),
+          stride(aligned_stride(source.raw_bytes)),
           device(capacity * stride), pinned(2 * (config ? kBatch : 1) * stride), slots(capacity) {
         if (config) migration = std::make_unique<Migration>(source.records, capacity, *config);
         for (size_t n = 0; n < host.size(); ++n) {
-            host[n] = std::make_unique_for_overwrite<uint8_t[]>(stride);
-            source.read(n, {host[n].get(), source.raw_bytes});
-            std::memset(host[n].get() + source.raw_bytes, 0, stride - source.raw_bytes);
+            host[n] = std::make_shared<HostLease::Block>(stride);
+            source.read(n, {host[n]->data.get(), source.raw_bytes});
+            std::memset(host[n]->data.get() + source.raw_bytes, 0, stride - source.raw_bytes);
             ++counters.host_experts;
             counters.bytes_read += source.raw_bytes;
         }
@@ -303,6 +307,13 @@ struct ExpertCache::Impl {
     // Ported from 79af7b8, moe_storage.cpp. The swap path is independent of
     // checkpoint layout. BF16 disk streaming still uses the original reader.
     size_t index(size_t layer, int expert) const { return layer * count + expert; }
+
+    // Only the cache owner admits readers. After a successful preflight
+    // existing workers can only release, and active migration bars admission.
+    void check_readers(size_t key) const {
+        if (host[key] && host[key]->readers.load(std::memory_order_acquire))
+            throw std::logic_error("MoE: CPU reader still active");
+    }
 
     uint8_t* address(Slot& slot) {
         return device.get() + static_cast<size_t>(&slot - slots.data()) * stride;
@@ -329,7 +340,7 @@ struct ExpertCache::Impl {
             if (m.config.inject) m.config.inject(FaultPoint::Saved,rank);
         }
         if (host[move.key]) {
-            std::memcpy(src,host[move.key].get(),stride);
+            std::memcpy(src,host[move.key]->data.get(),stride);
         } else {
             size_t earlier = 0;
             while (earlier < rank && m.moves[earlier].victim != move.key) ++earlier;
@@ -349,7 +360,7 @@ struct ExpertCache::Impl {
         auto& slot = slots[move.slot];
         auto& block = host[move.key];
         if (move.saved) {
-            std::memcpy(block.get(),staging(rank,true),stride);
+            std::memcpy(block->data.get(),staging(rank,true),stride);
             host[move.victim] = std::move(block);
             ++counters.evictions;
             ++counters.writebacks;
@@ -417,6 +428,7 @@ struct ExpertCache::Impl {
     void swap_in(Slot& slot, uint8_t* dst, size_t key) {
         auto& incoming = host[key];
         if (!incoming) throw std::logic_error("MoE: missing host owner");
+        check_readers(key);
         auto* upload = static_cast<uint8_t*>(pinned.base());
         auto* download = upload + stride;
         faulted = true;
@@ -425,7 +437,7 @@ struct ExpertCache::Impl {
         // Record before host staging so the two can still overlap.
         if (slot.expert >= 0)
             CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value, nullptr));
-        std::memcpy(upload, incoming.get(), stride);
+        std::memcpy(upload, incoming->data.get(), stride);
         if (slot.expert >= 0) {
             CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer, slot.last_use.value, 0));
             CUDA_CHECK_THROW(cudaMemcpyAsync(download, dst, stride, cudaMemcpyDeviceToHost, transfer));
@@ -437,7 +449,7 @@ struct ExpertCache::Impl {
         CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
         counters.upload_bytes += stride;
         if (restore) {
-            std::memcpy(incoming.get(), download, stride);
+            std::memcpy(incoming->data.get(), download, stride);
             host[index(slot.layer, slot.expert)] = std::move(incoming);
             ++counters.writebacks;
             restore = nullptr;
@@ -490,7 +502,7 @@ struct ExpertCache::Impl {
     void retire(Slot& slot, const uint8_t* saved = nullptr) {
         if (slot.expert < 0) return;
         if (!host.empty()) {
-            auto block = std::make_unique_for_overwrite<uint8_t[]>(stride);
+            auto block = std::make_shared<HostLease::Block>(stride);
             if (!saved) {
                 auto* src = static_cast<uint8_t*>(pinned.base());
                 if (restore == &slot) {
@@ -502,7 +514,7 @@ struct ExpertCache::Impl {
                 }
                 saved = src;
             }
-            std::memcpy(block.get(), saved, stride);
+            std::memcpy(block->data.get(), saved, stride);
             host[index(slot.layer, slot.expert)] = std::move(block);
             ++counters.host_experts;
             ++counters.writebacks;
@@ -586,6 +598,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 throw std::invalid_argument("MoE: migration key out of range");
             auto& move = m.moves[r];
             move.key = c.index(layer,ids[r]);
+            c.check_readers(move.key);
             handles[r] = m.queue.push({move.key,m.sequence,m.generation,r});
             for (size_t j = 0; j < r; ++j)
                 if (handles[j] == handles[r]) throw std::invalid_argument("MoE: duplicate route");
@@ -654,6 +667,33 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     c.counters.last_hit_mask = hit_mask;
     c.counters.soft_evictions += soft;
     m.active = false;
+}
+
+HostLease ExpertCache::lease_host(size_t layer, int expert) {
+    if (on_device(layer, expert))
+        throw std::logic_error("MoE: no RAM owner");
+    ++impl_->counters.host_leases;
+    const size_t key = impl_->index(layer, expert);
+    return {impl_->host[key], impl_->raw, {impl_->completions, &impl_->completions[key]}};
+}
+
+size_t ExpertCache::host_completions(size_t layer, int expert) const {
+    (void)on_device(layer, expert); // validate key and ownership in either tier
+    return impl_->completions[impl_->index(layer, expert)].load(std::memory_order_relaxed);
+}
+
+void ExpertCache::touch_host(size_t layer, int expert) {
+    auto& c = *impl_;
+    if (!c.migration || !c.migration->generation || on_device(layer,expert))
+        throw std::logic_error("MoE: expected RAM demand in an active token");
+    c.migration->policy.touch(c.index(layer,expert));
+}
+
+size_t ExpertCache::free_slots() const {
+    const auto& c = *impl_;
+    if (c.host.empty() || c.faulted || (c.migration && c.migration->active))
+        throw std::logic_error("MoE: unavailable exclusive cache");
+    return c.slots.size() - c.counters.device_experts;
 }
 
 bool ExpertCache::on_device(size_t layer, int expert) const {

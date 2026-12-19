@@ -149,3 +149,12 @@ the injection unnecessary (verify: bare `cmake --build --preset x64-debug` from 
 shell), delete `build_target.bat` and the wrapper mentions here and in CLAUDE.md's
 Quickstart.
 </migration_context>
+
+## Hybrid verification builds
+
+Use separate core-release directories, out/build/core-Release with drafts OFF
+and empty BLACKWELL_GOLDEN_DIR, and out/build/q4-verify with drafts ON and
+the isolated Golden worktree. Only the latter builds golden_tests. Use
+Release, VCToolsVersion 14.43.34808 and CUDA 13.2. The CPU SIMD files
+use runtime dispatch and precise FP. Do not set global /arch:AVX512.
+See [hybrid verification](../../../docs/hybrid_verification.md).

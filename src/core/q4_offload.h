@@ -5,6 +5,7 @@
 #include "moe_storage.h"
 #include "q4_record.h"
 #include "memory_pool.h"
+#include "q4_hybrid.h"
 #include <cstring>
 #include <stop_token>
 #include <stdexcept>
@@ -65,7 +66,22 @@ public:
         : experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source)),
           cache_(batch_->bind(source),slots,config) {}
 
-    size_t pinned_bytes() const { return cache_.pinned_bytes() + (batch_ ? batch_->flags.capacity() : 0); }
+    ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config,
+                     HybridConfig mode) : ExclusiveExperts(source,slots,config) {
+        if (mode.mode != HybridMode::gpu) hybrid_ = std::make_unique<HybridRuntime>(mode);
+    }
+    bool hybrid() const { return bool(hybrid_); }
+    const HybridRow& last_row() const {
+        if (!hybrid_) throw std::logic_error("No hybrid runtime");
+        return hybrid_->last();
+    }
+    [[nodiscard]] moe::HostLease lease_host(size_t layer, int expert) {
+        return cache_.lease_host(layer, expert);
+    }
+    size_t host_completions(size_t layer, int expert) const {
+        return cache_.host_completions(layer, expert);
+    }
+    size_t pinned_bytes() const { return cache_.pinned_bytes() + (hybrid_ ? hybrid_->pinned_bytes() : 0) + (batch_ ? batch_->flags.capacity() : 0); }
     cudaStream_t stream() const { return batch_ ? batch_->compute : nullptr; }
     void begin_token(uint64_t sequence) {
         if (batch_) cache_.begin_token(sequence);
@@ -91,6 +107,7 @@ public:
     void release() { cache_.release(); }
     void cancel() {
         if (batch_) CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
+        if (hybrid_) hybrid_->drain();
         cache_.clear();
     }
 
@@ -99,23 +116,9 @@ public:
     template<class Consume>
     void dispatch(size_t layer, std::span<const int> ids, std::span<const float> scores,
                   Consume&& consume, std::stop_token stop = {}) {
-        if (ids.empty() || ids.size() > experts_ || ids.size() != scores.size())
-            throw std::invalid_argument("Invalid routing shape");
-        std::bitset<moe::kMaxRouterExperts> seen;
-        float sum = 0;
-        for (size_t i = 0; i < ids.size(); ++i) {
-            if (ids[i] < 0 || size_t(ids[i]) >= experts_)
-                throw std::invalid_argument("Invalid expert ID");
-            if (seen.test(ids[i]) || !std::isfinite(scores[i]) || scores[i] < 0 || scores[i] > 1)
-                throw std::invalid_argument("Invalid routing rank");
-            seen.set(ids[i]);
-            sum += scores[i];
-        }
-        if (std::abs(sum - 1.0f) > 1e-4f)
-            throw std::invalid_argument("Unnormalized routing scores");
+        validate(ids,scores);
         if (batch_) {
-            CUDA_CHECK_THROW(cudaEventRecord(batch_->inputs,nullptr));
-            CUDA_CHECK_THROW(cudaStreamWaitEvent(stream(),batch_->inputs,0));
+            fence_inputs();
             cache_.migrate(layer,ids,stream(),[&](size_t i,const uint8_t* record) {
                 consume(ids[i],scores[i],record);
             },stop);
@@ -133,7 +136,41 @@ public:
         }
     }
 
+    template<class Prepare, class Consume>
+    std::array<size_t,8> hybrid_dispatch(size_t layer, std::span<const int> ids,
+            std::span<const float> scores, const float* x, float* down, int* flags,
+            Prepare&& prepare, Consume&& consume, std::stop_token stop = {}) {
+        if (!hybrid_ || !flags) throw std::logic_error("Missing hybrid runtime or status");
+        validate(ids,scores);
+        return hybrid_->run(cache_,stream(),layer,ids,x,down,[&] {
+            prepare();
+            fence_inputs();
+        },[&](size_t ordinal,int id,const uint8_t* src,float* dst) {
+            consume(id,src,dst,flags+flags_per_expert*ordinal);
+        },[&] { check_batch(flags); },stop);
+    }
+
 private:
+    void fence_inputs() {
+        CUDA_CHECK_THROW(cudaEventRecord(batch_->inputs,nullptr));
+        CUDA_CHECK_THROW(cudaStreamWaitEvent(stream(),batch_->inputs,0));
+    }
+    void validate(std::span<const int> ids, std::span<const float> scores) const {
+        if (ids.empty() || ids.size() > experts_ || ids.size() != scores.size())
+            throw std::invalid_argument("Invalid routing shape");
+        std::bitset<moe::kMaxRouterExperts> seen;
+        float sum = 0;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] < 0 || size_t(ids[i]) >= experts_)
+                throw std::invalid_argument("Invalid expert ID");
+            if (seen.test(ids[i]) || !std::isfinite(scores[i]) || scores[i] < 0 || scores[i] > 1)
+                throw std::invalid_argument("Invalid routing rank");
+            seen.set(ids[i]);
+            sum += scores[i];
+        }
+        if (std::abs(sum - 1.0f) > 1e-4f)
+            throw std::invalid_argument("Unnormalized routing scores");
+    }
     static size_t checked_count(size_t count) {
         if (!count || count > moe::kMaxRouterExperts)
             throw std::invalid_argument("Invalid router expert count");
@@ -143,6 +180,7 @@ private:
     size_t experts_;
     std::unique_ptr<Batch> batch_;
     Cache cache_;
+    std::unique_ptr<HybridRuntime> hybrid_;
 };
 
 } // namespace blackwell::qwen4

@@ -101,3 +101,15 @@ Check every victim and hit as well as payloads, complete logits, hidden
 states and routing. Disable ROUTES for timing. Compare equal capacities
 first. Keep queue traffic separate from clear, scratch and PLE transfers.
 Verify four samples per mode and event edges in q4_cpm.py --decoder.
+
+## Hybrid decoder
+
+Follow HYBRID.md in Golden. Generate the synchronous control before setting
+ASYNC and REPLAY_ONLY. Hybrid modes use the Q4Stage.Decoder fixture only.
+Keep CONNECTED separate from ROUTES, BASELINE and transfer probes.
+The held-out comparison uses a distinct connected-reference.bin written
+by the async GPU baseline. Compare each mode on the same tokens, slots
+and protection. Preserve failed comparisons. Profile separately with
+q4_cpm.py --decoder --samples 4 --hybrid and retain CPU count markers.
+Worker wall occupancy and pre-return stalls do not measure hardware
+utilization or exact completion timestamps.

@@ -9,8 +9,34 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "q4_record.h"
+#include <algorithm>
+#include <cstring>
+#endif
 
 namespace test_utils {
+
+#ifdef BLACKWELL_Q4_DRAFTS
+// Only the first weight of each row is nonzero. An input of 6 in column
+// zero produces gate = -1.5, up = 6 or 2.625 (saturating input quantizer).
+inline void fill_cpu_expert(std::span<uint8_t> dst, bool shared_input_scale) {
+    using Record = blackwell::qwen4::Nvfp4Record;
+    if (dst.size() != Record::raw) throw std::invalid_argument("Wrong synthetic record size");
+    std::fill(dst.begin(), dst.end(), 0);
+    for (size_t i = 0; i < 2048; ++i)
+        dst[Record::weight_offset(0) + i * 256] = i % 2 ? 0x0b : 0x03;
+    for (size_t i = 0; i < 512; ++i) {
+        dst[Record::weight_offset(1) + i * 1024] = 0x0a;
+        dst[Record::weight_offset(2) + i * 1024] = 0x02;
+    }
+    constexpr uint8_t local[] = {0x40, 0x40, 0x30};  // 2, 2, 0.5
+    for (size_t i = 0; i < 3; ++i)
+        std::fill_n(dst.data() + Record::block_offset(i), Record::scales / 3, local[i]);
+    const float scalars[] = {1, 1, 1, .125f, shared_input_scale ? 1.f : 1.f/1024, 2};
+    std::memcpy(dst.data() + Record::pair_offset(0), scalars, sizeof(scalars));
+}
+#endif
 
 // Small local safetensors fixture for synthetic MoE tests. Preserve caller
 // shapes and payloads independently so tests can express malformed headers.

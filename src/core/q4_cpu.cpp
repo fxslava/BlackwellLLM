@@ -1,0 +1,144 @@
+#include "q4_cpu_detail.h"
+#include <algorithm>
+#include <bit>
+#include <cfloat>
+#include <cmath>
+#include <cstring>
+
+namespace blackwell::qwen4::cpu {
+namespace {
+
+// Positive finite values, pre-clamped. For subnormals add a bias whose
+// FP32 ULP equals the target's smallest step. Otherwise discard low
+// mantissa bits with the tie increment determined by the retained LSB.
+template<unsigned Mantissa, unsigned Bias>
+uint8_t nearest(float value) {
+    constexpr unsigned shift = 23 - Mantissa;
+    constexpr unsigned base = (127 - Bias) << 23;
+    constexpr float normal = std::bit_cast<float>(base + (1u << 23));
+    constexpr float round = normal * (1u << shift);
+    if (value < normal)
+        return uint8_t(std::bit_cast<unsigned>(value + round) - std::bit_cast<unsigned>(round));
+    const unsigned bits = std::bit_cast<unsigned>(value) - base;
+    return uint8_t((bits + (1u << (shift - 1)) - 1 + ((bits >> shift) & 1)) >> shift);
+}
+
+constexpr float fp4[16] = {0,.5f,1,1.5f,2,3,4,6,-0.f,-.5f,-1,-1.5f,-2,-3,-4,-6};
+
+float local_scale(uint8_t code) {
+    if (code < 8) return code * (1.f / 512);
+    return std::bit_cast<float>((unsigned(code) + 960u) << 20);
+}
+
+void project(const detail::Scratch& s, size_t p, std::span<const float> x,
+             std::span<float> out, size_t first, size_t last, Isa isa) {
+    using R = Nvfp4Record;
+    const auto offset = first * x.size(), length = (last-first) * x.size();
+    gemv(s.record.subspan(R::weight_offset(p) + offset/2, length/2),
+         s.record.subspan(R::block_offset(p) + offset/16, length/16),
+         s.pair[p].weight, x, out.subspan(first, last-first), isa);
+}
+} // namespace
+
+void quantize(std::span<const float> x, float global, std::span<float> restored,
+              std::span<uint8_t> packed, std::span<uint8_t> scales) {
+    if (x.empty() || x.size()%16 || x.size() != restored.size() ||
+        reinterpret_cast<uintptr_t>(x.data()) % alignof(float) ||
+        reinterpret_cast<uintptr_t>(restored.data()) % alignof(float) ||
+        overlaps(x, restored) || overlaps(x, packed) || overlaps(x, scales) ||
+        overlaps(restored, packed) || overlaps(restored, scales) || overlaps(packed, scales) ||
+        (!packed.empty() && packed.size() != x.size()/2) ||
+        (!scales.empty() && scales.size() != x.size()/16) ||
+        !(global >= 512.f * FLT_MIN) || !std::isfinite(global * 448.f * 6.f))
+        throw std::invalid_argument("Invalid NVFP4 activation");
+    for (size_t i = 0; i < x.size(); i += 16) {
+        float peak = 0;
+        for (auto v : x.subspan(i, 16)) {
+            if (!std::isfinite(v)) throw std::invalid_argument("Nonfinite activation");
+            peak = (std::max)(peak, std::abs(v));
+        }
+        const float q = peak / (6.f * global);
+        const auto scale = nearest<3,7>(q == 0 ? 1.f : std::clamp(q, 1.f/512, 448.f));
+        if (!scales.empty()) scales[i/16] = scale;
+        const float factor = local_scale(scale) * global;
+        const float inverse = 1.f / factor;
+        for (size_t j = i; j < i+16; j += 2) {
+            auto convert = [&](size_t k) {
+                const float v = x[k] * inverse;
+                const auto code = nearest<1,1>((std::min)(6.f, std::abs(v))) |
+                                  (std::bit_cast<unsigned>(v) >> 28 & 8);
+                restored[k] = fp4[code] * factor;
+                return code;
+            };
+            const auto lo = convert(j), hi = convert(j+1);
+            if (!packed.empty()) packed[j/2] = uint8_t(lo | (hi << 4));
+        }
+    }
+}
+
+namespace detail {
+void prepare(Scratch& s, std::span<const uint8_t> record, std::span<const float> x,
+             bool fused, bool same_input) {
+    if (record.size() != Nvfp4Record::raw || x.size() != s.gate.size())
+        throw std::invalid_argument("Incorrect CPU expert shape");
+    s.record = record;
+    // Zero is never a valid global input scale. Reuse only conversions
+    // performed and validated for this exact input by the previous row.
+    const float prior_gate = same_input ? s.pair[1].input : 0.f;
+    const float prior_up = same_input && !s.shared ? s.pair[2].input : 0.f;
+    static_assert(sizeof(s.pair) == Nvfp4Record::scalars);
+    std::memcpy(s.pair.data(), record.data()+Nvfp4Record::pair_offset(0), sizeof(s.pair));
+    s.shared = fused && s.pair[1].input == s.pair[2].input;
+    if (!prior_gate || prior_gate != s.pair[1].input) quantize(x, s.pair[1].input, s.gate);
+    if (!s.shared && (!prior_up || prior_up != s.pair[2].input)) quantize(x, s.pair[2].input, s.up);
+}
+
+void gate_up(const Scratch& s, Result& y, size_t worker, size_t count, Isa isa) {
+    const auto first = 512*worker/count, last = 512*(worker+1)/count;
+    project(s, 1, s.gate, y.gate, first, last, isa);
+    project(s, 2, s.shared ? s.gate : s.up, y.up, first, last, isa);
+    for (auto i = first; i < last; ++i)
+        y.product[i] = (y.gate[i] / (1.f + std::exp(-y.gate[i]))) * y.up[i];
+}
+
+void prepare_down(Scratch& s, const Result& y) {
+    quantize(y.product, s.pair[0].input, s.product);
+}
+
+void down(const Scratch& s, Result& y, size_t worker, size_t count, Isa isa) {
+    project(s, 0, s.product, y.down, 2048*worker/count, 2048*(worker+1)/count, isa);
+}
+} // namespace detail
+
+Result expert(std::span<const uint8_t> record, std::span<const float> x, Isa isa, bool fused) {
+    detail::Scratch s;
+    Result y;
+    detail::prepare(s, record, x, fused);
+    detail::gate_up(s, y, 0, 1, isa);
+    detail::prepare_down(s, y);
+    detail::down(s, y, 0, 1, isa);
+    return y;
+}
+
+std::array<float, 2048> combine(std::span<const Contribution> rows) {
+    std::array<float, 2048> out{};
+    std::array<Contribution, 8> ordered{};
+    if (rows.empty() || rows.size() > ordered.size())
+        throw std::invalid_argument("Invalid contribution count");
+    std::copy(rows.begin(), rows.end(), ordered.begin());
+    std::sort(ordered.begin(), ordered.begin()+rows.size(),
+              [](auto a, auto b) { return a.id < b.id; });
+    int previous = -1;
+    for (const auto& row : std::span(ordered).first(rows.size())) {
+        if (row.id <= previous || row.id >= 256 || !(row.score >= 0 && row.score <= 1)
+            || row.down.size() != out.size())
+            throw std::invalid_argument("Invalid CPU contribution");
+        previous = row.id;
+        for (size_t i = 0; i < out.size(); ++i)
+            out[i] += row.score * row.down[i];
+    }
+    for (auto v : out)
+        if (!std::isfinite(v)) throw std::invalid_argument("Nonfinite routed output");
+    return out;
+}
+} // namespace blackwell::qwen4::cpu

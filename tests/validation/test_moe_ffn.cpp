@@ -161,11 +161,114 @@ TEST_F(MoeFfn, GroupedDispatchMatchesScalarReferenceAndSingleRows) {
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "kernels/q4_gemm.cuh"
 #include "kernels/q4_portable.cuh"
+#include "q4_cpu.h"
 
 namespace {
 // (c5858c5, q4-synthetic-v1)
 using blackwell::qwen4::E2m1Gemm;
 using blackwell::qwen4::launch_e2m1_gemm;
+namespace cpu = blackwell::qwen4::cpu;
+using cpu::Isa;
+constexpr float codes[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
+
+TEST(Q4CpuGemm, DispatchRequiresOperatingSystemAndInstructionSupport) {
+    EXPECT_EQ(cpu::select_isa(Isa::automatic, false, false), Isa::scalar);
+    EXPECT_EQ(cpu::select_isa(Isa::avx2, false, false), Isa::scalar);
+    EXPECT_EQ(cpu::select_isa(Isa::avx512, false, true), Isa::scalar);
+    EXPECT_EQ(cpu::select_isa(Isa::avx512, true, false), Isa::scalar);
+    EXPECT_EQ(cpu::select_isa(Isa::automatic, true, false), Isa::avx2);
+    EXPECT_EQ(cpu::select_isa(Isa::automatic, true, true), Isa::avx512);
+    EXPECT_EQ(cpu::select_isa(Isa::scalar, true, true), Isa::scalar);
+    EXPECT_EQ(cpu::resolve(Isa::scalar), Isa::scalar);
+    EXPECT_EQ(cpu::resolve(), cpu::select_isa(Isa::automatic,
+              cpu::resolve(Isa::avx2) == Isa::avx2, cpu::resolve(Isa::avx512) == Isa::avx512));
+}
+
+TEST(Q4CpuGemm, OrderedMatchesAdjacentPairWarpAndShuffleTree) {
+    EXPECT_EQ(cpu::select_isa(Isa::ordered, true, false), Isa::scalar);
+    EXPECT_EQ(cpu::select_isa(Isa::ordered, true, true), Isa::ordered);
+    constexpr float global = .713f;
+    for (size_t k : {64u,512u,2048u}) {
+        std::vector<uint8_t> w(3*k/2), s(3*k/16);
+        std::vector<float> x(k);
+        float result[3]{};
+        for (size_t j = 0; j < w.size(); ++j) w[j] = uint8_t(137*j + j/19);
+        for (size_t j = 0; j < s.size(); ++j) s[j] = uint8_t(0x31 + j%16);
+        for (size_t j = 0; j < k; ++j) x[j] = (float((j*23)%113) - 53) / 17.f;
+        if (cpu::resolve(Isa::ordered) != Isa::ordered) {
+            EXPECT_THROW(cpu::gemv(w,s,global,x,result,Isa::ordered), std::runtime_error);
+            return;
+        }
+        cpu::gemv(w,s,global,x,result,Isa::ordered);
+        for (size_t r = 0; r < 3; ++r) {
+            float lane[32]{};
+            for (size_t j = 0; j < k; ++j) {
+                const auto block = s[(r*k+j)/16];
+                const float local = std::ldexp(float(8+block%8), block/8-10);
+                const int code = (w[(r*k+j)/2] >> (4*(j%2))) & 15;
+                const float weight = codes[code]*(local*global);
+                auto& v = lane[(j/2)%32];
+                v = std::fma(weight, x[j], v);
+            }
+            for (int step = 16; step; step /= 2)
+                for (int j = 0; j < step; ++j) lane[j] += lane[j+step];
+            EXPECT_EQ(lane[0],result[r]);
+        }
+    }
+}
+
+TEST(Q4CpuGemm, OffsetPlanesAllCodesBlockOrderAndRowTail) {
+    // Three 16-value blocks, with a different scale in each. Offset all
+    // planes by one element to defeat accidental SIMD alignment assumptions.
+    alignas(64) uint8_t bytes[1 + 5*24]{}, scales[1 + 5*3]{};
+    alignas(64) float inputs[1 + 48]{}, out[7]{};
+    auto x = std::span(inputs).subspan(1);
+    auto y = std::span(out).subspan(1, 5);
+    auto w = std::span(bytes).subspan(1);
+    auto s = std::span(scales).subspan(1);
+    for (size_t j = 0; j < w.size(); ++j)
+        w[j] = static_cast<uint8_t>(0x10 + 0x22 * (j % 8));
+    out[0] = out[6] = -999;
+    for (Isa isa : {Isa::scalar, Isa::automatic, Isa::avx2, Isa::avx512}) {
+        for (int v = 1; v <= 126; ++v) {
+            std::fill(s.begin(), s.end(), static_cast<uint8_t>(v));
+            const float scale = std::ldexp(float(v < 8 ? v : 8 + v % 8),
+                                           v < 8 ? -9 : v / 8 - 10);
+            s[0] = 0x38;
+            s[1] = 0x40;
+            for (int i = 0; i < 16; ++i) {
+                x[i] = 1;
+                x[i + 16] = .5f;
+                x[i + 32] = .25f;
+                cpu::gemv(w, s, .5f, x, y, isa);
+                ASSERT_EQ(y[0], codes[i] * (1 + scale / 8));
+                for (size_t j = 1; j < y.size(); ++j)
+                    ASSERT_EQ(y[j], codes[i] * .875f * scale);
+                x[i] = x[i+16] = x[i+32] = 0;
+            }
+        }
+    }
+    EXPECT_EQ(out[0], -999);
+    EXPECT_EQ(out[6], -999);
+}
+
+TEST(Q4CpuGemm, RejectsInvalidPlaneScaleTailAndAlias) {
+    uint8_t w[8]{}, s[] = {0x38};
+    float x[16]{}, y[1]{};
+    EXPECT_THROW(cpu::gemv(w,s,1,std::span(x).first(15),y), std::invalid_argument);
+    EXPECT_THROW(cpu::gemv(std::span(w).first(7),s,1,x,y), std::invalid_argument);
+    EXPECT_THROW(cpu::gemv(w,{},1,x,y), std::invalid_argument);
+    EXPECT_THROW(cpu::gemv(w,s,1,x,{}), std::invalid_argument);
+    EXPECT_THROW(cpu::gemv(w,s,1,x,std::span(x).last(1)), std::invalid_argument);
+    EXPECT_THROW(cpu::gemv(w,s,-1,x,y), std::invalid_argument);
+    for (int value : {0, 0x7f, 0x80, 0xb8, 0xff}) {
+        s[0] = static_cast<uint8_t>(value);
+        EXPECT_THROW(cpu::gemv(w,s,1,x,y), std::invalid_argument);
+    }
+    s[0] = 0x38;
+    x[0] = std::numeric_limits<float>::infinity();
+    EXPECT_THROW(cpu::gemv(w,s,1,x,y), std::invalid_argument);
+}
 
 TEST(Q4CpuGemm, RejectsInvalidViewsBeforeEnqueue) {
     float x[16]{}, scale{}, y{};
@@ -216,13 +319,85 @@ TEST(Q4CpuGemm, RejectsActivationTailScaleAndOverlap) {
     reject([&](auto& b) { b.restored.data = x; });
 }
 
-TEST_F(Q4CudaActivation, EvenTiesSignedZeroScaleLimitsAndRetry) {
+std::vector<float> activation_boundaries() {
     // At scale 1, the first seven values are all E2M1 midpoints.
     std::vector<float> input{.25f,.75f,1.25f,1.75f,2.5f,3.5f,5,-0.f,
                              -.25f,-.75f,-1.25f,-1.75f,-2.5f,-3.5f,-5,6};
     input.resize(64);
     input[16] = 10000;
     input[48] = std::numeric_limits<float>::denorm_min();
+    return input;
+}
+
+TEST(Q4CpuGemm, ActivationEvenTiesSignedZeroScaleLimitsAndRetry) {
+    auto input = activation_boundaries();
+    std::vector<uint8_t> packed(32), scales(4);
+    std::vector<float> restored(64);
+    cpu::quantize(input, 1, restored, packed, scales);
+    EXPECT_EQ(scales, (std::vector<uint8_t>{0x38,0x7e,0x38,0x38}));
+    EXPECT_EQ(std::vector<uint8_t>(packed.begin(), packed.begin()+8),
+              (std::vector<uint8_t>{0x20,0x42,0x64,0x86,0xa8,0xca,0xec,0x7e}));
+    EXPECT_TRUE(std::signbit(restored[7]));
+    EXPECT_EQ(restored[16], 448.f * 6);
+    auto values = std::span(input);
+    EXPECT_THROW(cpu::quantize(values.first(32), 1, values.subspan(16, 32)),
+                 std::invalid_argument);
+    EXPECT_THROW(cpu::quantize(input, std::numeric_limits<float>::min(), restored),
+                 std::invalid_argument);
+    input[63] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_THROW(cpu::quantize(input, 1, restored), std::invalid_argument);
+    input[63] = 0;
+    cpu::quantize(input, 1.f / 16, restored, packed, scales);
+    EXPECT_EQ(scales.back(), 1);
+}
+
+TEST(Q4CpuGemm, CompleteExpertSharedAndDistinctActivationScales) {
+    using Record = blackwell::qwen4::Nvfp4Record;
+    std::vector<uint8_t> record(Record::raw);
+    std::array<float, 2048> x{6};
+    EXPECT_THROW(cpu::expert(std::span(record).first(Record::raw-1), x), std::invalid_argument);
+    for (bool shared : {true, false}) {
+        test_utils::fill_cpu_expert(record, shared);
+        const float up = shared ? 6.f : 2.625f;
+        const float product = (-1.5f / (1 + std::exp(1.5f))) * up;
+        // The down quantizer rounds abs(product)/6 to 0.28125 or
+        // 0.1171875, then restores -6 times that scale. Weights are +/-3.
+        const float down = shared ? -5.0625f : -2.109375f;
+        for (bool fused : {true, false}) {
+            const auto result = cpu::expert(record, x, fused ? Isa::automatic : Isa::scalar, fused);
+            for (size_t j = 0; j < result.gate.size(); ++j) {
+                ASSERT_EQ(result.gate[j], -1.5f);
+                ASSERT_EQ(result.up[j], up);
+                ASSERT_FLOAT_EQ(result.product[j], product);
+            }
+            for (size_t j = 0; j < result.down.size(); ++j)
+                ASSERT_EQ(result.down[j], j % 2 ? -down : down);
+        }
+    }
+}
+
+TEST(Q4CpuGemm, CollectorPairsScoresAndUsesExpertOrder) {
+    std::array<float, 2048> a{}, b{}, c{};
+    a.fill(0x1p26f);
+    b.fill(-0x1p26f);
+    c.fill(2);
+    // Adding the unit contribution first would lose it to round-to-even.
+    cpu::Contribution rows[] = {{9,.5f,c}, {1,.25f,a}, {4,.25f,b}};
+    const auto joined = cpu::combine(rows);
+    for (float v : joined) ASSERT_EQ(v, 1);
+    std::swap(rows[0], rows[2]);
+    EXPECT_EQ(cpu::combine(rows), joined);
+    EXPECT_EQ(cpu::combine(std::span(rows).last(1))[0], 1);
+    rows[0].id = 9;
+    EXPECT_THROW(cpu::combine(rows), std::invalid_argument);
+    rows[0] = {4, -1, b};
+    EXPECT_THROW(cpu::combine(rows), std::invalid_argument);
+    rows[0] = {4, .25f, std::span(b).first(2047)};
+    EXPECT_THROW(cpu::combine(rows), std::invalid_argument);
+}
+
+TEST_F(Q4CudaActivation, EvenTiesSignedZeroScaleLimitsAndRetry) {
+    auto input = activation_boundaries();
     CudaVector<float> x(64), restored(64);
     CudaVector<uint8_t> packed(32), scales(4);
     CudaVector<int> flag(1);
@@ -340,7 +515,6 @@ TEST_F(Q4CudaGemm, PackedPairsTwoGroupsAndScaleFailureRecovery) {
             EXPECT_EQ(y, sentinel);
         }
     }
-    constexpr float codes[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, 0, -.5f, -1, -1.5f, -2, -3, -4, -6};
     for (int i = 0; i < 16; ++i) {
         EXPECT_EQ(y[2 * i], 1.5f * codes[i]);
         EXPECT_EQ(y[2 * i + 1], 3.5f * codes[i]);

@@ -98,3 +98,13 @@ Require one generation per row, layer-qualified identities, event-fenced
 leases, one-slot repeated moves, exact victim order, payload bytes,
 allocation and injected failure retry. A soft generation never overrides
 a hard lease. No real weights or reference inputs in this suite.
+
+## Private hybrid execution
+
+Use [hybrid verification](../../../docs/hybrid_verification.md) with the
+existing filters. Keep Q4CpuGemm.Ordered*, Q4CpuOffload, Q4CudaOffload and
+Q4CudaMigration in the draft selection. Run the latter three ten times
+with --gtest_repeat=10. A full ordered run requires AVX-512F/DQ and OS state.
+Keep activation, lease, job failure and one-slot tests synthetic.
+Check draft-OFF DSV2 storage separately. Keep CPU completions distinct
+from migration hits and exclude failed batches from result publication.
