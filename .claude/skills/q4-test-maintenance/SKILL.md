@@ -132,3 +132,13 @@ For the BF16 session use the same filters. Expect 54 CPU, 41 CUDA,
 counts are unchanged. Keep native GDN epsilon at 1e-6 in the synthetic
 reference. Preserve ordered profiler timing and separate the BF16
 connected, generation and native reports. See Golden BF16_RESULTS.md.
+
+## Isolated QSA work
+
+For codex/q4-qsa-kv use the isolated BlackwellLLM-QSA checkout.
+Read docs/QSA_CONTRACT.md before modifying owners or page representations.
+Use tests/validation/test_q4_pages.cpp for lifecycle, codec and private cache
+rollback. Preserve the existing indexer, full attention and recurrence controls.
+Run the Q4CpuPages.* and Q4CudaPages.* suites plus the filter in the handoff.
+Keep all Engine fixtures weight-free. Separate explicit decode from a one-row
+prompt and retain original BF16 K/V for every subsequent prefill.

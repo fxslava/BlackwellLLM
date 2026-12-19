@@ -173,3 +173,12 @@ Never substitute cross-policy reproducibility for independent accuracy.
   and addition, GDN epsilon and small magnitudes, PLE status, rounded
   probabilities, rotary casts and the local-scale expert epilogue.
   Repeat the original draft-off regression checks and sanitizers.
+
+## Isolated QSA work
+
+See the [QSA contract](../QSA_CONTRACT.md) and
+[private handoff](../handoffs/qwen4-qsa.md). Golden QSA_TESTS.md freezes
+the subsystem and purpose axes, discrete checks, thresholds and reference
+provenance. Keep legacy gates unchanged. Use separate verification,
+performance and quality selectors. Hardware-dependent results are recorded
+in Golden QSA_RESULTS.md.

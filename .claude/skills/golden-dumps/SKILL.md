@@ -123,3 +123,12 @@ acceptance decisions. Verify the input and result manifests belong to the
 same run. Do not mix the former SiLU gate captures with sigmoid outputs.
 No model Python imports, no fallback to the compatibility chat template,
 and no measured-quality claims from teacher-forced replay alone.
+
+## Isolated QSA work
+
+For codex/q4-qsa-kv use the isolated BlackwellLLM-Golden-QSA and
+BlackwellLLM-QSA pair. Follow Golden QSA_TESTS.md and QSA_RESULTS.md.
+Use q4_semantics.py --mode Indexer for parity, IndexerPerf only for timing.
+QSA_KV distinguishes legacy, gpu, ram, gpu_int8 and ram_int8 storage from
+the independently selected expert policy. Never reuse a stale reference.
+Do not infer model quality from an operator result or accept an empty filter.
