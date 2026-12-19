@@ -250,3 +250,50 @@ TEST(Q4CudaPagedKV, CapacityAndExhaustionLeaveSequenceRetryable) {
     pools.destroy_sequence(child);
     EXPECT_EQ(pools.free_pages(), 2);
 }
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "q4_state.h"
+
+TEST(Q4CudaPagedKV, DecoderChunkRollbackAndReset) {
+    using blackwell::qwen4::DecoderState;
+    EXPECT_THROW(DecoderState::bytes(3), std::invalid_argument);
+    EXPECT_THROW(DecoderState::bytes(4097), std::invalid_argument);
+    DecoderState state(4);
+    const uint32_t ids[] = {7, 8};
+    auto planes = [&] {
+        return std::array{state.recurrent(0), state.conv(38), state.tail(39), state.ple()};
+    };
+    auto check = [&](float expected) {
+        for (auto ptr : planes()) {
+            float value = -1;
+            CUDA_CHECK_THROW(cudaMemcpy(&value, ptr, sizeof(float), cudaMemcpyDeviceToHost));
+            EXPECT_EQ(value, expected);
+        }
+    };
+    auto write = [&](float value) {
+        auto dst = planes();
+        dst.back() = state.next_ple();
+        for (auto ptr : dst)
+            CUDA_CHECK_THROW(cudaMemcpy(ptr, &value, sizeof(float), cudaMemcpyHostToDevice));
+    };
+    state.run({ids, 1}, [&](size_t, int p) { EXPECT_EQ(p, 0); check(0); write(1); });
+    auto cancel = [&](size_t i, int) {
+        check(i ? 2.f : 1.f);
+        write(2);
+        if (i) throw std::runtime_error("cancel");
+    };
+    EXPECT_THROW(state.run(ids, cancel), std::runtime_error);
+    EXPECT_EQ(state.position(), 1u);
+    ASSERT_EQ(state.previous().previous().size(), 1u);
+    state.run(ids, [&](size_t i, int p) {
+        EXPECT_EQ(p, int(i + 1));
+        check(i ? 3.f : 1.f);
+        write(3);
+    });
+    EXPECT_THROW(state.run(ids, cancel), std::out_of_range);
+    state.run({ids, 1}, [&](size_t, int) { check(3); });
+    state.reset();
+    EXPECT_TRUE(state.previous().previous().empty());
+    state.run({ids, 1}, [&](size_t, int) { check(0); });
+}
+#endif

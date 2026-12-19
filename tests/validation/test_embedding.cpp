@@ -76,6 +76,7 @@ TEST_F(EmbeddingValidation, Bf16TableLookup) {
 }
 
 #ifdef BLACKWELL_Q4_DRAFTS
+#include <future>
 #include "common/moe_fixture.h"
 #include "q4_ngram.h"
 #include "kernels/q4_ple.cuh"
@@ -123,6 +124,59 @@ TEST(Q4CpuNgram, HashOrderEosAndAtomicGather) {
     rows.back() = 4;
     EXPECT_THROW(reader.gather(parts, rows, result), std::out_of_range);
     EXPECT_EQ(result, committed);
+}
+
+TEST(Q4CpuNgram, ResidencyBudgetRetryAndConcurrentTiles) {
+    test_utils::MoeFixtureFile fixture;
+    std::vector<char> source(513);
+    for (size_t i = 1; i < source.size(); ++i) source[i] = char((i-1)/128);
+    std::ofstream(fixture.path, std::ios::binary).write(source.data(), source.size());
+    NgramPart parts[] = {{fixture.path,1,256,128}, {fixture.path,257,256,128}};
+    NgramReader reader;
+    EXPECT_THROW(reader.configure(parts,NgramMode::Ram,511), std::invalid_argument);
+    EXPECT_THROW(reader.configure(parts,NgramMode::Hybrid,128), std::invalid_argument);
+    --parts[1].offset;
+    EXPECT_THROW(reader.configure(parts,NgramMode::Ssd,0), std::invalid_argument);
+    ++parts[1].offset;
+    std::vector<std::array<uint64_t,16>> hashes(2);
+    std::vector<uint8_t> expected(4096);
+    for (size_t i=0; i<32; ++i) {
+        const auto row = (i*3+i/16)%4;
+        hashes[i/16][i%16] = row;
+        std::fill_n(expected.data()+i*128,128,uint8_t(row));
+    }
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    for (auto mode : {NgramMode::Ram,NgramMode::Hybrid,NgramMode::Ssd}) {
+        const uint64_t budget = mode == NgramMode::Ram ? 512 : mode == NgramMode::Hybrid ? 136 : 0;
+        EXPECT_THROW(reader.configure(parts,mode,budget,cancelled.get_token()),std::runtime_error);
+        reader.configure(parts,mode,budget);
+        std::vector<uint8_t> result(4096,42), second(4096);
+        EXPECT_THROW(reader.batch(hashes,result,cancelled.get_token()),std::runtime_error);
+        auto invalid = hashes;
+        invalid.back().back() = UINT64_MAX;
+        EXPECT_THROW(reader.batch(invalid,result),std::out_of_range);
+        EXPECT_THROW(reader.batch(hashes,std::span(result).first(4095)),std::invalid_argument);
+        EXPECT_EQ(result,std::vector<uint8_t>(4096,42));
+        auto job = std::async(std::launch::async,[&] { reader.batch(hashes,second); });
+        reader.batch(hashes,result);
+        job.get();
+        ASSERT_EQ(result,expected);
+        ASSERT_EQ(second,expected);
+        const auto stats = reader.stats();
+        EXPECT_EQ(stats.resident_bytes,budget);
+        EXPECT_EQ(stats.duplicates,56u);
+        EXPECT_EQ(stats.hits,mode == NgramMode::Ram ? 8u : 0u);
+        EXPECT_EQ(stats.evictions,mode == NgramMode::Hybrid ? 7u : 0u);
+        EXPECT_EQ(stats.source_bytes,mode == NgramMode::Ram ? 512u : 1024u);
+    }
+    reader.configure(parts,NgramMode::Hybrid,544);
+    std::vector<uint8_t> result(4096);
+    reader.batch(hashes,result);
+    reader.batch(hashes,result);
+    EXPECT_EQ(reader.stats().hits,4u);
+    std::filesystem::resize_file(fixture.path,512);
+    EXPECT_THROW(reader.batch(hashes,result),std::runtime_error);
 }
 
 using Q4CudaPle = test_utils::CudaStreamTest;

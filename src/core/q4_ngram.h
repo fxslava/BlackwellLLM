@@ -6,8 +6,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <vector>
 
 namespace blackwell::qwen4 {
@@ -18,11 +21,110 @@ struct NgramPart {
     uint64_t offset, bytes, row_bytes;
 };
 
-// One caller, one open file. Parts may change files between reads.
-// Recheck the full interval even on a hit so truncation is never hidden.
+enum class NgramMode { Ssd, Ram, Hybrid };
+struct NgramStats {
+    uint64_t source_bytes{}, hits{}, misses{}, evictions{}, duplicates{}, resident_bytes{};
+};
+
+// One read-only handle. Serialize worker access, including reconfiguration.
+// The owner drains pending jobs before destruction. RAM is an immutable
+// snapshot; file-backed modes recheck the complete interval on every tile.
 class NgramReader {
+    static constexpr size_t width = 128;
+    struct Slot {
+        uint64_t tag = UINT64_MAX;
+        std::array<uint8_t,width> bytes;
+    };
 public:
+    // The exported parts are contiguous in numeric order. Flatten only after
+    // checking this layout. Budget covers persistent table storage including
+    // tags; a tile additionally needs <=128 KiB + 1024 sort descriptors.
+    // Retire the previous backing first, so reload never doubles RAM use.
+    void configure(std::span<const NgramPart> parts, NgramMode mode, uint64_t budget_bytes,
+                   std::stop_token stop = {}) {
+        std::lock_guard lock(mutex_);
+        cancel_if_requested(stop);
+        if (parts.empty() || parts.size() > 128 || parts.front().row_bytes != width)
+            throw std::invalid_argument("Invalid n-gram parts");
+        auto table = checked(parts, 0, 0);
+        if (table.offset > INT64_MAX || table.bytes > (uint64_t(INT64_MAX) - table.offset) / parts.size())
+            throw std::invalid_argument("Oversized n-gram table");
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const auto& p = parts[i];
+            if (p.path != table.path || p.offset != table.offset + i*table.bytes ||
+                p.bytes != table.bytes || p.row_bytes != width)
+                throw std::invalid_argument("Noncontiguous n-gram table");
+        }
+        table.bytes *= parts.size();
+        const auto count = (std::min)(table.bytes / width, budget_bytes / sizeof(Slot));
+        if ((mode == NgramMode::Ram && budget_bytes < table.bytes) ||
+            (mode == NgramMode::Hybrid && !count) ||
+            (mode != NgramMode::Ssd && mode != NgramMode::Hybrid && mode != NgramMode::Ram))
+            throw std::invalid_argument("Invalid n-gram residency or insufficient budget");
+        validate_file(table);
+        table_ = {};
+        ram_.reset();
+        slots_.reset();
+        stats_ = {};
+        if (mode == NgramMode::Ram) {
+            auto data = std::make_unique_for_overwrite<uint8_t[]>(table.bytes);
+            for (uint64_t i = 0; i < table.bytes;) {
+                cancel_if_requested(stop);
+                const auto n = (std::min)(table.bytes - i, uint64_t{4} << 20);
+                read_range(table.offset + i, data.get() + i, n);
+                i += n;
+            }
+            cancel_if_requested(stop);
+            ram_ = std::move(data);
+            stats_.resident_bytes = stats_.source_bytes = table.bytes;
+        } else if (mode == NgramMode::Hybrid) {
+            slots_ = std::make_unique_for_overwrite<Slot[]>(count);
+            stats_.resident_bytes = count * sizeof(Slot);
+        }
+        table_ = std::move(table);
+    }
+
+    NgramStats stats() const {
+        std::lock_guard lock(mutex_);
+        return stats_;
+    }
+
+    // Compute hashes from a copy of the sequence history. A worker may
+    // prepare this tile during layer 0. Only publish after every row succeeds.
+    void batch(std::span<const std::array<uint64_t,16>> hashes,
+               std::span<uint8_t> dst, std::stop_token stop = {}) {
+        std::lock_guard lock(mutex_);
+        cancel_if_requested(stop);
+        if (!table_.bytes || hashes.empty() || hashes.size() > 64 || dst.size() != hashes.size()*16*width)
+            throw std::invalid_argument("Invalid n-gram tile");
+        struct Request { uint64_t row; size_t index; };
+        std::vector<Request> order;
+        order.reserve(hashes.size()*16);
+        for (const auto& heads : hashes) {
+            for (auto row : heads) {
+                if (row >= table_.bytes / width) throw std::out_of_range("Unknown n-gram row");
+                order.push_back({row, order.size()});
+            }
+        }
+        std::sort(order.begin(), order.end(), [](auto a, auto b) { return a.row < b.row; });
+        if (!ram_) validate_file(table_);
+        auto tile = std::make_unique_for_overwrite<uint8_t[]>(dst.size());
+        for (size_t i = 0; i < order.size(); ) {
+            cancel_if_requested(stop);
+            const auto [row, index] = order[i++];
+            auto* out = tile.get() + index * width;
+            fetch(row, out);
+            while (i < order.size() && order[i].row == row) {
+                std::copy_n(out, width, tile.get() + order[i++].index * width);
+                ++stats_.duplicates;
+            }
+        }
+        cancel_if_requested(stop);
+        std::copy_n(tile.get(), dst.size(), dst.data());
+    }
+
     std::vector<uint8_t> read(std::span<const NgramPart> parts, size_t part, uint64_t row) {
+        std::lock_guard lock(mutex_);
         const auto& p = checked(parts, part, row);
         std::vector<uint8_t> result(static_cast<size_t>(p.row_bytes));
         read_into(p, row, result.data());
@@ -33,7 +135,7 @@ public:
     // file reads succeed. Across a tile the caller owns the staging buffer.
     void gather(std::span<const NgramPart> parts, const std::array<uint64_t,16>& rows,
                 std::span<uint8_t> dst) {
-        constexpr size_t width = 128;
+        std::lock_guard lock(mutex_);
         std::array<uint8_t,16 * width> pending;
         if (parts.empty() || dst.size() != pending.size())
             throw std::invalid_argument("Invalid n-gram gather geometry");
@@ -52,6 +154,32 @@ public:
     }
 
 private:
+    static void cancel_if_requested(std::stop_token stop) {
+        if (stop.stop_requested()) throw std::runtime_error("Cancelled n-gram read");
+    }
+
+    void fetch(uint64_t row, uint8_t* out) {
+        if (ram_) {
+            std::copy_n(ram_.get() + row*width, width, out);
+            ++stats_.hits;
+            return;
+        }
+        Slot* slot = slots_ ? &slots_[row % (stats_.resident_bytes / sizeof(Slot))] : nullptr;
+        if (slot && slot->tag == row) {
+            std::copy_n(slot->bytes.data(), width, out);
+            ++stats_.hits;
+            return;
+        }
+        read_range(table_.offset + row*width, out, width);
+        ++stats_.misses;
+        stats_.source_bytes += width;
+        if (slot) {
+            if (slot->tag != UINT64_MAX) ++stats_.evictions;
+            std::copy_n(out, width, slot->bytes.data());
+            slot->tag = row;
+        }
+    }
+
     static const NgramPart& checked(std::span<const NgramPart> parts, size_t part, uint64_t row) {
         if (part >= parts.size()) throw std::out_of_range("Unknown n-gram part");
         const auto& p = parts[part];
@@ -64,6 +192,11 @@ private:
     }
 
     void read_into(const NgramPart& p, uint64_t row, uint8_t* result) {
+        validate_file(p);
+        read_range(p.offset + row * p.row_bytes, result, p.row_bytes);
+    }
+
+    void validate_file(const NgramPart& p) {
         if (!file_.is_open() || path_ != p.path) {
             if (file_.is_open()) file_.close();
             path_ = p.path;
@@ -74,12 +207,19 @@ private:
         const std::streamoff end = file_.seekg(0, std::ios::end).tellg();
         if (end < 0 || p.offset > uint64_t(end) || p.bytes > uint64_t(end) - p.offset)
             throw std::runtime_error("Truncated n-gram part");
-        const auto pos = static_cast<std::streamoff>(p.offset + row * p.row_bytes);
-        if (!file_.seekg(pos).read(reinterpret_cast<char*>(result),
-                                   static_cast<std::streamsize>(p.row_bytes)))
+    }
+
+    void read_range(uint64_t offset, uint8_t* result, uint64_t bytes) {
+        if (!file_.seekg(static_cast<std::streamoff>(offset)).read(
+                reinterpret_cast<char*>(result), static_cast<std::streamsize>(bytes)))
             throw std::runtime_error("Short n-gram row read");
     }
 
+    mutable std::mutex mutex_;
+    NgramPart table_{};
+    std::unique_ptr<uint8_t[]> ram_;
+    std::unique_ptr<Slot[]> slots_;
+    NgramStats stats_;
     std::filesystem::path path_;
     std::ifstream file_;
 };

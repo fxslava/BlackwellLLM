@@ -1,0 +1,108 @@
+#pragma once
+#ifdef BLACKWELL_Q4_DRAFTS
+
+#include "device_buffer.h"
+#include "q4_decoder.h"
+#include "q4_ngram.h"
+
+namespace blackwell::qwen4 {
+
+// One owning thread. Append-only KV and completed groups have a visibility
+// fence at the committed position. Every other mutable plane is shadowed.
+// All state mutations are ordered on the legacy expert consumer stream.
+class DecoderState {
+    static constexpr size_t recurrent_size = 32 * 128 * 128;
+    static constexpr size_t linear_size = recurrent_size + 3 * 8192;
+    static constexpr size_t tails = 30 * linear_size;
+    static constexpr size_t history = tails + 10 * 3 * 128;
+    static constexpr size_t ple_size = 9 * 8192;
+    static constexpr size_t mutable_size = history + 2 * ple_size;
+
+    static size_t plane(int capacity) {
+        if (capacity < 4 || capacity > 4096) throw std::invalid_argument("Q4 context");
+        return size_t(capacity) * 1024 + size_t(capacity / 4) * 128;
+    }
+    static int full(int layer) {
+        if (layer < 0 || layer >= 40 || layer % 4 != 3) throw std::out_of_range("Q4 full layer");
+        return layer / 4;
+    }
+
+    int capacity_;
+    PrefixCursor cursor_;
+    DeviceBuffer<float> appended_, live_, pending_;
+    NgramHistory ids_;
+    size_t phase_ = 0;
+    bool valid_ = false, active_ = false;
+
+public:
+    static size_t bytes(int capacity) {
+        return (10 * plane(capacity) + 2 * mutable_size) * sizeof(float);
+    }
+
+    explicit DecoderState(int capacity)
+        : capacity_(capacity), cursor_(size_t(capacity), 1),
+          appended_(10 * plane(capacity)), live_(mutable_size), pending_(mutable_size) {
+        reset();
+    }
+
+    void reset() {
+        if (active_) throw std::logic_error("Active Q4 chunk");
+        valid_ = false;
+        live_.zero();
+        CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+        cursor_.reset();
+        ids_.reset();
+        valid_ = true;
+    }
+
+    size_t position() const { return cursor_.position(); }
+    int capacity() const { return capacity_; }
+    const NgramHistory& previous() const { return ids_; }
+
+    float* recurrent(int layer) {
+        if (layer < 0 || layer >= 40 || layer % 4 == 3) throw std::out_of_range("Q4 linear layer");
+        return pending_.get() + size_t(layer - layer / 4) * linear_size;
+    }
+    float* conv(int layer) { return recurrent(layer) + recurrent_size; }
+    float* k(int layer) { return appended_.get() + full(layer) * plane(capacity_); }
+    float* v(int layer) { return k(layer) + capacity_ * 512; }
+    float* keys(int layer) { return v(layer) + capacity_ * 512; }
+    float* tail(int layer) { return pending_.get() + tails + full(layer) * 384; }
+    float* ple() { return pending_.get() + history + phase_ * ple_size; }
+    float* next_ple() { return pending_.get() + history + (1 - phase_) * ple_size; }
+
+    // One callback runs all layers of one token. A throw rolls back the
+    // entire chunk, including earlier tokens. No partial position is exposed.
+    template<class Step>
+    void run(std::span<const uint32_t> ids, Step&& step) {
+        if (!valid_ || active_) throw std::logic_error("Unavailable Q4 state");
+        for (auto id : ids) if (id >= 248320) throw std::out_of_range("Q4 token");
+        cursor_.begin(ids.size());
+        active_ = true;
+        try {
+            phase_ = 0;
+            CUDA_CHECK_THROW(cudaMemcpyAsync(pending_.get(), live_.get(), live_.size_bytes(),
+                                            cudaMemcpyDeviceToDevice, nullptr));
+            for (size_t i = 0; i < ids.size(); ++i) {
+                step(i, static_cast<int>(position() + i));
+                phase_ ^= 1;
+            }
+            if (phase_)
+                CUDA_CHECK_THROW(cudaMemcpyAsync(next_ple(), ple(), ple_size * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+            cursor_.finish_layer(0); // whole chunk is the sole commit unit
+            std::swap(live_, pending_);
+            ids_.append(ids);
+            active_ = false;
+        } catch (...) {
+            valid_ = cudaStreamSynchronize(nullptr) == cudaSuccess;
+            cursor_.cancel();
+            active_ = false;
+            throw;
+        }
+    }
+};
+
+} // namespace blackwell::qwen4
+#endif

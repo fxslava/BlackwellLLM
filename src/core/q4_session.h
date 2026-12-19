@@ -1,0 +1,107 @@
+#pragma once
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "memory_pool.h"
+#include "q4_forward.h"
+#include <future>
+#include <stop_token>
+
+namespace blackwell::qwen4 {
+
+// One tile in flight. Its consumer is the legacy stream used by ExclusiveExperts.
+// run() drains both producer and consumer before returning or recycling storage.
+class DecoderSession {
+    static constexpr size_t tile = 64;
+    static constexpr size_t row = 2048;
+    DecoderState state_;
+    PinnedHostPool staging_{tile * row};
+    DeviceBuffer<uint8_t> rows_{tile * row};
+    DeviceBuffer<float> scratch_{2 * 1024 * 1024};
+    cudaStream_t transfer_ = nullptr;
+    cudaEvent_t ready_ = nullptr;
+    int device_ = 0;
+    bool healthy_ = true, running_ = false;
+
+public:
+    explicit DecoderSession(int capacity) : state_(capacity) {
+        CUDA_CHECK_THROW(cudaGetDevice(&device_));
+        CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
+        try {
+            CUDA_CHECK_THROW(cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming));
+        } catch (...) {
+            cudaStreamDestroy(transfer_);
+            throw;
+        }
+    }
+
+    ~DecoderSession() {
+        cudaEventDestroy(ready_);
+        cudaStreamDestroy(transfer_);
+    }
+
+    void reset() {
+        if (running_) throw std::logic_error("Active Q4 session");
+        state_.reset();
+    }
+    size_t position() const { return state_.position(); }
+    size_t pinned_bytes() const { return staging_.capacity(); }
+
+    // Returned logits are borrowed until next run/reset. Traces are provisional
+    // and may abort a transaction by throwing, including between layers.
+    const float* run(std::span<const uint32_t> ids, NgramReader& reader,
+                     const NgramHash& hash, float scale, ExclusiveExperts& experts,
+                     const WeightLookup& weights, const Trace& trace = {},
+                     std::stop_token stop = {}) {
+        if (running_) throw std::logic_error("Active Q4 session");
+        struct Guard { bool& active; ~Guard() { active = false; } } guard{running_};
+        running_ = true;
+        if (!healthy_) throw std::logic_error("Rebuild Q4 session after drain failure");
+        if (ids.empty() || ids.size() > tile || ids.size() > size_t(state_.capacity()) - position())
+            throw std::out_of_range("Q4 tile");
+        std::array<std::array<uint64_t,16>,tile> hashes;
+        auto history = state_.previous();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            hashes[i] = hash.rows(ids[i], history);
+            history.append(ids.subspan(i, 1));
+        }
+        auto check = [&] {
+            if (stop.stop_requested()) throw std::runtime_error("Cancelled Q4 tile");
+        };
+        check();
+        auto producer = std::async(std::launch::async, [&] {
+            CUDA_CHECK_THROW(cudaSetDevice(device_));
+            auto* host = static_cast<uint8_t*>(staging_.base());
+            reader.batch({hashes.data(), ids.size()}, {host, ids.size()*row}, stop);
+            check();
+            CUDA_CHECK_THROW(cudaMemcpyAsync(rows_.get(), host, ids.size()*row,
+                                            cudaMemcpyHostToDevice, transfer_));
+            CUDA_CHECK_THROW(cudaEventRecord(ready_, transfer_));
+        });
+        auto wait = [&] {
+            if (producer.valid()) {
+                producer.get();
+                CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr, ready_, 0));
+            }
+            check();
+        };
+        const float* result = nullptr;
+        try {
+            state_.run(ids, [&](size_t i, int p) {
+                check();
+                result = forward_one(int(ids[i]), p, state_, experts, weights, rows_.get() + i*row,
+                                     scale, {scratch_.get(), scratch_.count()}, trace, wait);
+                check();
+            });
+        } catch (...) {
+            if (producer.valid()) producer.wait();
+            healthy_ = false;
+            CUDA_CHECK_THROW(cudaStreamSynchronize(transfer_));
+            experts.cancel();
+            healthy_ = true;
+            throw;
+        }
+        return result;
+    }
+};
+
+} // namespace blackwell::qwen4
+#endif
