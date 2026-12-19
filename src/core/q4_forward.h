@@ -244,7 +244,7 @@ struct Step {
             check(launch_e2m1_gemm({1, n, k, 1.f, factors[2*p+1], {restored,k*sizeof(float)},
                 {record + Record::weight_offset(p), Record::packed/3},
                 {blocks + p*groups, groups*sizeof(float)}, {output,n*sizeof(float)},
-                {status,sizeof(int)}}, stream,numpy));
+                {status,sizeof(int)}}, stream,numpy || p != 0));
             complete();
         };
         auto* gate = tmp.take(I);
@@ -252,8 +252,7 @@ struct Step {
         auto* mid = tmp.take(I);
         dot(1, x, gate, I, H);
         dot(2, x, up, I, H);
-        if (numpy) portable::swiglu(gate,up,mid,true);
-        else moe::expert_swiglu(gate, up, I, 1, I, mid, stream);
+        portable::swiglu(gate,up,mid,true,stream);
         check(cudaGetLastError());
         dot(0, mid, down, H, I);
     }

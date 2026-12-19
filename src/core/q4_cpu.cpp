@@ -1,4 +1,5 @@
 #include "q4_cpu_detail.h"
+#include "../kernels/q4_activation.h"
 #include <algorithm>
 #include <bit>
 #include <cfloat>
@@ -36,7 +37,7 @@ void project(const detail::Scratch& s, size_t p, std::span<const float> x,
     const auto offset = first * x.size(), length = (last-first) * x.size();
     gemv(s.record.subspan(R::weight_offset(p) + offset/2, length/2),
          s.record.subspan(R::block_offset(p) + offset/16, length/16),
-         s.pair[p].weight, x, out.subspan(first, last-first), isa);
+         s.pair[p].weight, x, out.subspan(first, last-first), isa, p != 0 && isa == Isa::ordered);
 }
 } // namespace
 
@@ -98,7 +99,7 @@ void gate_up(const Scratch& s, Result& y, size_t worker, size_t count, Isa isa) 
     project(s, 1, s.gate, y.gate, first, last, isa);
     project(s, 2, s.shared ? s.gate : s.up, y.up, first, last, isa);
     for (auto i = first; i < last; ++i)
-        y.product[i] = (y.gate[i] / (1.f + std::exp(-y.gate[i]))) * y.up[i];
+        y.product[i] = activation::swiglu(y.gate[i], y.up[i]);
 }
 
 void prepare_down(Scratch& s, const Result& y) {

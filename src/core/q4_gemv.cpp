@@ -2,6 +2,7 @@
 
 #ifdef BLACKWELL_Q4_DRAFTS
 #include <array>
+#include <type_traits>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -94,6 +95,9 @@ __declspec(noinline) void avx2(Matrix m) {
 // The decoder's GPU dot assigns adjacent pairs to 32 lanes. Matching its
 // two FMAs and shuffle tree keeps the next NVFP4 quantizer on the same
 // side of rounding boundaries. Four groups of eight lanes cover 64 inputs.
+// Widen gate/up before rounding to FP32 for the nonlinear quantization
+// boundary. The down projection retains its existing FP32 policy.
+template<bool Wide>
 __declspec(noinline) void ordered(Matrix m) {
     if (m.blocks % 4 || m.blocks > 128)
         throw std::invalid_argument("Ordered Q4 dot requires 1..32 full warps");
@@ -109,21 +113,36 @@ __declspec(noinline) void ordered(Matrix m) {
     for (size_t i = 0; i < 256; ++i)
         lut[i] = _mm512_mul_ps(codes, _mm512_set1_ps(e4m3[i] * m.global));
     for (size_t r = 0; r < m.rows; ++r) {
-        __m256 acc[4]{};
+        using Vec = std::conditional_t<Wide, __m512d, __m256>;
+        Vec acc[4]{};
         for (size_t j = 0; j < m.blocks; j += 4) {
             for (size_t t = 0; t < 4; ++t) {
                 const auto v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(m.packed));
                 m.packed += 8;
                 const auto idx = _mm_unpacklo_epi64(v, _mm_srli_epi16(v,4));
                 const auto w = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(idx), lut[*m.scales++]);
-                auto a = _mm256_fmadd_ps(_mm512_castps512_ps256(w), even[j+t], acc[t]);
-                acc[t] = _mm256_fmadd_ps(_mm512_extractf32x8_ps(w,1), odd[j+t], a);
+                const auto lo = _mm512_castps512_ps256(w);
+                const auto hi = _mm512_extractf32x8_ps(w, 1);
+                if constexpr (Wide) {
+                    auto a = _mm512_fmadd_pd(_mm512_cvtps_pd(lo), _mm512_cvtps_pd(even[j+t]), acc[t]);
+                    acc[t] = _mm512_fmadd_pd(_mm512_cvtps_pd(hi), _mm512_cvtps_pd(odd[j+t]), a);
+                } else {
+                    auto a = _mm256_fmadd_ps(lo, even[j+t], acc[t]);
+                    acc[t] = _mm256_fmadd_ps(hi, odd[j+t], a);
+                }
             }
         }
-        auto a = _mm256_add_ps(_mm256_add_ps(acc[0],acc[2]), _mm256_add_ps(acc[1],acc[3]));
-        auto sum = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a,1));
-        sum = _mm_add_ps(sum, _mm_movehl_ps(sum,sum));
-        m.y[r] = _mm_cvtss_f32(_mm_add_ss(sum, _mm_shuffle_ps(sum,sum,0x55)));
+        if constexpr (Wide) {
+            auto a = _mm512_add_pd(_mm512_add_pd(acc[0],acc[2]), _mm512_add_pd(acc[1],acc[3]));
+            auto b = _mm256_add_pd(_mm512_castpd512_pd256(a), _mm512_extractf64x4_pd(a,1));
+            auto c = _mm_add_pd(_mm256_castpd256_pd128(b), _mm256_extractf128_pd(b,1));
+            m.y[r] = float(_mm_cvtsd_f64(_mm_add_sd(c, _mm_unpackhi_pd(c,c))));
+        } else {
+            auto a = _mm256_add_ps(_mm256_add_ps(acc[0],acc[2]), _mm256_add_ps(acc[1],acc[3]));
+            auto sum = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a,1));
+            sum = _mm_add_ps(sum, _mm_movehl_ps(sum,sum));
+            m.y[r] = _mm_cvtss_f32(_mm_add_ss(sum, _mm_shuffle_ps(sum,sum,0x55)));
+        }
     }
 }
 
@@ -173,7 +192,8 @@ Isa resolve(Isa requested) noexcept {
 }
 
 void gemv(std::span<const uint8_t> packed, std::span<const uint8_t> scales,
-          float global, std::span<const float> x, std::span<float> y, Isa isa) {
+          float global, std::span<const float> x, std::span<float> y, Isa isa, bool wide_accumulator) {
+    if (wide_accumulator && isa != Isa::ordered) throw std::invalid_argument("Wide Q4 GEMV requires ordered ISA");
     const auto n = y.size(), k = x.size();
     if (!n || !k || k % 16 || k > SIZE_MAX/n || n > SIZE_MAX/sizeof(float)
         || k > SIZE_MAX/sizeof(float) || packed.size() != n*k/2 || scales.size() != n*k/16
@@ -189,7 +209,10 @@ void gemv(std::span<const uint8_t> packed, std::span<const uint8_t> scales,
         throw std::runtime_error("Ordered Q4 CPU requires AVX-512F/DQ");
     switch (resolve(isa)) {
 #if defined(_MSC_VER) && defined(_M_X64)
-    case Isa::ordered: ordered(m); break;
+    case Isa::ordered:
+        if (wide_accumulator) ordered<true>(m);
+        else ordered<false>(m);
+        break;
     case Isa::avx512: avx512(m); break;
     case Isa::avx2: avx2(m); break;
 #endif

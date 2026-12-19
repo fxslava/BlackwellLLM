@@ -161,6 +161,7 @@ TEST_F(MoeFfn, GroupedDispatchMatchesScalarReferenceAndSingleRows) {
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "kernels/q4_gemm.cuh"
 #include "kernels/q4_portable.cuh"
+#include "kernels/q4_activation.h"
 #include "q4_cpu.h"
 
 namespace {
@@ -200,19 +201,24 @@ TEST(Q4CpuGemm, OrderedMatchesAdjacentPairWarpAndShuffleTree) {
             return;
         }
         cpu::gemv(w,s,global,x,result,Isa::ordered);
+        float wide[3]{};
+        cpu::gemv(w,s,global,x,wide,Isa::ordered,true);
         for (size_t r = 0; r < 3; ++r) {
             float lane[32]{};
+            double sum = 0;
             for (size_t j = 0; j < k; ++j) {
                 const auto block = s[(r*k+j)/16];
                 const float local = std::ldexp(float(8+block%8), block/8-10);
                 const int code = (w[(r*k+j)/2] >> (4*(j%2))) & 15;
                 const float weight = codes[code]*(local*global);
+                sum += double(weight)*x[j];
                 auto& v = lane[(j/2)%32];
                 v = std::fma(weight, x[j], v);
             }
             for (int step = 16; step; step /= 2)
                 for (int j = 0; j < step; ++j) lane[j] += lane[j+step];
             EXPECT_EQ(lane[0],result[r]);
+            EXPECT_EQ(float(sum),wide[r]);
         }
     }
 }
@@ -394,6 +400,39 @@ TEST(Q4CpuGemm, CollectorPairsScoresAndUsesExpertOrder) {
     EXPECT_THROW(cpu::combine(rows), std::invalid_argument);
     rows[0] = {4, .25f, std::span(b).first(2047)};
     EXPECT_THROW(cpu::combine(rows), std::invalid_argument);
+}
+
+TEST_F(Q4CudaActivation, RoutedProductAndDownQuantizerAgreeOnNonblockingStream) {
+    constexpr size_t n = 512;
+    std::vector<float> gate(n), up(n), host(n), expected(n), actual;
+    for (size_t i = 0; i < n; ++i) {
+        gate[i] = (int(i) - 256) / 31.f;
+        up[i] = (int(i*47 % 89) - 44) / 11.f;
+        host[i] = blackwell::qwen4::activation::swiglu(gate[i],up[i]);
+    }
+    std::vector<uint8_t> expected_codes(n/2), scales(n/16), bytes;
+    cpu::quantize(host,.013f,expected,expected_codes,scales);
+    CudaVector<float> g(n), u(n), mid(n), restored(n);
+    CudaVector<uint8_t> packed(n/2), local(n/16);
+    CudaVector<int> flag(1);
+    g.upload(gate);
+    u.upload(up);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+    blackwell::qwen4::portable::swiglu(g.d_ptr,u.d_ptr,mid.d_ptr,true,stream);
+    ASSERT_EQ(blackwell::qwen4::launch_nvfp4_activation({1,512,.013f,{mid.d_ptr,n*4},{packed.d_ptr,n/2},
+        {local.d_ptr,n/16},{restored.d_ptr,n*4},{flag.d_ptr,4}},stream),cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+    std::vector<int> status;
+    flag.download(status);
+    ASSERT_EQ(status[0],0);
+    mid.download(actual);
+    EXPECT_EQ(actual,host);
+    local.download(bytes);
+    EXPECT_EQ(bytes,scales);
+    packed.download(bytes);
+    EXPECT_EQ(bytes,expected_codes);
+    restored.download(actual);
+    EXPECT_EQ(actual,expected);
 }
 
 TEST_F(Q4CudaActivation, EvenTiesSignedZeroScaleLimitsAndRetry) {

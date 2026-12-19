@@ -1,4 +1,5 @@
 #include "q4_portable.cuh"
+#include "q4_activation.h"
 #include <math_constants.h>
 #include <cmath>
 #include <stdexcept>
@@ -10,20 +11,7 @@ constexpr int H = 2048, D = 4*H;
 // Match separate FP32 ufunc operations even in a fast-math build. Coefficients
 // for exp and sin/cos from NumPy _core/src/umath/{npy_simd_data.h,
 // loops_trigonometric.dispatch.cpp}. See NUMPY-LICENSE.txt.
-__device__ float exponential(float x) {
-    if (x >= 88.72283935546875f) return CUDART_INF_F;
-    if (x <= -103.972084f) return 0;
-    float n = rintf(x * 1.4426950408889634f);
-    float t = __fmaf_rn(n, -0.693145752f, x);
-    t = __fmaf_rn(n, -1.42860677e-6f, t);
-    float p = __fmaf_rn(t, 0.000508276252759f, 0.00675789699053f);
-    p = __fmaf_rn(t, p, 0.0511451208164f);
-    p = __fmaf_rn(t, p, 0.247361543490f);
-    p = __fmaf_rn(t, p, 0.725766461323f);
-    p = __fmaf_rn(t, p, 1.f);
-    float q = __fmaf_rn(t, 0.0215950937569f, -0.274233539041f);
-    return ldexpf(__fdiv_rn(p, __fmaf_rn(t, q, 1.f)), int(n));
-}
+using activation::exponential;
 __device__ float sig(float x) { return __fdiv_rn(1.f, 1.f + exponential(-x)); }
 
 // NumPy contiguous pairwise sum. 128-element leaves have eight running
@@ -280,7 +268,7 @@ __global__ void product(const float* gate, const float* up, float* y, bool exper
     int j = blockIdx.x*blockDim.x+threadIdx.x;
     float g = gate[j];
     // Expert quantization uses division, shared activation uses reciprocal.
-    y[j] = (expert ? __fdiv_rn(g,1.f+exponential(-g)) : g*sig(g))*up[j];
+    y[j] = expert ? activation::swiglu(g, up[j]) : (g*sig(g))*up[j];
 }
 
 __global__ void probabilities(const float* logits, const int* ids, float* weights) {
@@ -332,8 +320,8 @@ void attend(SelectedAttention op, const float* gate) {
         throw std::invalid_argument("Portable Q4 attention context");
     selected<<<16,256>>>(op,gate);
 }
-void swiglu(const float* gate, const float* up, float* mid, bool expert) {
-    product<<<2,256>>>(gate,up,mid,expert);
+void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream) {
+    product<<<2,256,0,stream>>>(gate,up,mid,expert);
 }
 void scores(const float* logits, const int* ids, float* weights) {
     probabilities<<<1,1>>>(logits,ids,weights);

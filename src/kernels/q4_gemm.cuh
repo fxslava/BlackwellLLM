@@ -43,7 +43,7 @@ struct E2m1Gemm {
 // Caller keeps views live and inputs immutable through stream completion.
 // Success means enqueued. Check invalid_scale after completion BEFORE using Y.
 // 1 = invalid block scale anywhere, Y unchanged. 0 = Y written.
-// fp64 widens only the dot accumulator for the portable NumPy contract.
+// fp64 widens only the dot accumulator for gate/up and the portable NumPy contract.
 [[nodiscard]] cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64 = false) noexcept;
 
 } // namespace blackwell::qwen4

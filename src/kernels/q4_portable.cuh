@@ -16,7 +16,7 @@ void linear(const float* raw, const float* a, const float* b, const float* z,
             float* history, float* state, float* qkv, float* output);
 void prepare(float* x, const Bf* w, int heads, int position);
 void attend(SelectedAttention op, const float* gate);
-void swiglu(const float* gate, const float* up, float* mid, bool expert);
+void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream = nullptr);
 void scores(const float* logits, const int* ids, float* weights);
 void finish(const float* routed, float* shared, const float* scalar, float* result);
 } // namespace blackwell::qwen4::portable

@@ -24,7 +24,7 @@ Isa resolve(Isa requested = Isa::automatic) noexcept;
 // Packed, local scales, x and y must be disjoint. Discard y on any error.
 void gemv(std::span<const uint8_t> packed, std::span<const uint8_t> scales,
           float global, std::span<const float> x, std::span<float> y,
-          Isa isa = Isa::automatic);
+          Isa isa = Isa::automatic, bool wide_accumulator = false);
 
 } // namespace blackwell::qwen4::cpu
 #endif
