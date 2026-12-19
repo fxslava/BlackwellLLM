@@ -24,6 +24,12 @@ public:
     [[nodiscard]] const uint8_t* acquire(size_t layer, int expert) {
         return cache_.acquire_record(layer, expert);
     }
+    [[nodiscard]] moe::HostLease lease_host(size_t layer, int expert) {
+        return cache_.lease_host(layer, expert);
+    }
+    size_t host_completions(size_t layer, int expert) const {
+        return cache_.host_completions(layer, expert);
+    }
     void release() { cache_.release(); }
     void cancel() { cache_.clear(); }
 

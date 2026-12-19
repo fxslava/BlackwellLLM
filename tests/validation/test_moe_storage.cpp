@@ -163,10 +163,12 @@ TEST_F(MoeStorage, FailedReadPreservesResidentExpert) {
 
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "q4_offload.h"
+#include "q4_cpu.h"
 
 namespace {
 using blackwell::qwen4::ExclusiveExperts;
 using Q4CudaOffload = test_utils::CudaTest;
+namespace cpu = blackwell::qwen4::cpu;
 
 ExpertCache::Preload synthetic_bank(size_t experts = 2) {
     return {4, experts, 64, 256, [](size_t key, std::span<uint8_t> dst) {
@@ -211,6 +213,80 @@ TEST_F(Q4CudaOffload, PreloadPadsOnceAndNeverRereadsOnReset) {
     EXPECT_EQ(cache.stats().device_experts, 0u);
     EXPECT_EQ(cache.stats().host_experts, 3u);
     EXPECT_EQ(calls, 3u);
+}
+
+TEST_F(Q4CudaOffload, HostReadersPinOnlyTheirOwnRecord) {
+    blackwell::moe::HostLease survivor;
+    {
+        auto source = synthetic_bank();
+        source.raw_bytes = 55;
+        ExclusiveExperts cache(source, 1);
+        auto first = cache.lease_host(0, 0);
+        auto second = cache.lease_host(0, 0);
+        EXPECT_EQ(first.bytes().data(), second.bytes().data());
+        ASSERT_EQ(first.bytes().size(), 55u);
+        EXPECT_THROW((void)cache.acquire(0, 0), std::logic_error);
+        (void)cache.acquire(0, 1);
+        cache.release();
+        EXPECT_THROW((void)cache.lease_host(0, 1), std::logic_error);
+        EXPECT_EQ(cache.stats().host_leases, 2u);
+        EXPECT_EQ(cache.stats().device_experts, 1u);
+        first = {};
+        EXPECT_THROW((void)cache.acquire(0, 0), std::logic_error);
+        cache.cancel();
+        EXPECT_EQ(second.bytes().back(), 54);
+        second = {};
+        (void)cache.acquire(0, 0);
+        cache.release();
+        EXPECT_TRUE(cache.on_device(0, 0));
+        cache.cancel();
+        survivor = cache.lease_host(0, 0);
+    }
+    ASSERT_EQ(survivor.bytes().size(), 55u);
+    for (size_t i = 0; i < 55; ++i) EXPECT_EQ(survivor.bytes()[i], i);
+}
+
+TEST_F(Q4CudaOffload, WorkerTeamsDrainCancelFailAndRetry) {
+    using Record = blackwell::qwen4::Nvfp4Record;
+    ExpertCache::Preload source{2, 2, Record::raw, 2*Record::stride,
+        [](size_t id, std::span<uint8_t> dst) {
+            test_utils::fill_cpu_expert(dst, false);
+            if (id == 1) dst[Record::pair_offset(0)-1] = 0; // invalid final up scale
+        }};
+    ExclusiveExperts cache(source, 1);
+    EXPECT_THROW((void)cpu::Team(0), std::invalid_argument);
+    std::array<float, 2048> input{6};
+    cpu::Team team(3);
+    ASSERT_TRUE(team.available());
+    EXPECT_THROW((void)team.submit(cache.lease_host(0, 0), {}), std::invalid_argument);
+    auto invalid = team.submit(cache.lease_host(0, 1), input);
+    EXPECT_THROW((void)invalid.get(), std::invalid_argument);
+    EXPECT_EQ(cache.host_completions(0, 1), 0u);
+    EXPECT_TRUE(team.available());
+    std::stop_source stop;
+    stop.request_stop();
+    auto cancelled = team.submit(cache.lease_host(0, 0), input, cpu::Isa::automatic, stop.get_token());
+    EXPECT_THROW((void)cancelled.get(), std::runtime_error);
+    EXPECT_EQ(cache.host_completions(0, 0), 0u);
+    std::future<cpu::Result> pending;
+    {
+        cpu::Team other(1);
+        pending = other.submit(cache.lease_host(0, 0), input);
+        auto retry = team.submit(cache.lease_host(0, 0), input);
+        input.fill(0); // both submissions own their input by now
+        auto result = retry.get();
+        EXPECT_EQ(result.down.front(), -2.109375f);
+        EXPECT_TRUE(team.available());
+        EXPECT_EQ(team.submit(cache.lease_host(0, 0), input).get().down.front(), 0);
+    }
+    // Both records can migrate immediately, even before retrieving pending.
+    EXPECT_EQ(cache.stats().device_experts, 0u);
+    for (int id : {0, 1}) {
+        (void)cache.acquire(0, id);
+        cache.release();
+    }
+    EXPECT_EQ(pending.get().down.front(), -2.109375f);
+    EXPECT_EQ(cache.host_completions(0, 0), 3u);
 }
 
 TEST_F(Q4CudaOffload, ExclusiveOneSlotCancellationAndRetry) {
