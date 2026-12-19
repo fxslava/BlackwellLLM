@@ -686,6 +686,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         slots > source.records || slots > budget / stride || ranges > kBudgetBytes / stride ||
         (config && config->protection > 2) ||
         (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
+        (config && config->eager && !config->stream_layers) ||
         source.records > source.host_budget / stride)
         throw std::invalid_argument("MoE: invalid exclusive preload geometry or budget");
     const size_t required = source.records * stride;
@@ -727,6 +728,12 @@ void ExpertCache::prepare_layer(size_t layer, std::stop_token stop) {
     if (p.pending == empty_key) c.issue_layer(layer,stop);
     else if (p.pending != layer) throw std::logic_error("MoE: nonsequential stream");
     p.requested = layer;
+    // When this layer is already staged, its predecessor has issued all
+    // consumers, so we can start filling the other bank immediately. If
+    // still busy, defer the join until a real router demand needs the data.
+    if (c.migration->config.eager && p.worker.valid() &&
+        p.worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        c.ensure_layer(layer,stop);
 }
 
 void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
