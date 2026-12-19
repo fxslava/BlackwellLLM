@@ -1,6 +1,147 @@
 # Session Q4 · private operator drafts
 
-## Current checkpoint · connected heterogeneous experts
+## Short-context session · internal candidate, public NO-GO
+
+Executable pair Engine fb8c54cd852d30e93ed9f07fa0f2ad9a5e66bcb5 and
+Golden 2b09e53335cb5e968ed0df5e98a6e613fc4728f6 on codex/qwen-moe.
+Model nvidia/Qwen4-35B-A3B-NVFP4 at
+00b1f612ea8c24739c2fc38d010d92ce54349e22.
+Golden's GENERATION.md covers reproduction. See [the acceptance matrix](../testing/qwen4-test-matrix.md),
+[ownership](../hybrid_architecture.md) and [next cache session](qwen4-cache-next.md).
+The following older records describe their original checkpoints only.
+
+### Integration record
+
+Primary 84564f0 / 6890ab6 fast-forwarded to the reviewed hybrid pair
+8452d97e0ccbe01bb2fb0426a3103dc541628311 /
+0a774278bfd02030a562604da0ac88d44e42e9fd. Default and draft builds use
+separate disconnected caches. Engine contains no new weight tests. No
+prefetch, compression research, cache redesign, public ABI or registration
+changes. Golden's unrelated untracked DSV2 script stayed out of every commit.
+All four shard SHA-256 values and the complete 124267-tensor inventory passed.
+No model files written. The independent reviewers approved private integration
+and the subsequent runtime, chat, reference and test changes.
+
+Before the semantic fix, the connected replay gave 24380 exact comparisons
+per mode on 115 positions. P50/P95 milliseconds and measured teacher-forced
+tokens/s were GPU 96.285/123.292 and 10.245, first 58.541/61.132 and 17.045,
+dynamic 57.698/61.432 and 17.237, fixed 61.332/75.115 and 16.062.
+A paired historical GPU warm control varied from 134.210 to 104.617 ms
+on the integrated executable. Reverse-order control on the old executable
+was 106.843 ms. Do not rank policies on one noisy trial. Original independent
+CPU replay passed 784 quantizer comparisons and all 196 expert cases.
+These numbers apply only to the old SiLU gate.
+
+### Why the old replay could agree and still fail generation
+
+The first seven greedy answers were incoherent. The [upstream layer](https://github.com/huggingface/transformers/blob/v5.27.0/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L493-L495)
+uses output_gate_type for GDN RMSNorm. The export selects sigmoid, while
+the previous Engine and Golden both used hidden_act (SiLU). The mismatch
+starts before expert routing. The layer-0 attention norm for token 9707
+changed from approximately 70.11 to 19.79. Engine 5dc1ad4 and Golden
+98a5392 correct the gate. Retain SiLU on the QKV convolution and legacy
+paths. Earlier captures cannot qualify this candidate.
+
+After correction the ordered and four-position portable comparisons each
+passed 1812 checks against their respective reference, including exact
+split, reset and abort/retry controls. The FP64 expert diagnostic now
+fails four comparisons on t3/L0/E111. Product element 450 (block 28)
+was 0.0446428507566452 vs 0.0446428619325161. Packed byte 0x91 vs 0x92
+changed down projection relative L2 to 0.0129708. Weighted, CPU join
+and GPU routed also failed. All 784 identical-input quantizer comparisons
+still passed. See Golden out/rel-sig-crossing.log. The full promoted
+NumPy decoder uses different reduction and cast boundaries. Neither
+reference reproduces all casts of a native BF16 serving backend. The
+private ordered path represents the engine arithmetic. The checkpoint
+and upstream equations govern semantic decisions.
+
+### Budget and ownership
+
+Use one 384-position request including all prior committed tokens, prompt
+controls and maximum new tokens. Default candidate uses 1024 exclusive
+slots, protection one, hybrid PLE, first with four single-worker teams,
+greedy, explicit effort off. Requires ordered AVX-512F/DQ and OS support
+for the hybrid path. Fail before allocation if free CUDA <10304845824 B
+or the lesser of available physical and commit headroom <29053223424 B.
+The plan reserves 1536 MiB CUDA free and 8 GiB host free. CUDA runtime
+and allocator have 1 GiB planning slack. This is a reserve, not a direct
+overhead measurement.
+
+| Component | Bytes or limit |
+|---|---:|
+| Dense BF16 including shared experts and head | 5650704640 |
+| Full routed bank before migrations | 18119720960 |
+| VRAM slots, subtract live payload from RAM | 1811972096 |
+| PLE source, cached host, device tile | 20480458752 / 67108864 / 131072 |
+| Append-only KV and index keys | 16220160 |
+| Double-buffered recurrent, conv, index tails and PLE | 132937728 |
+| Device scratch | 8388608 |
+| CPU team array payload, excluding metadata and stacks | 4 × 40960 |
+| Greedy host logits plus optional sampling ranks | 993280 each |
+| Hybrid runtime pinned including activation transport | 28517088 |
+| GPU-only pinned | 28443360 |
+| Separate dense preload staging | 16777216 |
+
+The planner includes 73728 activation staging bytes within host allowance.
+Default builds still
+require no weights. Final synthetic passes were 29 CPU, 14 CUDA and 13
+serial integration without drafts, 54/39/13 with drafts, 160 repeated
+stress checks and 29 memcheck plus 26 synccheck cases with zero reported
+errors. Engine out/q4-rel-* and out/q4-sig-* hold logs. The draft tests
+cover legacy SiLU, new sigmoid, ICU segmentation, admission, EOS and
+recovery. No live device loss, Windows TSan or full DSV2 weight replay.
+
+### Short-context acceptance
+
+Golden 13c793d08b33145bcb26d1ff0f4befe5d667b4b1 adds the focused
+same-policy vs cross-policy split and arithmetic witness. Golden report
+53d52bafb8816a3e2fb20442dffde8430834ff1f contains GENERATION_RESULTS.md
+with the complete timings, memory accounting and reproduction paths.
+
+| Gate | Decision | Scope |
+|---|---|---|
+| Hybrid integration | GO | Private merge, matched original controls. Corrected model has cross-policy differences below. |
+| DSV2 compatibility | GO | Shared synthetic storage regressions, draft-off and draft-on. No full-weight DSV2 claim. |
+| Internal autoregressive generation | GO | Token IDs, greedy, seeded sampling, finite checks, EOS, limits and streaming callback exercised. |
+| Tokenizer and chat template | GO | Only tested text roles and effort off, literal delimiters, Unicode and no BOS. Native default reasoning, tools, media and public discovery remain closed. |
+| Short-context prefill | GO | Single unpadded sequence, causal token-wise, 16/64/128/256 prompts. |
+| Sustained decode | GO | Completed 32, 64 and 128 continuations with correct positions, all modes. Numerical parity is separately blocked. |
+| Persistent state lifecycle | NO-GO | Same-policy reset and retry exact. Strict mixed continuation vs full GPU prefill failed. |
+| Generation quality | NO-GO | GPU 7/7 smoke, first and dynamic 6/7. Independent logits, rankings and FP64 gates failed. |
+| CPU-first scheduling stability | NO-GO | Completed sustained runs with bounded resources, but failed cross-policy numerical stability. Private default only. |
+| Safe release context limits | GO | Resource and admission checks only for 384 total positions with required headroom. No public context authorized. |
+| CLI generation | NO-GO | Creation guarded, no live request. |
+| COM and bridge generation | NO-GO | Existing refusals retained, no live request. |
+| GUI runtime | NO-GO | Playground, overlay, agent paths, cancellation and reset unverified. |
+| Short-context public generation | NO-GO | No public registration, release or push. |
+| Long context | DEFERRED | Separate cache session. |
+
+GPU-only, CPU-first and dynamic all reached 256 + 128 positions with
+13.80, 16.99 and 20.08 measured decode tokens/s respectively. These
+are single runs. Keep CPU-first as the initial internal selection only.
+All seven short answers ended with 248046 and were valid UTF-8. Both
+hybrids answered Cobalt for the exact target cobalt. CPU-first vs GPU
+target-token agreement was 20/21, mean target NLL 0.063091 vs 0.046604.
+Independent NumPy predicted BLUE and EOS on the first case, but the
+first compared output violation was position 6 layer 6 and the first
+route change was layer 8. Uppercase recall and the numerical failures
+are distinct observations. No benchmark or native BF16 validation claim.
+
+In the lifecycle control, committed history replay after cancellation and
+failure matched a clean request under identical schedules, including the
+complete logit row. Prefilling the same IDs wholly on GPU changed the
+routed result at zero-based position 2, layer 6. Reproduce in Golden with
+scripts/q4_hybrid_reference.py --gate-crossing. Expert 143 gate/up match,
+but CPU SiLU product -0.24679133 and GPU-order -0.24679130 at element 76
+round the block-4 scale to 3.75 vs 3.5. This changes 2046 down elements.
+Do not declare numerical parity or enable public frontends. Future work
+must resolve this arithmetic contract and check native serving precision
+before extending the private text adapter to other interface combinations.
+
+---
+
+
+## Historical checkpoint · connected heterogeneous experts
 
 Local implementation pair Engine 93a93ef / Golden 0a77427 on isolated
 codex/hybrid-experts branches. Based on 84564f0 / 6890ab6 with selected

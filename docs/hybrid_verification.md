@@ -107,3 +107,11 @@ failures. CPU-first, fixed-four and dynamic each reproduced the synchronous
 capture exactly in uninterrupted, split and abort/retry execution. The
 longer held-out results and limitations are recorded separately in the
 [handoff](handoffs/qwen4-drafts.md).
+
+## Superseding short-context results
+
+Use the [short-context acceptance record](handoffs/qwen4-drafts.md)
+and Golden GENERATION_RESULTS.md for the corrected model. The first
+approval above concerned the earlier arithmetic path. Do not extrapolate
+the former bitwise agreement to the sigmoid gate. The new t2/L6 expert
+143 CPU vs GPU and t3/L0 expert 111 FP64 differences block parity.

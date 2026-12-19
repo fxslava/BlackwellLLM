@@ -108,3 +108,13 @@ with --gtest_repeat=10. A full ordered run requires AVX-512F/DQ and OS state.
 Keep activation, lease, job failure and one-slot tests synthetic.
 Check draft-OFF DSV2 storage separately. Keep CPU completions distinct
 from migration hits and exclude failed batches from result publication.
+
+## Short-context candidate
+
+Use the [generation freeze](../../../docs/testing/qwen4-test-matrix.md).
+The GDN output gate is sigmoid for this export. The convolution still
+uses SiLU. Include Q4CudaHc.PerHeadSigmoidAndLegacySiluGateAfterNormalization
+and the added Q4CpuDecoder and Q4CpuChat cases via existing filters.
+Check defaults separately with no Golden path. Any old capture made before
+the sigmoid correction is historical only. An arithmetic mismatch must
+remain visible even when the generation tasks succeed.

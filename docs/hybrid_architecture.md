@@ -88,3 +88,35 @@ migration transaction. Reentrant access fails closed. Each decoder row
 joins all previously accepted jobs, so live queue delay at admission is
 zero. The scheduler accounts for additional jobs via team waves and accepts
 an explicit queue delay for controlled scheduling tests.
+
+## Short-context generation owner
+
+Generation borrows a DecoderSession, NgramReader, hash metadata, expert
+owner and existing weight lookup. Golden assembles these from one verified
+export. No model-specific loader is registered on the public engine.
+The initial generation choice on the Ryzen 5 7500F is first with four
+single-worker teams, limit eight, no promotion. GPU-only is a distinct
+control construction. A provisioned hybrid owner can select GPU, first,
+fixed or dynamic between tiles. Phase changes neither transfer ownership
+nor create another cache. For expert replay the old default remains GPU.
+
+Admission counts the full formatted suffix, committed history and all
+requested selections, including a possible terminal token, up to 384.
+No prefix matching or automatic BOS. The caller passes only new text IDs.
+The loop feeds back every selected ID, even a stop or final limited token.
+Callbacks receive provisional, visible IDs only. A failed request requires
+the consumer to discard those callbacks. On cancellation or exceptions,
+drain and replay the bounded committed prefix and phase choices without
+external callbacks. Failed recovery poisons the owner. Reset clears expert
+residency and sequence. This is intentionally more expensive than undoing
+one tile. See [the state handoff](handoffs/qwen4-cache-next.md).
+
+The generic sampler lacks stable lower-ID ties, explicit seed and top-k
+together. The draft uses checked host logits for finite validation and
+deterministic selection. Greedy is the verification default. The separate
+seeded test uses temperature 1, top-p 0.95 and top-k 20. The draft Chat
+adapter accepts a text conversation with final user and explicit reasoning
+effort off. It emits protocol IDs separately from literal UTF-8 tokenization.
+It returns raw token bytes, not a public text stream. Tools, media, other
+reasoning levels, beam search, rewind and public request options are outside
+this verified subset. No public factory, ABI or application flag changes.

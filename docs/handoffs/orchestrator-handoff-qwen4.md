@@ -1,5 +1,10 @@
 # Session A handoff · Wave 3 review and Golden Wave A
 
+For the current private short-context checkpoints, guard decisions and
+next-session evidence, start with [the Q4 handoff](qwen4-drafts.md).
+The Session A record below is historical.
+
+
 `D:\Projects\BlackwellLLM-MoE` · `codex/qwen-moe` · HEAD `88f1291`. All Session A changes are uncommitted. No running Session A builds or tests. No production engine changes.
 
 ## Wave 3 review

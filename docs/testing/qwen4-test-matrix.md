@@ -111,3 +111,34 @@ and Golden 5c473a4. All original numerical limits and public guards apply.
 
 One-slot fallback is a correctness stress test. Policy selection uses
 observed demand history only. Offline optimal is a bound, never a dispatch input.
+
+## Short-context generation freeze
+
+Baseline 8452d97 / 0a77427 after fast-forward, pinned model 00b1f612.
+Use the hybrid verification and both arithmetic gates above unchanged.
+Architecture and test-owner reviews required before local checkpoints.
+Extend existing validation hosts and the external Q4Stage.Decoder only.
+Use explicit draft builds, disconnected defaults and serialized GPU runs.
+
+| Gate | Required observations |
+|---|---|
+| A | Four-token ordered replay 1812 checks. Compare independent NumPy separately. Compare full finite teacher-forced logits, exact greedy/top-eight, routes, selection and layer states. First different layer and discrete choice must be reported. |
+| B | Native segmented Qwen4 text, no automatic BOS. Verify roles, literal delimiters, Unicode, multi-turn continuation, system message, both EOS IDs, stop, cancellation, retry and exact stream. Never infer public compatibility from token IDs. |
+| C | One sequence with total capacity 384. Account for committed history, prompt including formatting and maximum new tokens before mutation. Test 16 + 32, 64 + 64, 128 + 128 and 256 + 128, exact fill and overflow by one. EOS ends free generation early. Count only observed positions. |
+| D | Compare split and uninterrupted state, reset, interrupted prefill and decode, retry, allocation failures, residency conservation, bounded host, pinned and device memory. Record latency distribution and busy time separately from parity runs. |
+
+For numerical comparisons accumulate errors in FP64. For every nonzero
+reference row require relative L2 < 1e-5 **and** maximum absolute error
+< 2e-5 times absolute peak + 1e-6. All-zero rows require zero. Router and
+score limits are 2e-5 and 2e-6. Require exact discrete choices, lower ID
+first on ties, exact quantization for identical inputs and exact repeat
+streams. Compare CPU-first with GPU-only and dynamic under identical
+conditions. No comparison can promote a failed independent gate.
+
+Smoke v1 uses reasoning effort off, greedy and at most 12 selections
+including EOS. Score seven exact trimmed answers with EOS (BLUE, cobalt,
+3, 42, compact true JSON, China in Chinese, Mira). Require 7/7 for
+each policy. Measure target-token NLL, greedy agreement, top-eight and
+distribution changes independently of smoke scores. This is a local
+regression suite. Neither ordered replay nor the smoke suite establishes
+native BF16 serving parity. Unmeasured paths remain gated.

@@ -113,3 +113,13 @@ and protection. Preserve failed comparisons. Profile separately with
 q4_cpm.py --decoder --samples 4 --hybrid and retain CPU count markers.
 Worker wall occupancy and pre-return stalls do not measure hardware
 utilization or exact completion timestamps.
+
+## Q4 short-context follow-up
+
+Use Golden GENERATION.md with Q4Stage.Decoder only. Rehash and regenerate
+both policy fixtures after changing a model equation. Preserve exact IDs,
+raw token bytes, first divergent layer, original row bounds, and failed
+acceptance decisions. Verify the input and result manifests belong to the
+same run. Do not mix the former SiLU gate captures with sigmoid outputs.
+No model Python imports, no fallback to the compatibility chat template,
+and no measured-quality claims from teacher-forced replay alone.
