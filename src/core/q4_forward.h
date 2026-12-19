@@ -356,7 +356,16 @@ struct Step {
         auto* logits = tmp.take(rows*256);
         auto* ids = tmp.take<int>(rows*8);
         auto* scores = tmp.take(rows*8);
-        project(base+"gate", x, logits, 256, H, rows);
+        // This diagnostic worktree exposes activation boundaries to Golden.
+        // Keep the expert operand independent of the router operand.
+        const float* router_input = x;
+        if (native && trace && rows == 1) {
+            float* snapshot = tmp.take(H);
+            check(cudaMemcpyAsync(snapshot, x, H*sizeof(float), cudaMemcpyDeviceToDevice));
+            emit("router_input", snapshot, H);
+            router_input = snapshot;
+        }
+        project(base+"gate", router_input, logits, 256, H, rows);
         check(moe::launch_router_topk(logits, ids, scores, rows, 256, 8));
         if (numpy) {
             portable::scores(logits,ids,scores);
@@ -364,6 +373,7 @@ struct Step {
         }
         emit("router", logits, rows*256);
         emit("ids", ids, rows*8);
+        if (native && trace && rows == 1) emit("router_scores", scores, 8);
         const bool hybrid = experts.hybrid();
         struct Route {
             std::array<int,8> ids;
@@ -513,6 +523,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
             std::swap(x,y);
         }
         step.read("attn_hyper_connection", x, mixed, injection, tmp, rows);
+        if (step.native && trace && rows == 1) step.emit("attn_mix", injection, 4);
         step.emit("attn_input", mixed, t*H);
         // Keep causal updates ordered within each layer, including the
         // indexer's four-row boundaries and the recurrent convolution.
@@ -521,12 +532,23 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
             if (step.layer % 4 == 3) step.full(mixed+i*H, block+i*H, tmp);
             else step.linear(mixed+i*H, block+i*H, tmp);
         }
+        if (step.native && trace && rows == 1) {
+            if (step.layer % 4 != 3) {
+                step.emit("state", state.recurrent(step.layer), 32*128*128);
+                step.emit("conv", state.conv(step.layer), 8192*3);
+            } else if (!state.cache()) {
+                step.emit("keys", state.k(step.layer) + p*512, 512);
+                step.emit("values", state.v(step.layer) + p*512, 512);
+            }
+        }
         step.emit("attn", block, t*H);
         step.join(x,block,injection,y,rows);
         step.emit("attn_join", y, t*D);
         step.read("mlp_hyper_connection", y, mixed, injection, tmp,rows);
+        if (step.native && trace && rows == 1) step.emit("mlp_mix", injection, 4);
         step.emit("mlp_input", mixed, t*H);
         step.ffn(mixed, block, experts, tmp,rows);
+        if (step.native && trace && rows == 1) step.emit("block", block, H);
         step.join(y,block,injection,x,rows);
         step.emit("output", x, t*D);
     }
