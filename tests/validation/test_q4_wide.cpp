@@ -59,6 +59,64 @@ TEST_F(Q4WideCuda, StableGatherAndWeightedScatterPreserveBf16Boundaries) {
     }
 }
 
+TEST_F(Q4WideCuda, NativePanelsAndRaggedExpertDots) {
+    constexpr int m=37,n=512,k=2048;
+    CudaVector<float> x(m*k),y(m*n),ref(m*n),scales(n*k/16);
+    CudaVector<__nv_bfloat16> weights(n*k);
+    CudaVector<uint8_t> codes(n*k/2);
+    CudaVector<int> flag(1);
+    auto w=test_utils::random_uniform(n*k,303);
+    weights.upload(std::vector<__nv_bfloat16>(w.begin(),w.end()));
+    std::vector<uint8_t> bytes(n*k/2);
+    std::mt19937 rng(246);
+    for(auto& u:bytes) u=uint8_t(rng());
+    codes.upload(bytes);
+    scales.upload(test_utils::random_uniform(n*k/16,909,.25f,1.f));
+    x.upload(test_utils::random_normal(m*k,124));
+    std::vector<float> a,b;
+    for(int i=0;i<m;++i)
+        launch_bf16_gemv_batched(weights.d_ptr,x.d_ptr+i*k,ref.d_ptr+i*n,n,k,1,nullptr,true);
+    launch_bf16_gemv_batched(weights.d_ptr,x,y,n,k,m,nullptr,true);
+    ref.download(a);
+    y.download(b);
+    ASSERT_EQ(0,std::memcmp(a.data(),b.data(),m*n*sizeof(float)));
+    E2m1Gemm op{m,n,k,.375f,1.125f,{x,m*k*sizeof(float)},{codes,n*k/2},
+        {scales,n*k/16*sizeof(float)},{ref,m*n*sizeof(float)},{flag,sizeof(int)}};
+    ASSERT_EQ(cudaSuccess,launch_e2m1_gemm(op,nullptr,false,true,false));
+    op.y.data=y.d_ptr;
+    ASSERT_EQ(cudaSuccess,launch_e2m1_gemm(op,nullptr,false,true,true));
+    ref.download(a);
+    y.download(b);
+    ASSERT_EQ(0,std::memcmp(a.data(),b.data(),m*n*sizeof(float)));
+}
+
+TEST_F(Q4WideCuda, OrderedRecurrentColumns) {
+    constexpr int t=63, h=32, d=128, n=h*d;
+    CudaVector<float> q(t*n),k(t*n),v(t*n),dt(t*h),bias(h),log_a(h),beta(t*h),
+        state(n*d),shadow(n*d),out(t*n),ref(t*n);
+    q.upload(test_utils::random_normal(t*n,2,.015f));
+    k.upload(test_utils::random_normal(t*n,3,.08f));
+    v.upload(test_utils::random_normal(t*n,4));
+    dt.upload(test_utils::random_normal(t*h,5));
+    bias.upload(test_utils::random_normal(h,6));
+    log_a.upload(test_utils::random_normal(h,7));
+    beta.upload(test_utils::random_uniform(t*h,8,0.f,1.f));
+    auto initial=test_utils::random_normal(n*d,9);
+    state.upload(initial);
+    shadow.upload(initial);
+    for(int i=0;i<t;++i)
+        blackwell::ssm::launch_selective_scan_update(q.d_ptr+i*n,k.d_ptr+i*n,v.d_ptr+i*n,nullptr,
+            dt.d_ptr+i*h,bias,log_a,beta.d_ptr+i*h,state,ref.d_ptr+i*n,h,d,d,false);
+    blackwell::ssm::launch_q4_columns(q,k,v,dt,bias,log_a,beta,shadow,out,t);
+    std::vector<float> a,b;
+    ref.download(a);
+    out.download(b);
+    EXPECT_EQ(0,std::memcmp(a.data(),b.data(),t*n*sizeof(float)));
+    state.download(a);
+    shadow.download(b);
+    EXPECT_EQ(0,std::memcmp(a.data(),b.data(),n*d*sizeof(float)));
+}
+
 TEST_F(Q4WideCuda, WideTransactionRollsBackPagesAndRecurrence) {
     using blackwell::kv::Phase;
     DecoderState state(1025,KvMode::gpu,QsaPath::pointer);

@@ -37,7 +37,7 @@ if(BLACKWELL_QSA_RESEARCH)
     if(NOT BLACKWELL_Q4_DRAFTS)
         message(FATAL_ERROR "BLACKWELL_QSA_RESEARCH requires BLACKWELL_Q4_DRAFTS")
     endif()
-    set_source_files_properties(q4_indexer.cu q4_paged_attention.cu PROPERTIES
+    set_source_files_properties(q4_indexer.cu q4_paged_attention.cu bf16_linear.cu PROPERTIES
         COMPILE_DEFINITIONS BLACKWELL_QSA_RESEARCH)
 endif()
 if(BLACKWELL_Q4_DRAFTS)

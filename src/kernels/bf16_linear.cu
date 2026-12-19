@@ -108,6 +108,42 @@ void launch_bf16_gemv_batched(const void* d_W_bf16, const float* d_X, float* d_Y
 }
 
 #ifdef BLACKWELL_Q4_DRAFTS
+// Single-session BF16 prefill. Share a decoded weight across four token
+// rows and each activation across two columns without changing the lane tree.
+__global__ void native_panel(const __nv_bfloat16* w, const float* x, float* y,
+                             int m, int k, int tokens) {
+    const int first = blockIdx.y*4;
+    const int col = blockIdx.x*16+(threadIdx.x/32)*2;
+    const int lane = threadIdx.x%32;
+    if (col>=m) return;
+    float sum[4][2]{};
+    for (int j=lane; j<k; j+=32) {
+        const float w0 = __bfloat162float(w[col*k+j]);
+        const float w1 = __bfloat162float(w[(col+1)*k+j]);
+        #pragma unroll
+        for (int i=0; i<4; ++i) {
+            const float a = x[min(first+i,tokens-1)*k+j];
+            sum[i][0] += w0*a;
+            sum[i][1] += w1*a;
+        }
+    }
+    #pragma unroll
+    for (int d=16; d; d/=2) {
+        #pragma unroll
+        for (int i=0; i<4; ++i) {
+            #pragma unroll
+            for (int c=0; c<2; ++c)
+                sum[i][c] += __shfl_down_sync(0xffffffffu,sum[i][c],d);
+        }
+    }
+    if (!lane) {
+        #pragma unroll
+        for (int i=0; i<4; ++i) if (first+i<tokens) {
+            y[(first+i)*m+col] = __bfloat162float(__float2bfloat16_rn(sum[i][0]));
+            y[(first+i)*m+col+1] = __bfloat162float(__float2bfloat16_rn(sum[i][1]));
+        }
+    }
+}
 void launch_bf16_gemv_batched(const void* w, const float* x, float* y, size_t m, size_t k,
                               size_t tokens, cudaStream_t stream, bool native)
 {
@@ -116,6 +152,13 @@ void launch_bf16_gemv_batched(const void* w, const float* x, float* y, size_t m,
         return;
     }
     if (!m || !tokens) return;
+#ifdef BLACKWELL_QSA_RESEARCH
+    if (tokens>=32 && tokens<=1024 && m>=256 && m<=8192 && !(m%2) && k<=8192) {
+        native_panel<<<dim3((m+15)/16,(tokens+3)/4),256,0,stream>>>(
+            static_cast<const __nv_bfloat16*>(w),x,y,int(m),int(k),int(tokens));
+        return;
+    }
+#endif
     dim3 grid(static_cast<unsigned>((m + 7) / 8), static_cast<unsigned>(tokens));
     half_gemv_warp_kernel<__nv_bfloat16,true><<<grid,256,0,stream>>>(
         static_cast<const __nv_bfloat16*>(w), x, y, m, k);

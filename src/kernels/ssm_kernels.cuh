@@ -193,6 +193,9 @@ void launch_sigmoid_rmsnorm_per_head(
 // Native Q4 activation boundaries. Float storage, token-major, 8192
 // channels with 4 taps, 32 beta values and 32 heads of 128 values.
 // Q/K normalization, decay and recurrent state remain FP32.
+void launch_q4_columns(const float* q, const float* k, const float* v,
+                       const float* dt, const float* bias, const float* log_a,
+                       const float* beta, float* state, float* out, int rows);
 void launch_q4_gdn_inputs(const float* raw, float* history, const float* conv,
                           float* qkv, float* beta, cudaStream_t stream, int rows = 1);
 void launch_q4_gdn_norm(const float* x, const float* z, const float* gamma,
