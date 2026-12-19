@@ -230,7 +230,8 @@ struct Step {
     }
 
     void expert(const uint8_t* record, const float* x, float* down, Scratch tmp,
-                cudaStream_t stream, const float* factors, int* flags, int rows = 1) const {
+                cudaStream_t stream, const float* factors, int* flags, int rows = 1,
+                uint8_t* quant = nullptr, const uint8_t* replay = nullptr) const {
         const size_t t = rows;
         using Record = Nvfp4Record;
         float local[6];
@@ -254,9 +255,17 @@ struct Step {
         auto* scales = tmp.take<uint8_t>(t*H/16);
         auto* restored = tmp.take(t*H);
         const auto dot = [&](int p, const float* input, float* output, int n, int k) {
+            // Capture packed bytes and local scales in gate, up, down order on the caller stream.
+            const size_t offset = p == 0 ? 2048u : (p == 1 ? 0u : 1024u);
+            const auto overrides = replay ? GemmView<const uint8_t>{replay+offset/8,t*k/16}
+                                          : GemmView<const uint8_t>{};
             check(launch_nvfp4_activation({rows, k, factors[2*p], {input,t*k*sizeof(float)},
                 {packed,t*k/2}, {scales,t*k/16}, {restored,t*k*sizeof(float)},
-                {status,sizeof(int)}}, stream, native));
+                {status,sizeof(int)},overrides}, stream, native));
+            if (quant) {
+                check(cudaMemcpyAsync(quant+offset,packed,t*k/2,cudaMemcpyDeviceToDevice,stream));
+                check(cudaMemcpyAsync(quant+2304+offset/8,scales,t*k/16,cudaMemcpyDeviceToDevice,stream));
+            }
             complete();
             constexpr size_t groups = Record::scales / 3;
             check(launch_e2m1_gemm({rows, n, k, native ? factors[2*p] : 1.f, factors[2*p+1], {restored,t*k*sizeof(float)},
@@ -456,14 +465,22 @@ struct Step {
                 add(down + offsets[j]*H, j, nullptr);
             }
         } else {
-            prepare();
+            auto* quant = native && trace ? tmp.take<uint8_t>(8*2592) : nullptr;
+            auto* replay = quant ? tmp.take<uint8_t>(8*288) : nullptr;
+            prepare(); // clear_expert zeros provisional scratch, including replay.
+            if (replay) {
+                check(cudaMemsetAsync(replay,0,8*288));
+                emit("replay",replay,8*288);
+            }
             size_t j = 0;
             experts.dispatch(layer, ordered, weights, [&](int id, float, const uint8_t* record) {
                 expert(record, x, down, tmp, compute, experts.factors(layer,id),
-                       flags ? flags+ExclusiveExperts::flags_per_expert*j : nullptr);
+                       flags ? flags+ExclusiveExperts::flags_per_expert*j : nullptr,1,
+                       quant ? quant+2592*ranks[j] : nullptr,replay ? replay+288*ranks[j] : nullptr);
                 add(down, j++, compute);
             },stop);
             if (flags) experts.check_batch(flags);
+            if (quant) emit("quant",quant,8*2592);
         }
         check(cudaMemsetAsync(result, 0, H*sizeof(float)));
         if (numpy || native) portable::finish(routed,shared,scalar,result,native);

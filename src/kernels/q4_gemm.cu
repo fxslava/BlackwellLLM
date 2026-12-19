@@ -37,6 +37,7 @@ bool valid(const Nvfp4Activation& op) {
         !std::isfinite((op.input_scale * 448.0f) * 6.0f))
         return false;
     const size_t count = size_t(op.m) * op.k;
+    if (op.replay.data ? op.replay.bytes != count/16 : op.replay.bytes != 0) return false;
     Range r[5];
     return checked(op.x, count, r[0]) && checked(op.packed, count / 2, r[1]) &&
            checked(op.scales, count / 16, r[2]) && checked(op.restored, count, r[3]) &&
@@ -97,7 +98,15 @@ __global__ void quantize(Nvfp4Activation op, bool native) {
             if (i % 8 == 0) atomicExch(op.invalid.data, 1);
             continue;
         }
-        const __nv_fp8_e4m3 local(local_scale(__uint_as_float(peak), op.input_scale));
+        __nv_fp8_e4m3 local(local_scale(__uint_as_float(peak), op.input_scale));
+        if (op.replay.data) {
+            const uint8_t value = op.replay.data[i/8];
+            if (value > 126) {
+                if (i % 8 == 0) atomicExch(op.invalid.data, 1);
+                continue;
+            }
+            if (value) local.__x = value;
+        }
         if (i % 8 == 0) op.scales.data[i / 8] = local.__x;
         const float scale = static_cast<float>(local) * op.input_scale;
         const float inv = __frcp_rn(scale);

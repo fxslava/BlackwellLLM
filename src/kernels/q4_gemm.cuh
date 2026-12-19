@@ -24,6 +24,8 @@ struct Nvfp4Activation {
     GemmView<uint8_t> scales;             // [m,k/16], E4M3FN
     GemmView<float> restored;             // [m,k], local-only when native
     GemmView<int> invalid;                // [1], overwritten on each launch
+    // Isolated diagnostic only. Optional E4M3FN bytes, zero retains the normal scale.
+    GemmView<const uint8_t> replay{};
 };
 
 // Caller owns views through stream completion. Success means queued.
