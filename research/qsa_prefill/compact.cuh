@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 #include <cub/block/block_scan.cuh>
 
 // Included after physical.cu's original BF16 reference in this private TU.
@@ -64,16 +65,38 @@ __global__ void compact_selection(PagedAttention op, CompactRow* rows) {
     }
 }
 
+// A resolved row is borrowed from the already validated, leased BF16 table.
+// The pointed specialization spends an extra 2051*(8-2) shared bytes per CTA
+// to move the page quotient, remainder and descriptor lookup out of QK and PV.
+// Keep the original specialization as the occupancy and timing control.
+__device__ inline float compact_value(const PagedAttention& op, unsigned short id, int element) {
+    return read_element<false>(op, id, element);
+}
+
+__device__ inline float compact_value(const PagedAttention&, const __nv_bfloat16* row, int element) {
+    return __bfloat162float(row[element]);
+}
+
+template<bool Pointed>
 __global__ void compact_attend(PagedAttention op, const CompactRow* rows) {
     const int row = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
     const int base = (row*16+h)*256, head_offset = (h / 8) * 256;
     const CompactRow& selected = rows[row];
     const int count = selected.offsets[256];
     if (count == 0xffff) return;
-    __shared__ unsigned short ids[2051], ranks[2051];
+    using Key = std::conditional_t<Pointed, const __nv_bfloat16*, unsigned short>;
+    __shared__ Key keys[2051];
+    __shared__ unsigned short ranks[2051];
     __shared__ float weight[2051];
     for (int i = d; i < count; i += 256) {
-        ids[i] = selected.ids[i];
+        const unsigned short id = selected.ids[i];
+        if constexpr (Pointed) {
+            const int page = id / op.page_rows;
+            const int within = id - page * op.page_rows;
+            keys[i] = static_cast<const __nv_bfloat16*>(op.pages.data[page].data) + within*1024;
+        } else {
+            keys[i] = id;
+        }
         ranks[i] = selected.ranks[i];
     }
     const int first = selected.offsets[d], end = selected.offsets[d+1];
@@ -81,10 +104,10 @@ __global__ void compact_attend(PagedAttention op, const CompactRow* rows) {
 
     const int lane = d % 32;
     for (int i = d/32; i < count; i += 8) {
-        const int t = ids[i];
+        const Key key = keys[i];
         float dot = 0;
         for (int j = lane; j < 256; j += 32)
-            dot += op.q.data[base+j] * read_element<false>(op, t, head_offset+j);
+            dot += op.q.data[base+j] * compact_value(op, key, head_offset+j);
         for (int delta = 16; delta; delta /= 2)
             dot += __shfl_down_sync(0xffffffffu, dot, delta);
         if (!lane) weight[i] = bf16(dot) / 16.f;
@@ -116,7 +139,7 @@ __global__ void compact_attend(PagedAttention op, const CompactRow* rows) {
     const int element = 512 + head_offset + d;
     for (int i = 0; i < count; ++i) {
         const float w = weight[i];
-        if (w != 0.f) acc += w * read_element<false>(op, ids[i], element);
+        if (w != 0.f) acc += w * compact_value(op, keys[i], element);
     }
     const float g = bf16(__frcp_rn(1.f + expf(-op.gate.data[base+d])));
     op.output.data[base+d] = bf16(bf16(acc) * g);
@@ -127,9 +150,18 @@ __global__ void compact_attend(PagedAttention op, const CompactRow* rows) {
 
 // Same caller obligations as physical(). Requires 8720*tokens disjoint bytes
 // of scratch (558080 bytes at 64 queries), borrowed through stream completion.
-void compact(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t stream) {
+template<bool Pointed>
+static void launch_compact(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t stream) {
     auto* rows = reinterpret_cast<blackwell::qwen4::CompactRow*>(scratch);
     blackwell::qwen4::compact_selection<<<op.tokens,256,0,stream>>>(op, rows);
     if (cudaPeekAtLastError() != cudaSuccess) return;
-    blackwell::qwen4::compact_attend<<<dim3(16,op.tokens),256,0,stream>>>(op, rows);
+    blackwell::qwen4::compact_attend<Pointed><<<dim3(16,op.tokens),256,0,stream>>>(op, rows);
+}
+
+void compact(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t stream) {
+    launch_compact<false>(op, scratch, stream);
+}
+
+void pointed(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t stream) {
+    launch_compact<true>(op, scratch, stream);
 }
