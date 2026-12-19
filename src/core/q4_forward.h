@@ -4,6 +4,7 @@
 #include "q4_offload.h"
 #include "q4_record.h"
 #include "q4_state.h"
+#include "kernels/q4_portable.cuh"
 #include "kernels/bf16_linear.cuh"
 #include "kernels/full_attention.cuh"
 #include "kernels/moe_experts.cuh"
@@ -55,6 +56,7 @@ struct Step {
     const Trace& trace;
     DecoderState& state;
     int position;
+    bool numpy;
     int layer = 0;
     std::string prefix = "model.language_model.";
 
@@ -72,29 +74,46 @@ struct Step {
 
     void project(const std::string& key, const float* x, float* y, int n, int k = H) const {
         const auto w = weight(key + ".weight", size_t(n)*k);
-        launch_bf16_gemv_kernel(w.data, x, y, n, k);
+        if (numpy) portable::project(w.data,x,y,n,k);
+        else launch_bf16_gemv_kernel(w.data, x, y, n, k);
         check(cudaGetLastError());
     }
 
     void read(const std::string& name, const float* x, float* mixed, float* injection, Scratch tmp) const {
         const auto base = prefix + name + ".";
-        check(launch_hc_read({1, H, R, {x,D},
+        HcRead op{1, H, R, {x,D},
             weight(base+"hc_norm.weight", D), weight(base+"input_mix_weight_down.weight", R*D),
             weight(base+"input_mix_weight_up.weight", D*R),
             injection ? weight(base+"block_inject_weight.weight", 4*D) : Weight{},
             {tmp.take(D), D}, {tmp.take(R), R}, {tmp.take(D), D}, {mixed,H},
-            {injection, injection ? 4u : 0u}}, nullptr));
+            {injection, injection ? 4u : 0u}};
+        if (numpy) {
+            portable::read(op);
+            check(cudaGetLastError());
+        } else check(launch_hc_read(op, nullptr));
+    }
+
+    void join(const float* x, const float* block, const float* injection, float* y) const {
+        if (numpy) {
+            portable::join(x,block,injection,y);
+            check(cudaGetLastError());
+        } else check(launch_hc_join({x,D}, {block,H}, {injection,4}, {y,D}, 1, H, nullptr));
     }
 
     void ple(const uint8_t* rows, float scale, const float* x, float* y, Scratch tmp) const {
         const auto base = prefix + "ple.";
         auto* status = tmp.take<int>(1);
-        check(launch_ple({1, scale, {rows,H}, {x,D}, {state.ple(),9*D},
+        Ple op{1, scale, {rows,H}, {x,D}, {state.ple(),9*D},
             weight(base+"key_proj.weight", D*H), weight(base+"value_proj.weight", H*H),
             weight(base+"norm_key.weight", D), weight(base+"norm_query.weight", D),
             weight(base+"norm_conv.weight", D), weight(base+"conv1d.weight", D*4),
             {tmp.take(H),H}, {tmp.take(D),D}, {tmp.take(H),H}, {tmp.take(D),D},
-            {tmp.take(D),D}, {tmp.take(D),D}, {y,D}, {state.next_ple(),9*D}, {status,1}}, nullptr));
+            {tmp.take(D),D}, {tmp.take(D),D}, {y,D}, {state.next_ple(),9*D}, {status,1}};
+        if (numpy) {
+            check(launch_ple_decode(op.rows, op.embedding, scale, op.invalid, nullptr));
+            portable::ple(op);
+            check(cudaGetLastError());
+        } else check(launch_ple(op, nullptr));
         require_success(status);
         emit("ple", y, D);
     }
@@ -111,7 +130,7 @@ struct Step {
         auto* log_a = promote("A_log", 32);
         auto* gamma = promote("norm.weight", 128);
         auto* raw = tmp.take(D);
-        auto* qkv = tmp.take(D);
+        auto* qkv = tmp.take(D + 32);
         auto* z = tmp.take(4096);
         auto* a = tmp.take(32);
         auto* b = tmp.take(32);
@@ -119,6 +138,14 @@ struct Step {
         project(base+"in_proj_z", x, z, 4096);
         project(base+"in_proj_a", x, a, 32);
         project(base+"in_proj_b", x, b, 32);
+        if (numpy) {
+            auto* values = tmp.take(4096);
+            portable::linear(raw,a,b,z,conv,dt,log_a,gamma,state.conv(layer),
+                             state.recurrent(layer),qkv,values);
+            check(cudaGetLastError());
+            project(base+"out_proj",values,result,H,4096);
+            return;
+        }
         ssm::launch_causal_conv1d_update(raw, state.conv(layer), conv, nullptr, qkv, D, 4, true);
         auto* q = tmp.take(4096);
         auto* k = tmp.take(4096);
@@ -149,6 +176,11 @@ struct Step {
         launch_qg_split(qg, q, gate, 16, 256);
         check(cudaGetLastError());
         const auto prepare = [&](const char* norm, float* data, int heads) {
+            if (numpy) {
+                portable::prepare(data,weight(base+norm,256).data,heads,position);
+                check(cudaGetLastError());
+                return;
+            }
             const size_t count = size_t(heads)*256;
             check(launch_norm({data,count}, {data,count}, weight(base+norm,256),
                 heads, 256, 1.e-6f, true));
@@ -167,14 +199,18 @@ struct Step {
             {tmp.take(groups),groups}, {ids,2051}}, nullptr));
         emit("index_ids", ids, 2051);
         auto* out = tmp.take(4096);
-        check(launch_selected_attention({position, 1, c, {q,4096}, {state.k(layer),size_t(c)*512},
-            {state.v(layer),size_t(c)*512}, {ids,2051}, {out,4096}}, nullptr));
-        launch_gate_sigmoid_mul(out, gate, 4096);
+        SelectedAttention attention{position, 1, c, {q,4096}, {state.k(layer),size_t(c)*512},
+            {state.v(layer),size_t(c)*512}, {ids,2051}, {out,4096}};
+        if (numpy) portable::attend(attention,gate);
+        else {
+            check(launch_selected_attention(attention, nullptr));
+            launch_gate_sigmoid_mul(out, gate, 4096);
+        }
         check(cudaGetLastError());
         project(base+"o_proj", out, result, H, 4096);
     }
 
-    static void expert(const uint8_t* record, const float* x, float* down, Scratch tmp) {
+    void expert(const uint8_t* record, const float* x, float* down, Scratch tmp) const {
         using Record = Nvfp4Record;
         float factors[6];
         check(cudaMemcpy(factors, record + Record::pair_offset(0), sizeof(factors), cudaMemcpyDeviceToHost));
@@ -196,7 +232,7 @@ struct Step {
             check(launch_e2m1_gemm({1, n, k, 1.f, factors[2*p+1], {restored,k*sizeof(float)},
                 {record + Record::weight_offset(p), Record::packed/3},
                 {blocks + p*groups, groups*sizeof(float)}, {output,n*sizeof(float)},
-                {status,sizeof(int)}}, nullptr));
+                {status,sizeof(int)}}, nullptr,numpy));
             require_success(status);
         };
         auto* gate = tmp.take(I);
@@ -204,7 +240,8 @@ struct Step {
         auto* mid = tmp.take(I);
         dot(1, x, gate, I, H);
         dot(2, x, up, I, H);
-        moe::expert_swiglu(gate, up, I, 1, I, mid);
+        if (numpy) portable::swiglu(gate,up,mid,true);
+        else moe::expert_swiglu(gate, up, I, 1, I, mid);
         check(cudaGetLastError());
         dot(0, mid, down, H, I);
     }
@@ -216,6 +253,10 @@ struct Step {
         auto* scores = tmp.take(8);
         project(base+"gate", x, logits, 256);
         check(moe::launch_router_topk(logits, ids, scores, 1, 256, 8));
+        if (numpy) {
+            portable::scores(logits,ids,scores);
+            check(cudaGetLastError());
+        }
         emit("router", logits, 256);
         emit("ids", ids, 8);
         emit("scores", scores, 8);
@@ -231,7 +272,8 @@ struct Step {
         auto* scalar = tmp.take(1);
         project(base+"shared_expert.gate_proj", x, gate, I);
         project(base+"shared_expert.up_proj", x, up, I);
-        moe::expert_swiglu(gate, up, I, 1, I, mid);
+        if (numpy) portable::swiglu(gate,up,mid,false);
+        else moe::expert_swiglu(gate, up, I, 1, I, mid);
         check(cudaGetLastError());
         project(base+"shared_expert.down_proj", mid, shared, H, I);
         project(base+"shared_expert_gate", x, scalar, 1);
@@ -258,7 +300,8 @@ struct Step {
             check(cudaGetLastError());
         });
         check(cudaMemsetAsync(result, 0, H*sizeof(float)));
-        moe::finish_ffn(routed, shared, scalar, 1, H, result);
+        if (numpy) portable::finish(routed,shared,scalar,result);
+        else moe::finish_ffn(routed, shared, scalar, 1, H, result);
         check(cudaGetLastError());
         emit("routed", routed, H);
         emit("shared", shared, H);
@@ -273,17 +316,17 @@ struct Step {
 // logits remain in scratch until the next invocation.
 inline const float* forward_one(int token, int p, DecoderState& state, ExclusiveExperts& experts,
         const WeightLookup& lookup, const uint8_t* d_ple_rows, float ple_scale,
-        std::span<float> d_scratch, Trace trace, const std::function<void()>& wait_ple = {}) {
+        std::span<float> d_scratch, Trace trace, const std::function<void()>& wait_ple = {}, bool numpy = false) {
     using decoder_detail::Step;
     using decoder_detail::check;
     constexpr int H = Step::H, D = Step::D;
-    if (token < 0 || token >= Step::V || p < 0 || p >= state.capacity() ||
+    if (token < 0 || token >= Step::V || p < 0 || p >= state.capacity() || (numpy && p >= 4) ||
         !lookup || !d_ple_rows || !std::isfinite(ple_scale) || ple_scale <= 0 ||
         d_scratch.size() < 524288 || !valid(MixView<float>{d_scratch.data(),d_scratch.size()}, d_scratch.size()) ||
         overlaps(MixView<float>{d_scratch.data(),d_scratch.size()}, MixView<const uint8_t>{d_ple_rows,H}))
         throw std::invalid_argument("Invalid Q4 forward inputs");
     decoder_detail::Scratch tmp{d_scratch};
-    Step step{lookup, trace, state, p};
+    Step step{lookup, trace, state, p, numpy};
     auto* x = tmp.take(D);
     auto* y = tmp.take(D);
     auto* mixed = tmp.take(H);
@@ -307,12 +350,12 @@ inline const float* forward_one(int token, int p, DecoderState& state, Exclusive
         if (step.layer % 4 == 3) step.full(mixed, block, tmp);
         else step.linear(mixed, block, tmp);
         step.emit("attn", block, H);
-        check(launch_hc_join({x,D}, {block,H}, {injection,4}, {y,D}, 1, H, nullptr));
+        step.join(x,block,injection,y);
         step.emit("attn_join", y, D);
         step.read("mlp_hyper_connection", y, mixed, injection, tmp);
         step.emit("mlp_input", mixed, H);
         step.ffn(mixed, block, experts, tmp);
-        check(launch_hc_join({y,D}, {block,H}, {injection,4}, {x,D}, 1, H, nullptr));
+        step.join(y,block,injection,x);
         step.emit("output", x, D);
     }
     step.prefix = "model.language_model.";

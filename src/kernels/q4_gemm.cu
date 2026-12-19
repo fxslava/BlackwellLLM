@@ -115,7 +115,8 @@ __global__ void check_scales(const float* scales, size_t count, int* invalid) {
     }
 }
 
-__global__ void gemm(E2m1Gemm op) {
+template<class Sum>
+__device__ void accumulate(E2m1Gemm op) {
     if (*op.invalid_scale.data) return;
     const size_t m = op.m, n = op.n, k = op.k;
     const unsigned lane = threadIdx.x % lanes;
@@ -126,21 +127,31 @@ __global__ void gemm(E2m1Gemm op) {
         const auto* x = op.x.data + row * k;
         const auto* weights = op.weights.data + col * (k / 2);
         const auto* scales = op.block_scales.data + col * (k / 16);
-        float sum = 0;
+        Sum sum = 0;
         for (size_t j = lane; j < k / 2; j += lanes) {
             __nv_fp4x2_e2m1 pair;
             pair.__x = weights[j];
             const float2 w = static_cast<float2>(pair);
             const float scale = scales[j / 8] * op.global_scale;
-            sum = fmaf(x[2*j] * op.input_scale, w.x * scale, sum);
-            sum = fmaf(x[2*j + 1] * op.input_scale, w.y * scale, sum);
+            if constexpr (sizeof(Sum) == sizeof(float)) {
+                sum = fmaf(x[2*j] * op.input_scale, w.x * scale, sum);
+                sum = fmaf(x[2*j + 1] * op.input_scale, w.y * scale, sum);
+            } else {
+                // Both operands are decoded in FP32 before widening.
+                sum += double(x[2*j] * op.input_scale) * double(w.x * scale);
+                sum += double(x[2*j+1] * op.input_scale) * double(w.y * scale);
+            }
         }
         // Even a short last group participates with zero in the unused lanes.
         for (int delta = lanes / 2; delta; delta /= 2)
             sum += __shfl_down_sync(0xffffffffu, sum, delta);
-        if (lane == 0) op.y.data[i] = sum;
+        if (lane == 0) op.y.data[i] = float(sum);
     }
 }
+
+// Retain the original kernel name for hardware-order trace consumers.
+__global__ void gemm(E2m1Gemm op) { accumulate<float>(op); }
+__global__ void gemm64(E2m1Gemm op) { accumulate<double>(op); }
 
 } // namespace
 
@@ -152,7 +163,7 @@ cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream) noe
     return cudaGetLastError();
 }
 
-cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream) noexcept {
+cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64) noexcept {
     if (!valid(op)) return cudaErrorInvalidValue;
     auto err = cudaMemsetAsync(op.invalid_scale.data, 0, sizeof(int), stream);
     if (err != cudaSuccess) return err;
@@ -160,7 +171,9 @@ cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream) noexcept {
     check_scales<<<blocks(count, threads), threads, 0, stream>>>(op.block_scales.data, count, op.invalid_scale.data);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
-    gemm<<<blocks(op.y.bytes / sizeof(float), warps), threads, 0, stream>>>(op);
+    const auto grid = blocks(op.y.bytes / sizeof(float), warps);
+    if (fp64) gemm64<<<grid, threads, 0, stream>>>(op);
+    else gemm<<<grid, threads, 0, stream>>>(op);
     return cudaGetLastError();
 }
 

@@ -12,6 +12,7 @@ namespace blackwell::qwen4 {
 class DecoderSession {
     static constexpr size_t tile = 64;
     static constexpr size_t row = 2048;
+    const bool numpy_;
     DecoderState state_;
     PinnedHostPool staging_{tile * row};
     DeviceBuffer<uint8_t> rows_{tile * row};
@@ -22,7 +23,7 @@ class DecoderSession {
     bool healthy_ = true, running_ = false;
 
 public:
-    explicit DecoderSession(int capacity) : state_(capacity) {
+    explicit DecoderSession(int capacity, bool numpy = false) : numpy_(numpy), state_(capacity) {
         CUDA_CHECK_THROW(cudaGetDevice(&device_));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
         try {
@@ -57,6 +58,7 @@ public:
         if (!healthy_) throw std::logic_error("Rebuild Q4 session after drain failure");
         if (ids.empty() || ids.size() > tile || ids.size() > size_t(state_.capacity()) - position())
             throw std::out_of_range("Q4 tile");
+        if (numpy_ && position() + ids.size() > 4) throw std::out_of_range("Q4 NumPy verification context");
         std::array<std::array<uint64_t,16>,tile> hashes;
         auto history = state_.previous();
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -88,7 +90,7 @@ public:
             state_.run(ids, [&](size_t i, int p) {
                 check();
                 result = forward_one(int(ids[i]), p, state_, experts, weights, rows_.get() + i*row,
-                                     scale, {scratch_.get(), scratch_.count()}, trace, wait);
+                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, numpy_);
                 check();
             });
         } catch (...) {

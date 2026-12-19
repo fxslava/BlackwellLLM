@@ -160,6 +160,7 @@ TEST_F(MoeFfn, GroupedDispatchMatchesScalarReferenceAndSingleRows) {
 
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "kernels/q4_gemm.cuh"
+#include "kernels/q4_portable.cuh"
 
 namespace {
 // (c5858c5, q4-synthetic-v1)
@@ -252,6 +253,53 @@ TEST_F(Q4CudaActivation, EvenTiesSignedZeroScaleLimitsAndRetry) {
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
     scales.download(bytes);
     EXPECT_EQ(bytes.back(), 1);
+}
+
+TEST_F(Q4CudaGemm, PortablePanelAndWideAccumulatorRounding) {
+    namespace portable = blackwell::qwen4::portable;
+    // A flat sum would retain the final unit. The second 256-wide panel
+    // starts from zero and rounds it away before combining the partials.
+    constexpr int k = 512, n = 256;
+    CudaVector<__nv_bfloat16> matrix(n*k);
+    CudaVector<float> x(k), y(n);
+    matrix.upload(std::vector<__nv_bfloat16>(n*k, __float2bfloat16(1.f)));
+    std::vector<float> row(k), got;
+    row[0] = -16777216.f;
+    row[256] = 16777216.f;
+    row[257] = 1.f;
+    x.upload(row);
+    portable::project(matrix.d_ptr, x.d_ptr, y.d_ptr, n, k);
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    y.download(got);
+    EXPECT_EQ(got, std::vector<float>(n,0));
+
+    // E2M1 code 2 is +1. One lane accumulates both large terms with a
+    // unit between them. The optional FP64 dot must retain that unit.
+    row.assign(k,0.f);
+    row[0] = 16777216.f;
+    row[1] = 1.f;
+    row[64] = -16777216.f;
+    x.upload(row);
+    CudaVector<uint8_t> packed(k/2);
+    packed.upload(std::vector<uint8_t>(k/2,0x22));
+    CudaVector<float> scales(k/16), result(1);
+    CudaVector<int> flag(1);
+    scales.upload(std::vector<float>(k/16,1.f));
+    E2m1Gemm op{1,1,k,1,1,{x.d_ptr,k*sizeof(float)},{packed.d_ptr,k/2},
+        {scales.d_ptr,k/16*sizeof(float)},{result.d_ptr,sizeof(float)},{flag.d_ptr,sizeof(int)}};
+    for (bool wide : {false,true}) {
+        ASSERT_EQ(launch_e2m1_gemm(op,nullptr,wide),cudaSuccess);
+        std::vector<int> status;
+        flag.download(status);
+        ASSERT_EQ(status[0],0);
+        result.download(got);
+        EXPECT_EQ(got[0],wide ? 1.f : 0.f);
+    }
+    blackwell::qwen4::SelectedAttention invalid{};
+    invalid.tokens = 1;
+    invalid.start = 4;
+    invalid.capacity = 64;
+    EXPECT_THROW(portable::attend(invalid,nullptr),std::invalid_argument);
 }
 
 TEST_F(Q4CudaGemm, PackedPairsTwoGroupsAndScaleFailureRecovery) {
