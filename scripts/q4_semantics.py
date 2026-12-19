@@ -39,7 +39,7 @@ def sigmoid(x):
         return 1 / (1 + np.exp(-x))
 
 
-def hc_reference(file, origin, header, prefix, x, *, collapse=False):
+def hc_reference(file, origin, header, prefix, x, *, collapse=False, math=None):
     offsets = {}
 
     def weight(name, shape):
@@ -47,14 +47,25 @@ def hc_reference(file, origin, header, prefix, x, *, collapse=False):
         offsets[name] = origin + header[key]["data_offsets"][0]
         return tensor(file, origin, header, key, shape)
 
-    z = norm(x, weight("hc_norm", [8192]).reshape(4, 2048)).reshape(len(x), 8192)
-    d = z @ weight("input_mix_weight_down", [256, 8192]).T / 4
-    low = d * sigmoid(d)
-    high = low @ weight("input_mix_weight_up", [8192, 256]).T
-    mixed = (sigmoid(high) * z).reshape(x.shape).mean(axis=1)
+    normalize = norm if math is None else math.norm
+    project = (lambda a, w: a @ w.T) if math is None else math.dot
+    sig = sigmoid if math is None else math.sig
+    z = normalize(x, weight("hc_norm", [8192]).reshape(4, 2048)).reshape(len(x), 8192)
+    d = project(z, weight("input_mix_weight_down", [256, 8192])) / 4
+    low = d * sig(d)
+    high = project(low, weight("input_mix_weight_up", [8192, 256]))
+    if math is None:
+        mixed = (sigmoid(high) * z).reshape(x.shape).mean(axis=1)
+    else:
+        # Round once per stream contribution, then average the completed sum.
+        gates = sig(high).reshape(x.shape)
+        mixed = np.zeros_like(x[:, 0])
+        for s in range(4):
+            mixed = math.fma(gates[:, s], z.reshape(x.shape)[:, s], mixed)
+        mixed *= np.float32(.25)
     plan = dict(weights=file.name, offsets=offsets, x=x, z=z, low=low, high=high, mixed=mixed)
     if not collapse:
-        inject = 2 * sigmoid(z @ weight("block_inject_weight", [4, 8192]).T / 4)
+        inject = 2 * sig(project(z, weight("block_inject_weight", [4, 8192])) / 4)
         plan["inject"] = inject
     return plan
 
@@ -108,7 +119,7 @@ def ngram(file, origin, header, rng):
     yield ple_reference(file, origin, header, ids, x)
 
 
-def ple_reference(file, origin, header, ids, x):
+def ple_reference(file, origin, header, ids, x, math=None):
     eos = 248044
     prefix = "model.language_model.layers.1.ple.ple_embedding."
 
@@ -145,20 +156,33 @@ def ple_reference(file, origin, header, ids, x):
         return tensor(file, origin, header, key, shape)
 
     def normalize(x, name):
-        return norm(x.reshape(-1, 4, 2048), weight(name, [8192]).reshape(4, 2048))
+        rms = norm if math is None else math.norm
+        return rms(x.reshape(-1, 4, 2048), weight(name, [8192]).reshape(4, 2048))
 
+    project = (lambda a, w: a @ w.T) if math is None else math.dot
     emb = emb.reshape(-1, 2048)
-    key = normalize(emb @ weight("key_proj", [8192, 2048]).T, "norm_key")
-    value = emb @ weight("value_proj", [2048, 2048]).T
+    key = normalize(project(emb, weight("key_proj", [8192, 2048])), "norm_key")
+    value = project(emb, weight("value_proj", [2048, 2048]))
     query = normalize(x, "norm_query")
-    dot = (key * query).sum(axis=-1, keepdims=True) / np.float32(np.sqrt(2048))
-    gate = sigmoid(np.sign(dot) * np.sqrt(np.maximum(abs(dot), 1e-6)))
+    if math is None:
+        dot = (key * query).sum(axis=-1, keepdims=True) / np.float32(np.sqrt(2048))
+    else:
+        dot = math.warp(key, query)[..., None] * np.float32(1 / np.sqrt(2048))
+    sig = sigmoid if math is None else math.sig
+    sqrt = np.sqrt if math is None else math.sqrt
+    gate = sig(np.sign(dot) * sqrt(np.maximum(abs(dot), 1e-6)))
     gated = gate * value[:, None]
     normalized = normalize(gated, "norm_conv")
     padded = np.pad(normalized, ((9, 0), (0, 0), (0, 0)))
     taps = weight("conv1d", [8192, 1, 4]).reshape(4, 2048, 4)
-    conv = sum(padded[i:i+len(ids)] * taps[..., i//3] for i in range(0, 10, 3))
-    y = x + (gated + conv * sigmoid(conv))
+    if math is None:
+        conv = sum(padded[i:i+len(ids)] * taps[..., i//3] for i in range(0, 10, 3))
+        y = x + (gated + conv * sigmoid(conv))
+    else:
+        conv = np.zeros_like(gated)
+        for j in range(4):
+            conv = math.fma(padded[3*j:3*j+len(ids)], taps[..., j], conv)
+        y = x + math.fma(conv, math.sig(conv), gated)
     return dict(plan, ids=ids, mult=mult.tolist(), sizes=sizes.tolist(), head_offsets=offsets.tolist(),
                hashes=hashes, embedding=emb, weights=file.name, offsets=weight_offsets,
                x=x, key=key, value=value, query=query, gated=gated, normalized=normalized,

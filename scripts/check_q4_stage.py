@@ -80,7 +80,7 @@ def quantize(x, g):
     return local, packed, restored
 
 
-def expert_chain(x, blobs):
+def expert_chain(x, blobs, math=None):
     """Single routed row, FP32 portable activation casts, FP64 dots."""
     g = np.frombuffer(blobs["scalars"], "<f4").reshape(3, 2)[:, 0]
     weights = [np.frombuffer(w, "<f4").reshape(-1, k)
@@ -88,11 +88,13 @@ def expert_chain(x, blobs):
 
     def project(p, v):
         _, _, restored = quantize(v.reshape(-1, 16), g[p])
+        if math:
+            return math.dot(restored.reshape(1, -1), weights[p], pair=True)[0]
         return (weights[p].astype("d") @ restored.ravel().astype("d")).astype("f")
 
     gate = project(1, x)
     up = project(2, x)
-    product = (gate / (1 + np.exp(-gate))) * up
+    product = (math.silu(gate) if math else gate / (1 + np.exp(-gate))) * up
     return [project(0, product).tolist(), gate.tolist(), up.tolist()]
 
 
