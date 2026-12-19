@@ -1,5 +1,9 @@
 # BlackwellLLM Golden verification
 
+The [BF16 session](BF16_RESULTS.md) pairs Engine 43ccf9b and Golden
+588c908. BF16 is opt-in. The original ordered and NumPy paths remain
+available. Public generation is NO-GO. Earlier results follow.
+
 The latest [Q4 precision rerun](PRECISION_RESULTS.md) pairs Engine
 c95685e with Golden bbba50d. Use [the current reproduction procedure](GENERATION.md).
 Private scheduling parity passed. Generation quality and native parity
