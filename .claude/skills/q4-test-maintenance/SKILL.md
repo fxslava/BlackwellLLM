@@ -98,3 +98,12 @@ Require one generation per row, layer-qualified identities, event-fenced
 leases, one-slot repeated moves, exact victim order, payload bytes,
 allocation and injected failure retry. A soft generation never overrides
 a hard lease. No real weights or reference inputs in this suite.
+
+For predictive migration follow the [design review](../../../docs/testing/qwen4-prefetch.md).
+Train history only on observed demand. Test physical keys, deterministic
+ties, reset and abort, then a full eight-rank demand batch with queued
+and active predictions. The same eight cells and staging pairs serve
+both paths. Require event-fenced reclamation even after cancellation.
+Measure lateness before waiting. Keep the offline oracle and held-out
+replay in Golden. Require independent review and held-out benefit before
+changing the scheduler.
