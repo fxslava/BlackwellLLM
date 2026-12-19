@@ -80,6 +80,7 @@ void launch_causal_conv1d_chunk(
 //   dt_raw, dt_bias, A_log, beta: [num_heads]   (beta = per-head write strength)
 //   state:  [num_heads, key_head_dim, value_head_dim]  (updated in place)
 //   out:    [num_heads, value_head_dim]
+// wide_read changes only the final query-state dot. State updates stay FP32.
 void launch_selective_scan_update(
     const float* d_q,
     const float* d_k,
@@ -95,7 +96,7 @@ void launch_selective_scan_update(
     int key_head_dim,
     int value_head_dim,
     bool gate_silu,
-    cudaStream_t stream = 0);
+    cudaStream_t stream = 0, bool wide_read = false);
 
 // ---- CHUNKED prefill (True Batched Prefill for the linear layers) ----------
 //
