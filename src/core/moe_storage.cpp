@@ -333,7 +333,11 @@ struct ExpertCache::Impl {
         auto& m = *migration;
         auto* dst = address(slot);
         auto* src = staging(rank,false);
-        if (move.victim != empty_key) {
+        if (m.config.replicate) {
+            // A prior consumer (including an earlier rank in this batch)
+            // can still be reading the victim. Only the save is redundant.
+            CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,slot.last_use.value,0));
+        } else if (move.victim != empty_key) {
             CUDA_CHECK_THROW(cudaStreamWaitEvent(m.download,slot.last_use.value,0));
             CUDA_CHECK_THROW(cudaMemcpyAsync(staging(rank,true),dst,stride,cudaMemcpyDeviceToHost,m.download));
             counters.download_bytes += stride;
@@ -365,11 +369,13 @@ struct ExpertCache::Impl {
         if (move.saved) {
             std::memcpy(block->data.get(),staging(rank,true),stride);
             host[move.victim] = std::move(block);
-            ++counters.evictions;
             ++counters.writebacks;
-        } else {
+        } else if (!migration->config.replicate) {
             block.reset();
             --counters.host_experts;
+        }
+        if (move.victim != empty_key) ++counters.evictions;
+        else {
             ++counters.device_experts;
             counters.peak_device_experts = (std::max)(counters.peak_device_experts,counters.device_experts);
         }
@@ -410,6 +416,14 @@ struct ExpertCache::Impl {
         m.policy.reset();
         m.generation = 0;
         m.rows = 0;
+        if (m.config.replicate) {
+            for (auto& slot : slots)
+                CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,slot.last_use.value,0));
+            CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
+            for (auto& slot : slots) slot.expert = -1;
+            counters.device_experts = 0;
+            return;
+        }
         for (size_t start = 0; start < slots.size(); start += kBatch) {
             const auto rows = (std::min)(kBatch,slots.size()-start);
             for (size_t i = 0; i < rows; ++i) {
@@ -549,6 +563,10 @@ ExpertCache::ExpertCache(const Preload& source, size_t slots, MigrationConfig co
 }
 
 void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfig* config) {
+#ifndef BLACKWELL_QSA_RESEARCH
+    if (config && config->replicate)
+        throw std::invalid_argument("MoE: replica experiment disabled");
+#endif
     const auto stride = aligned_stride(source.raw_bytes);
     const auto budget = config ? (std::min)(kMaxMigrationBytes, config->device_budget) : kBudgetBytes;
     const auto ranges = 2 * (config ? kBatch : 1);
@@ -680,7 +698,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     }
     c.counters.last_victim_plus_one.fill(0);
     for (size_t r = 0; r < ids.size(); ++r) {
-        if (m.moves[r].saved) c.counters.last_victim_plus_one[r] = m.moves[r].victim + 1;
+        if (m.moves[r].victim != empty_key && m.moves[r].victim != m.moves[r].key)
+            c.counters.last_victim_plus_one[r] = m.moves[r].victim + 1;
         if (hit_mask & (uint64_t{1} << r)) ++c.counters.hits;
         else c.publish(r,m.moves[r]);
     }
@@ -727,7 +746,9 @@ bool ExpertCache::on_device(size_t layer, int expert) const {
     const auto owners = std::count_if(c.slots.begin(), c.slots.end(), [&](const Slot& s) {
         return s.layer == layer && s.expert == expert;
     });
-    if (owners + bool(c.host[c.index(layer, expert)]) != 1)
+    const bool present = bool(c.host[c.index(layer, expert)]);
+    const bool replica = c.migration && c.migration->config.replicate;
+    if (replica ? (!present || owners > 1) : (owners + present != 1))
         throw std::logic_error("MoE: lost or duplicated expert");
     return owners == 1;
 }

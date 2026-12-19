@@ -143,6 +143,9 @@ public:
         size_t device_budget = kBudgetBytes;
         std::function<void(FaultPoint,size_t)> inject{}; // synthetic failure after enqueue
         bool frequency = true;
+        // Private QSA experiments only. The immutable host preload remains
+        // authoritative. Device entries in this mode are disposable copies.
+        bool replicate = false;
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
     uint64_t begin_token(uint64_t sequence, size_t rows = 1);
