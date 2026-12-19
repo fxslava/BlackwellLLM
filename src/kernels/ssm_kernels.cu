@@ -114,6 +114,7 @@ __global__ void causal_conv1d_chunk_kernel(const float* __restrict__ x,
 //    S[i,d] is element Sh[i*Dv + d]; threads in a block read the same i with
 //    consecutive d, so every state access is coalesced.
 // ============================================================================
+template<class Read>
 __global__ void selective_scan_update_kernel(const float* __restrict__ q,
                                              const float* __restrict__ k,
                                              const float* __restrict__ v,
@@ -146,12 +147,13 @@ __global__ void selective_scan_update_kernel(const float* __restrict__ q,
     const float corr = b * (vd - Sk);
 
     // pass 2: S := a·S + corr·k ; read out with q.
-    float acc = 0.0f;
+    Read sum = 0;
     for (int i = 0; i < Dk; ++i) {
         const float s = a * Sh[(size_t)i * Dv + d] + corr * kh[i];
         Sh[(size_t)i * Dv + d] = s;
-        acc += qh[i] * s;
+        sum += static_cast<Read>(qh[i]) * s;
     }
+    float acc = static_cast<float>(sum);
 
     if (z) {
         float g = z[(size_t)h * Dv + d];
@@ -192,13 +194,17 @@ void launch_selective_scan_update(const float* d_q, const float* d_k,
                                   const float* d_A_log, const float* d_beta,
                                   float* d_state, float* d_out,
                                   int num_heads, int key_head_dim, int value_head_dim,
-                                  bool gate_silu, cudaStream_t stream) {
+                                  bool gate_silu, cudaStream_t stream, bool wide_read) {
     // One block per head; one thread per output (value) channel.
     dim3 grid(num_heads);
     dim3 block(value_head_dim);
-    selective_scan_update_kernel<<<grid, block, 0, stream>>>(
-        d_q, d_k, d_v, d_z, d_dt_raw, d_dt_bias, d_A_log, d_beta,
-        d_state, d_out, key_head_dim, value_head_dim, gate_silu);
+    const auto launch = [&](auto precision) {
+        selective_scan_update_kernel<decltype(precision)><<<grid, block, 0, stream>>>(
+            d_q, d_k, d_v, d_z, d_dt_raw, d_dt_bias, d_A_log, d_beta,
+            d_state, d_out, key_head_dim, value_head_dim, gate_silu);
+    };
+    if (wide_read) launch(0.0);
+    else launch(0.0f);
 }
 
 // ============================================================================

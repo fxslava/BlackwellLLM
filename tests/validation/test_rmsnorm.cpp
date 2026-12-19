@@ -104,6 +104,37 @@ using namespace blackwell::qwen4;
 using Q4CudaNorm = test_utils::CudaTest;
 using Q4CudaHc = test_utils::CudaStreamTest;
 
+TEST_F(Q4CudaHc, WideQueryReadPreservesStateAndCancellationResidual) {
+    // The tiny middle term disappears in a left-to-right FP32 dot.
+    // Zero beta and a decay rounded to one leave the state intact.
+    constexpr int width = 128;
+    std::vector<float> q(width), k(width), state(width);
+    q[0] = 1.f;
+    q[1] = 0x1p-26f;
+    q[2] = -1.f;
+    state[0] = state[1] = state[2] = 1.f;
+    CudaVector<float> dq(width), dk(width), memory(width), zero(1), bias(1), result(1);
+    dq.upload(q);
+    dk.upload(k);
+    zero.upload(std::vector<float>{0.f});
+    bias.upload(std::vector<float>{-128.f});
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    for (bool wide : {false,true}) {
+        memory.upload(state);
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        blackwell::ssm::launch_selective_scan_update(
+            dq, dk, zero, nullptr, zero, zero, bias, zero, memory, result,
+            1, width, 1, false, stream, wide);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        std::vector<float> data;
+        result.download(data);
+        ASSERT_EQ(data.size(),1u);
+        EXPECT_EQ(data[0], wide ? 0x1p-26f : 0.f);
+        memory.download(data);
+        EXPECT_EQ(data,state);
+    }
+}
+
 TEST_F(Q4CudaHc, PerHeadSigmoidAndLegacySiluGateAfterNormalization) {
     constexpr int heads = 32, width = 128, n = heads * width;
     std::vector<float> input(n), gate(n), gamma(width);
