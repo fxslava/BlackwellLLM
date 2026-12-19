@@ -443,11 +443,13 @@ struct ExpertCache::Impl {
         auto& p = *pipeline;
         if (p.requested != layer) throw std::logic_error("MoE: wrong streamed layer");
         if (p.ready == layer) return;
+        if (migration->config.serial) issue_layer(layer,stop);
         if (p.pending != layer || !p.worker.valid()) throw std::logic_error("MoE: missing layer upload");
         { QSA_RANGE("QSA.wait_upload"); join_layer(false); }
         p.ready = layer;
         std::fill(p.used.begin(),p.used.end(),0);
-        if (!p.worker.valid() && layer+1 < host.size()/count) issue_layer(layer+1,stop);
+        if (!migration->config.serial && !p.worker.valid() && layer+1 < host.size()/count)
+            issue_layer(layer+1,stop);
     }
 
     void reset_pipeline() {
@@ -715,6 +717,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         (config && config->protection > 2) ||
         (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
         (config && config->eager && !config->stream_layers) ||
+        (config && config->serial && (!config->stream_layers || config->eager)) ||
         source.records > source.host_budget / stride)
         throw std::invalid_argument("MoE: invalid exclusive preload geometry or budget");
     const size_t required = source.records * stride;
@@ -758,6 +761,14 @@ void ExpertCache::prepare_layer(size_t layer, std::stop_token stop) {
     if (stop.stop_requested()) throw OperationCancelled("MoE: cancelled prefetch");
     auto& p = *c.pipeline;
     if (p.requested == layer) return;
+    if (c.migration->config.serial) {
+        // Keep the two-bank layout and upload worker. Only the release
+        // point changes, so no weight transfer can lead the router.
+        if (p.requested != empty_key && layer != p.requested+1)
+            throw std::logic_error("MoE: nonsequential stream");
+        p.requested = layer;
+        return;
+    }
     if (p.pending == empty_key) c.issue_layer(layer,stop);
     else if (p.pending != layer) throw std::logic_error("MoE: nonsequential stream");
     // At this boundary all prior consumers have recorded their last-use

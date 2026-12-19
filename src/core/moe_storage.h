@@ -152,6 +152,7 @@ public:
         bool replicate = false;
         bool stream_layers = false; // reserve two transient layer banks
         bool eager = false; // opportunistic lookahead before current layer compute
+        bool serial = false; // control: issue and join at the first real layer demand
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
     uint64_t begin_token(uint64_t sequence, size_t rows = 1);
