@@ -328,6 +328,96 @@ TEST(Q4CpuOffload, BoundedRequestsPromotionAndBackpressure) {
     EXPECT_THROW(queue.complete(pending),std::logic_error);
 }
 
+#ifdef BLACKWELL_QSA_RESEARCH
+TEST_F(Q4CudaMigration, ReplicaRollbackAndOneSlotReuse) {
+    ExpertCache::MigrationConfig cfg{1};
+    cfg.replicate = true;
+    ExpertCache cache(synthetic_bank(4),1,cfg);
+    CudaVector<uint8_t> captured(256);
+    const std::array<int,4> ids{3,1,2,0};
+    for (bool cancel : {true,false}) {
+        std::stop_source stop;
+        cache.begin_token(1);
+        auto run = [&] {
+            cache.migrate(0,ids,stream,[&](size_t rank,const uint8_t* src) {
+                EXPECT_EQ(cudaMemcpyAsync(captured.d_ptr+rank*64,src,64,
+                                          cudaMemcpyDeviceToDevice,stream),cudaSuccess);
+                if (cancel && rank == 1) stop.request_stop();
+            },stop.get_token());
+        };
+        if (cancel) {
+            EXPECT_THROW(run(),blackwell::OperationCancelled);
+            EXPECT_EQ(cache.free_slots(),1u);
+        } else {
+            run();
+            EXPECT_TRUE(cache.on_device(0,0));
+            EXPECT_EQ(cache.stats().evictions,3u);
+        }
+    }
+    cache.clear();
+    EXPECT_EQ(cache.stats().host_experts,4u);
+    EXPECT_EQ(cache.stats().download_bytes,0u);
+    EXPECT_EQ(cache.stats().writebacks,0u);
+    std::vector<uint8_t> data;
+    captured.download(data);
+    for (size_t i = 0; i < data.size(); ++i)
+        ASSERT_EQ(data[i],ids[i/64]*64 + i%64);
+}
+
+TEST_F(Q4CudaMigration, ReplicaLayerStreamCancelRetryAndDecodeRetention) {
+    constexpr size_t count = 19, layers = 5, slots = 2*count+1;
+    ExpertCache::Preload source{layers*count,count,64,layers*count*64,
+        [](size_t key, std::span<uint8_t> dst) {
+            std::fill(dst.begin(),dst.end(),static_cast<uint8_t>(key));
+        }};
+    ExpertCache::MigrationConfig cfg{1};
+    cfg.stream_layers = true;
+    EXPECT_THROW(ExpertCache(source,slots,cfg),std::invalid_argument);
+    cfg.replicate = true;
+    EXPECT_THROW(ExpertCache(source,slots-1,cfg),std::invalid_argument);
+    ExpertCache cache(source,slots,cfg);
+    EXPECT_EQ(cache.pinned_bytes(),16*64u);
+    EXPECT_EQ(cache.device_bytes(),slots*64u);
+    EXPECT_EQ(cache.stats().transient_slots,2*count);
+    EXPECT_EQ(cache.free_slots(),1u);
+    const std::array<int,3> ids{18,7,0};
+    std::stop_source stop;
+    cache.begin_token(1);
+    cache.prepare_layer(0,stop.get_token());
+    EXPECT_THROW(cache.migrate(0,ids,stream,[&](size_t,const uint8_t*) {
+        stop.request_stop();
+    },stop.get_token()),blackwell::OperationCancelled);
+    const auto prior = cache.stats();
+    const std::array<int,1> seed{1};
+    const auto noop = [](size_t,const uint8_t*) {};
+    cache.begin_token(2);
+    cache.migrate(0,seed,stream,noop);
+    CudaVector<uint8_t> captured(layers*ids.size()*64);
+    cache.begin_token(2);
+    for (size_t layer = 0; layer < layers; ++layer) {
+        cache.prepare_layer(layer);
+        cache.migrate(layer,ids,stream,[&](size_t rank,const uint8_t* src) {
+            auto* dst = captured.d_ptr + (layer*ids.size()+rank)*64;
+            EXPECT_EQ(cudaMemcpyAsync(dst,src,64,cudaMemcpyDeviceToDevice,stream),cudaSuccess);
+        });
+    }
+    cache.begin_token(2); // decode without prepare_layer must use the persistent slot
+    EXPECT_TRUE(cache.on_device(0,1));
+    cache.migrate(0,seed,stream,noop);
+    EXPECT_EQ(cache.stats().last_hit_mask,1u);
+    EXPECT_EQ(cache.stats().stream_bytes-prior.stream_bytes,layers*count*64);
+    EXPECT_EQ(cache.stats().stream_useful_bytes-prior.stream_useful_bytes,layers*ids.size()*64);
+    EXPECT_EQ(cache.stats().upload_bytes-prior.upload_bytes,(layers*count+1)*64);
+    cache.clear();
+    EXPECT_EQ(cache.stats().host_experts,layers*count);
+    EXPECT_EQ(cache.stats().download_bytes,0u);
+    std::vector<uint8_t> data;
+    captured.download(data);
+    for (size_t i = 0; i < data.size(); ++i)
+        ASSERT_EQ(data[i],(i/64/ids.size())*count + ids[(i/64)%ids.size()]);
+}
+#endif
+
 TEST_F(Q4CudaMigration, ActiveReaderBlocksOnlyItsOwnMove) {
     ExpertCache cache(synthetic_bank(4),1,{2});
     cache.begin_token(1);
