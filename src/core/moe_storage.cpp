@@ -791,7 +791,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             if (pipeline) {
                 consume(r,c.bank(layer)+ids[r]*c.stride);
                 if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
-                if (!row_masks.empty()) saved += std::popcount(unsigned(row_masks[r])) - 1;
+                if (!usage.empty()) saved += usage[r].count-1;
+                else if (!row_masks.empty()) saved += std::popcount(unsigned(row_masks[r])) - 1;
                 continue;
             }
             move.slot = m.select(move.key);

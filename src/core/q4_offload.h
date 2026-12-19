@@ -181,6 +181,7 @@ public:
     }
 
 #ifdef BLACKWELL_QSA_RESEARCH
+    void prepare_layer(size_t layer, std::stop_token stop) { cache_.prepare_layer(layer,stop); }
     template<class Consume>
     void dispatch_wide(size_t layer, std::span<const int> ids, std::span<const Cache::RowUse> usage,
                        Consume&& consume, std::stop_token stop) {
