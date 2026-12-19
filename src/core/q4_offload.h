@@ -3,6 +3,10 @@
 
 #include "kernels/moe_router.cuh"
 #include "moe_storage.h"
+#include "q4_record.h"
+#include "memory_pool.h"
+#include <cstring>
+#include <stop_token>
 #include <stdexcept>
 #include <bitset>
 #include <cmath>
@@ -14,10 +18,70 @@ namespace blackwell::qwen4 {
 // residency, staging, last-use ordering, reset and cancellation state.
 class ExclusiveExperts {
 public:
+    static constexpr size_t flags_per_expert = 7; // block scales + three quantize/GEMM pairs
+    static constexpr size_t batch_flags = moe::ExpertCache::kBatch * flags_per_expert;
+
+private:
+    using Cache = moe::ExpertCache;
+    struct Batch {
+        // Only the six immutable scalar launch arguments per expert. The
+        // cache owns the exclusive full record including these scalars.
+        std::vector<std::array<float,6>> factors;
+        cudaStream_t compute = nullptr;
+        cudaEvent_t inputs = nullptr;
+        PinnedHostPool flags{batch_flags*sizeof(int)};
+
+        explicit Batch(const Cache::Preload& source) {
+            if (source.raw_bytes != Nvfp4Record::raw || !source.read ||
+                source.records > source.host_budget / Nvfp4Record::stride)
+                throw std::invalid_argument("Q4 async record geometry");
+            factors.resize(source.records);
+            CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&compute,cudaStreamNonBlocking));
+            try {
+                CUDA_CHECK_THROW(cudaEventCreateWithFlags(&inputs,cudaEventDisableTiming));
+            } catch (...) {
+                cudaStreamDestroy(compute);
+                throw;
+            }
+        }
+        ~Batch() {
+            cudaStreamSynchronize(compute);
+            cudaEventDestroy(inputs);
+            cudaStreamDestroy(compute);
+        }
+        Cache::Preload bind(Cache::Preload source) {
+            source.read = [this,read=source.read](size_t key, std::span<uint8_t> dst) {
+                read(key,dst);
+                std::memcpy(factors.at(key).data(),dst.data()+Nvfp4Record::pair_offset(0),6*sizeof(float));
+            };
+            return source;
+        }
+    };
+public:
     ExclusiveExperts(const moe::ExpertCache::Preload& source, size_t slots)
         : experts_(checked_count(source.experts_per_layer)), cache_(source, slots) {}
 
-    size_t pinned_bytes() const { return cache_.pinned_bytes(); }
+    ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config)
+        : experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source)),
+          cache_(batch_->bind(source),slots,config) {}
+
+    size_t pinned_bytes() const { return cache_.pinned_bytes() + (batch_ ? batch_->flags.capacity() : 0); }
+    cudaStream_t stream() const { return batch_ ? batch_->compute : nullptr; }
+    void begin_token(uint64_t sequence) {
+        if (batch_) cache_.begin_token(sequence);
+    }
+    const float* factors(size_t layer, int id) const {
+        return batch_ ? batch_->factors.at(layer*experts_ + id).data() : nullptr;
+    }
+    // The nonblocking stream can start only after all route inputs are
+    // published. No result or scratch is reused until every status passes.
+    void check_batch(const int* flags) {
+        auto* dst = static_cast<int*>(batch_->flags.base());
+        CUDA_CHECK_THROW(cudaMemcpyAsync(dst,flags,batch_flags*sizeof(int),cudaMemcpyDeviceToHost,stream()));
+        CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
+        if (std::any_of(dst,dst+batch_flags,[](int status){ return status != 0; }))
+            throw std::runtime_error("Invalid Q4 expert batch");
+    }
     size_t device_bytes() const { return cache_.device_bytes(); }
     bool on_device(size_t layer, int expert) const { return cache_.on_device(layer, expert); }
     moe::CacheStats stats() const { return cache_.stats(); }
@@ -25,13 +89,16 @@ public:
         return cache_.acquire_record(layer, expert);
     }
     void release() { cache_.release(); }
-    void cancel() { cache_.clear(); }
+    void cancel() {
+        if (batch_) CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
+        cache_.clear();
+    }
 
     // One downloaded launch_router_topk row. Validate all ranks before handing
-    // out the first lease. The callback may enqueue default-stream work only.
+    // out the first lease. The callback enqueues only on stream().
     template<class Consume>
     void dispatch(size_t layer, std::span<const int> ids, std::span<const float> scores,
-                  Consume&& consume) {
+                  Consume&& consume, std::stop_token stop = {}) {
         if (ids.empty() || ids.size() > experts_ || ids.size() != scores.size())
             throw std::invalid_argument("Invalid routing shape");
         std::bitset<moe::kMaxRouterExperts> seen;
@@ -46,6 +113,14 @@ public:
         }
         if (std::abs(sum - 1.0f) > 1e-4f)
             throw std::invalid_argument("Unnormalized routing scores");
+        if (batch_) {
+            CUDA_CHECK_THROW(cudaEventRecord(batch_->inputs,nullptr));
+            CUDA_CHECK_THROW(cudaStreamWaitEvent(stream(),batch_->inputs,0));
+            cache_.migrate(layer,ids,stream(),[&](size_t i,const uint8_t* record) {
+                consume(ids[i],scores[i],record);
+            },stop);
+            return;
+        }
         for (size_t i = 0; i < ids.size(); ++i) {
             const auto* data = acquire(layer, ids[i]);
             try {
@@ -66,7 +141,8 @@ private:
     }
 
     size_t experts_;
-    moe::ExpertCache cache_;
+    std::unique_ptr<Batch> batch_;
+    Cache cache_;
 };
 
 } // namespace blackwell::qwen4

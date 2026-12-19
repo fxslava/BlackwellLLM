@@ -1,11 +1,14 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cuda_runtime_api.h>
 #include <memory>
 #include <cstdint>
 #include <functional>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 
 struct ModelConfig;
 class SafetensorsLoader;
@@ -25,9 +28,44 @@ struct CacheStats {
     size_t host_experts = 0;
     size_t device_experts = 0;
     size_t writebacks = 0;
+    size_t batches = 0, upload_bytes = 0, download_bytes = 0;
+    size_t soft_evictions = 0, cancellations = 0;
+    uint64_t last_hit_mask = 0;
+    // Last committed batch, in demand order. Zero means no eviction.
+    std::array<size_t,8> last_victim_plus_one{};
 };
 
-// One engine owner, one outstanding view, legacy default compute stream.
+// Single-owner work queue. Demand wins, then earliest deadline and FIFO.
+// Identical requests share a handle. A terminal handle becomes stale when
+// its cell is reused. No background producer or speculative I/O.
+class MigrationQueue {
+public:
+    static constexpr size_t capacity = 8;
+    using Handle = uint64_t;
+    enum class State { Stale, Queued, Active, Complete, Cancelled };
+    struct Request {
+        size_t key;
+        uint64_t sequence, generation, deadline;
+        bool demand = true;
+    };
+    Handle push(Request request);
+    Handle next() noexcept; // activates one request, zero if none queued
+    State state(Handle handle) const noexcept;
+    void complete(Handle handle);
+    void cancel(Handle handle);
+    void clear() noexcept;
+
+private:
+    struct Entry {
+        Request request{};
+        Handle handle = 0;
+        State state = State::Stale;
+    };
+    std::array<Entry, capacity> entries_{};
+    Handle serial_ = 0;
+};
+
+// One engine owner. Synchronous callers hold one view on the legacy stream.
 // The loader need only outlive construction. Checkpoint files must remain
 // available for lazy reads. Destroy the cache to relinquish both reservations.
 class ExpertCache {
@@ -49,6 +87,25 @@ public:
         std::function<void(size_t, std::span<uint8_t>)> read;
     };
     ExpertCache(const Preload& source, size_t slots);
+    static constexpr size_t kMaxMigrationSlots = 1024;
+    static constexpr size_t kMaxMigrationBytes = 2048ull << 20;
+    static constexpr size_t kBatch = MigrationQueue::capacity;
+    enum class FaultPoint { Saved, Uploaded, Consumed, Commit };
+    struct MigrationConfig {
+        unsigned protection = 0;
+        size_t device_budget = kBudgetBytes;
+        std::function<void(FaultPoint,size_t)> inject{}; // synthetic failure after enqueue
+        bool frequency = true;
+    };
+    ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
+    uint64_t begin_token(uint64_t sequence);
+    // Migration mode only. A validated route has 1..kBatch unique IDs.
+    // The callback enqueues consumers on the supplied nonblocking stream.
+    // Pointers cannot escape it. A batch joins DMA once before publishing
+    // ownership. The caller still owns completion of its compute stream.
+    void migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
+                 const std::function<void(size_t, const uint8_t*)>& consume,
+                 std::stop_token stop = {});
     static constexpr size_t aligned_stride(size_t bytes) {
         if (!bytes || bytes > kBudgetBytes / 2)
             throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");
@@ -73,6 +130,7 @@ public:
     CacheStats stats() const noexcept;
 
 private:
+    void init(const Preload&, size_t, const MigrationConfig*);
     const uint8_t* acquire_bytes(size_t layer, int expert);
     struct Impl;
     std::unique_ptr<Impl> impl_;

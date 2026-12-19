@@ -61,13 +61,13 @@ void gather_rows(const float* normalized, const int* routes, size_t count,
 }
 
 void scatter_add(const float* packed, const int* routes, const float* scores,
-                 size_t count, size_t hidden, size_t k, float* routed) {
-    scatter_kernel<<<grid(count, hidden), kThreads>>>(packed, routes, scores, hidden, k, routed);
+                 size_t count, size_t hidden, size_t k, float* routed, cudaStream_t stream) {
+    scatter_kernel<<<grid(count, hidden), kThreads, 0, stream>>>(packed, routes, scores, hidden, k, routed);
 }
 
 void expert_swiglu(const float* gate, const float* up, size_t stride,
-                   size_t rows, size_t width, float* activated) {
-    swiglu_kernel<<<grid(rows, width), kThreads>>>(gate, up, stride, width, activated);
+                   size_t rows, size_t width, float* activated, cudaStream_t stream) {
+    swiglu_kernel<<<grid(rows, width), kThreads, 0, stream>>>(gate, up, stride, width, activated);
 }
 
 void finish_ffn(const float* routed, float* shared, const float* gate_logits,

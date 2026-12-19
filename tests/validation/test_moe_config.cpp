@@ -192,6 +192,17 @@ TEST(Q4CpuDecoder, BudgetsExclusiveRecordsAndDisjointStreams) {
     real.packed_bytes = 1572864;
     real.scale_bytes = 196632;
     EXPECT_EQ(plan_prefix(real).pinned_bytes, 2u * 1769504);
+    EXPECT_THROW(plan_prefix(b,true),std::invalid_argument); // pinned budget
+    real.records = 10240;
+    real.requested_slots = 1024;
+    real.ram_budget = 32768*MiB;
+    const auto async = plan_prefix(real,true);
+    EXPECT_EQ(async.slots,1024u);
+    EXPECT_EQ(async.pinned_bytes,16u*1769504);
+    real.free_vram = async.device_bytes + 1536*MiB - 1;
+    EXPECT_THROW(plan_prefix(real,true),std::runtime_error);
+    ++real.requested_slots;
+    EXPECT_THROW(plan_prefix(real,true),std::invalid_argument);
     EXPECT_EQ(plan.peak_host_bytes, b.ram_budget);
     b.free_vram = (1536 + 6 + 8)*MiB;
     EXPECT_EQ(plan_prefix(b).slots, 1u);

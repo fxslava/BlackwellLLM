@@ -21,9 +21,11 @@ struct PrefixPlan {
     size_t slots, device_bytes, pinned_bytes, peak_host_bytes, mix_bytes;
 };
 
-inline PrefixPlan plan_prefix(const PrefixBudget& b) {
+inline PrefixPlan plan_prefix(const PrefixBudget& b, bool async = false) {
+    using Cache = moe::ExpertCache;
     constexpr size_t MiB = 1ull << 20;
-    constexpr size_t cap = moe::ExpertCache::kBudgetBytes;
+    const auto cap = async ? Cache::kMaxMigrationBytes : Cache::kBudgetBytes;
+    const auto limit = async ? Cache::kMaxMigrationSlots : Cache::kDefaultSlots;
     const auto add = [](size_t a, size_t n) {
         if (n > (std::numeric_limits<size_t>::max)() - a)
             throw std::overflow_error("Prefix size overflow");
@@ -35,15 +37,18 @@ inline PrefixPlan plan_prefix(const PrefixBudget& b) {
         return a * n;
     };
     if (!b.rows || !b.hidden || !b.records || !b.requested_slots ||
-        b.requested_slots > moe::ExpertCache::kDefaultSlots || !b.packed_bytes || !b.scale_bytes)
-        throw std::invalid_argument("Invalid synthetic prefix geometry");
-    const auto stride = moe::ExpertCache::aligned_stride(add(b.packed_bytes, b.scale_bytes));
+        b.requested_slots > limit || (async && b.requested_slots > b.records) ||
+        !b.packed_bytes || !b.scale_bytes)
+        throw std::invalid_argument("Invalid prefix geometry");
+    const auto stride = Cache::aligned_stride(add(b.packed_bytes, b.scale_bytes));
 
     // Two disjoint [rows,4,hidden] FP32 buffers for the stream mixer.
     const auto mix = mul(mul(b.rows, b.hidden), 2 * 4 * sizeof(float));
     const auto fixed = add(add(add(b.resident, b.kv), add(b.indexer, b.ple)), add(b.scratch, mix));
     // DSV2 exclusive ownership uses separate upload and victim recovery ranges.
-    const auto pinned = 2 * stride;
+    const auto pinned = mul(2 * stride, async ? Cache::kBatch : 1);
+    if (pinned > Cache::kBudgetBytes)
+        throw std::invalid_argument("Prefix staging exceeds pinned budget");
     const auto host = add(add(b.host_other, mul(b.records, stride)), pinned);
     if (host > (std::min)(b.ram_budget, 65536 * MiB))
         throw std::runtime_error("Prefix exceeds host budget");
@@ -52,6 +57,10 @@ inline PrefixPlan plan_prefix(const PrefixBudget& b) {
     if (fixed > budget || budget - fixed < stride)
         throw std::runtime_error("No space for one expert and prefix");
     const auto slots = (std::min)({b.requested_slots, b.records, cap / stride, (budget - fixed) / stride});
+    // Preserve the legacy adaptive plan. Migration trials require the exact
+    // requested capacity for a comparable trace and policy replay.
+    if (async && slots != b.requested_slots)
+        throw std::runtime_error("Prefix cannot fit the requested migration slots");
     return {slots, add(fixed, mul(slots, stride)), pinned, host, mix};
 }
 

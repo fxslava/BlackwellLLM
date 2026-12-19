@@ -3,15 +3,21 @@
 #include "memory_pool.h"
 #include "q4_forward.h"
 #include <future>
+#include <atomic>
 #include <stop_token>
 
 namespace blackwell::qwen4 {
 
-// One tile in flight. Its consumer is the legacy stream used by ExclusiveExperts.
+// One tile in flight. Legacy compute explicitly joins optional expert batches.
 // run() drains both producer and consumer before returning or recycling storage.
 class DecoderSession {
     static constexpr size_t tile = 64;
     static constexpr size_t row = 2048;
+    static uint64_t next_sequence() {
+        static std::atomic<uint64_t> next{1};
+        return next.fetch_add(1,std::memory_order_relaxed);
+    }
+    uint64_t sequence_ = next_sequence();
     const bool numpy_;
     DecoderState state_;
     PinnedHostPool staging_{tile * row};
@@ -42,6 +48,7 @@ public:
     void reset() {
         if (running_) throw std::logic_error("Active Q4 session");
         state_.reset();
+        sequence_ = next_sequence();
     }
     size_t position() const { return state_.position(); }
     size_t pinned_bytes() const { return staging_.capacity(); }
@@ -58,6 +65,7 @@ public:
         if (!healthy_) throw std::logic_error("Rebuild Q4 session after drain failure");
         if (ids.empty() || ids.size() > tile || ids.size() > size_t(state_.capacity()) - position())
             throw std::out_of_range("Q4 tile");
+        if (numpy_ && experts.stream()) throw std::invalid_argument("Migration requires ordered Q4 arithmetic");
         if (numpy_ && position() + ids.size() > 4) throw std::out_of_range("Q4 NumPy verification context");
         std::array<std::array<uint64_t,16>,tile> hashes;
         auto history = state_.previous();
@@ -89,8 +97,9 @@ public:
         try {
             state_.run(ids, [&](size_t i, int p) {
                 check();
+                experts.begin_token(sequence_);
                 result = forward_one(int(ids[i]), p, state_, experts, weights, rows_.get() + i*row,
-                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, numpy_);
+                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, numpy_, stop);
                 check();
             });
         } catch (...) {

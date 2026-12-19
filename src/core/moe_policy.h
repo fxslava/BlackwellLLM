@@ -1,0 +1,73 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
+
+namespace blackwell::moe {
+
+// One cache owner. The scheduler filters leased and migrating slots first.
+// Demand history belongs to a physical record, so it survives an eviction.
+class ExpertPolicy {
+    struct Use {
+        uint64_t generation = 0, frequency = 0, recency = 0;
+    };
+    std::vector<Use> uses_;
+    unsigned protection_;
+    bool frequency_;
+    uint64_t sequence_ = 0, generation_ = 0, clock_ = 0;
+
+    // Older, previous, current. A protected record remains eligible when
+    // all unprotected candidates have hard leases or are absent.
+    unsigned bucket(const Use& use) const noexcept {
+        const auto age = generation_ - use.generation;
+        if (!use.frequency || age >= protection_) return 0;
+        return protection_ - static_cast<unsigned>(age);
+    }
+
+    auto rank(size_t record) const {
+        const auto& use = uses_.at(record);
+        return std::tuple{bucket(use), frequency_ ? use.frequency : uint64_t{0}, use.recency, record};
+    }
+
+public:
+    explicit ExpertPolicy(size_t records, unsigned protection = 0, bool frequency = true)
+        : protection_(protection), frequency_(protection != 0 && frequency) {
+        if (protection > 2) throw std::invalid_argument("MoE: invalid protection depth");
+        uses_.resize(records);
+    }
+
+    // Generation IDs are never reused, including after cancellation or reset.
+    uint64_t begin_token(uint64_t sequence) {
+        if (generation_ == UINT64_MAX) throw std::overflow_error("MoE: generation exhausted");
+        if (sequence_ != sequence) {
+            reset();
+            sequence_ = sequence;
+        }
+        return ++generation_;
+    }
+
+    // Count successful demands (hits and misses), never speculative loads.
+    void touch(size_t record) {
+        auto& use = uses_.at(record);
+        if (clock_ == UINT64_MAX) throw std::overflow_error("MoE: access clock exhausted");
+        use.generation = generation_;
+        ++use.frequency;
+        use.recency = ++clock_;
+    }
+
+    bool protected_now(size_t record) const { return bucket(uses_.at(record)) != 0; }
+
+    bool prefer_victim(size_t candidate, size_t current) const {
+        return rank(candidate) < rank(current);
+    }
+
+    void reset() noexcept {
+        for (auto& use : uses_) use = {};
+        clock_ = 0;
+    }
+};
+
+} // namespace blackwell::moe
