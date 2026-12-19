@@ -70,3 +70,15 @@ ordering and disjointness. Check device status before consuming dependent
 values. Indexer capacities 4..4096 require completed keys and distinct raw tail.
 Retain 2051/2052 token boundary checks and long-prefix rotary precision.
 This does not extend the shared cache's legacy consumer stream contract.
+
+## Q4 residency and decoder replay
+
+See the [session matrix](../../../docs/testing/qwen4-test-matrix.md).
+Keep the isolated draft and default builds separate. The 9d975fa draft
+selection is 40 CPU and 28 GPU, memcheck 18, synccheck 15. Retain the
+NgramReader cancellation, concurrency and budget case in test_embedding
+and the odd/even multi-token decoder transaction case in test_offload_pool.
+Keep synthetic inputs weight-free. State is single-owner, non-reentrant,
+and requires explicit transfer completion before layer 1. Never publish
+an aborted chunk by changing the position alone. Use Golden for all
+real decoder captures, replay, independent arithmetic and Nsight timings.

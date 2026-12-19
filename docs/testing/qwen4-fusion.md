@@ -279,3 +279,52 @@ events. None of these mechanisms proves any of the others profitable.
    evidence, graph checks where applicable, and clean sanitizer runs.
    Preserve unfused paths. Internal readiness and public release remain
    separate decisions.
+
+## Session Q4 implementation amendment
+
+Engine 9d975fa supersedes the earlier design-only scope for private text.
+The pinned headers have no separate final norm. The final mixer normalizes
+each stream and projects the collapsed H-vector through the untied BF16
+[248320,2048] head. The draft returns device FP32 logits borrowed until
+the next chunk. The Golden host binds verified weights. Application creation,
+MTP, sampling and public generation remain closed.
+
+DecoderSession owns one non-reentrant sequence, its pinned tile, scratch,
+nonblocking transfer stream and ready event. NgramReader serializes access
+and owns one open handle. The 128 contiguous numeric parts start at byte
+21184. Each contains 1250028 rows of 128 bytes. The base is 704 mod 4096,
+so one in 32 rows can span two 4 KiB pages. SSD sorts and deduplicates
+requested ranges with no private table. Hybrid maps row modulo slot count
+into 136-byte tagged slots. RAM reads a single 20480458752-byte snapshot
+in chunks of at most 4 MiB. All modes preserve head order. A RAM snapshot
+can page out, and reclaimable filesystem pages can duplicate resident bytes.
+No whole-table mapping, system cache purge or page locking of the bank.
+
+Hashes use copied token history only. An asynchronous worker prepares up to
+64 rows of 2048 bytes each and records H2D completion. Layer 0 can execute
+in parallel. Layer 1 joins the future and waits explicitly on the event.
+Existing expert leases and compute stay on the legacy stream. On error
+drain the worker, transfer and expert consumers. Rebuild after drain failure.
+The session applies forward_one once per token, using physical layer numbers.
+Append-only KV and index keys beyond the cursor remain invisible. Shadow
+GDN, linear convolution, raw tails and two alternating PLE histories publish
+with token history only after the entire chunk succeeds. Reset zeros live
+mutable state and discards append visibility. Cancellation is cooperative
+at tile, row and token boundaries. An internal observer may abort mid-layer.
+
+### Sizing before allocation
+
+The previous estimate excluded the head. Dense device storage totals
+5650704640 bytes including 970 MiB each for embedding and head and 240 MiB
+shared FFN. Another 284 host bytes encode hashes and scale. At C=4096,
+KV and keys cost 165 MiB, mutable recurrence, conv and tails under 64 MiB
+per copy, scratch 8 MiB including logits and unpacked scales, tile 128 KiB,
+16 slots 27.01 MiB and slack 1024 MiB. Plan against the lesser of 9216 MiB
+and free after context minus 1536 MiB. The verification fixture uses C=64.
+ExpertCache reserves up to 18119720960 aligned host bytes. Pinned peak
+is 16 MiB for dense upload, released before expert staging 3539008 plus
+131072 tile bytes. Reserve 96 MiB aggregate, 2 GiB other allocations
+and 8 GiB OS margin. Count PLE backing once including tags. Before loading,
+require the sum to fit available physical and commit headroom, with a
+64 GiB plan cap. Full RAM thus needs about 46.04 GiB available. Recheck
+before each large host reservation. Explicit modes never fall back.

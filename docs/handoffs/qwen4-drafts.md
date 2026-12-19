@@ -1,6 +1,146 @@
 # Session Q4 · private operator drafts
 
-## Current checkpoint · Stage 3 complete, public generation blocked
+## Current checkpoint · PLE residency and ordered full-model replay
+
+Three waves complete. Start pair 01ffbca / eefb267 confirmed on
+codex/qwen-moe. Both repositories are local. Protected worktrees, shared
+ExpertCache, application, CLI, COM and bridge guards unchanged. No model
+writes or network acquisition. Golden scripts/check_dsv2_mla.py remains
+untracked and unrelated. Read [contracts](../testing/qwen4-fusion.md),
+[matrix](../testing/qwen4-test-matrix.md) and Golden README full decoder section.
+Resolve the final documentation commits with git log -1 in each repository.
+
+| Artifact | Revision |
+|---|---|
+| Engine implementation, all runs | 9d975fa59514a05e637fd455b6ff237df5a8cac8 |
+| Golden capture and portable reference | d3fa076abc5d9230d119c004a9b23478c641f727 |
+| Golden independent hardware-order check | 9bcbaee482b5e672222e93cebcb5253dcd90e6ed |
+| Golden timing, replay and CPM | 495890ba8319a6e18e0e9f9361c176f1b25b2cde |
+| NVIDIA export | 00b1f612ea8c24739c2fc38d010d92ce54349e22 |
+
+Reviewed Wave 2 working tree captures and initial tests predate the first
+two implementation commits. Their logs can report dirty starting HEADs.
+Identical source was checkpointed after cross-review. All 18 manifest file
+sizes and SHA-256 digests rechecked. Complete reference independently
+rehashed the four shards and verified 124267 tensors, 122880 expert fields.
+
+### Decisions and scope
+
+- PLE residency GO for SSD ranges, bounded hybrid and pageable RAM.
+  Persistent state GO for one-owner C=64, split and cancellation cases.
+- Complete decoder layer, first-token prefill and forced decode GO for
+  independent ordered FP32 verification on the tested RTX 5070 SM120.
+  Portable NumPy parity remains **NO-GO**. No native BF16 serving claim.
+- Full-model optimization NO-GO pending disposition of portable divergence.
+  Public generation NO-GO. No release, fusion, graph capture or tuning.
+- The PLE and decoder owners cross-reviewed the two paths. The memory
+  auditor reviewed transaction, rollback and capture code. Review caught
+  producer reentry through the trace callback, fixed before running.
+  The PLE owner reviewed the Golden reference, independent arithmetic
+  helpers, timing and CPM. The decoder owner checked final run evidence
+  and signed off the scoped decisions. Lead owned registration and tests.
+  Four concurrent slots required combining roles.
+
+### Gate A · real residency
+
+Golden out/q4-s4-ngram.log, seed 417, 11 multilingual/EOS tokens. Exact
+176 hash addresses, 22528 decoded values and byte-identical split 9+2
+projection/history. Worst relative L2 2.99708e-7, max absolute 7.62939e-6.
+Times in microseconds are p50/p95. First is an empty private cache.
+The oracle had already accessed the file. No OS purge or physical-cold claim.
+
+| Mode | First | Warm | 11-token tile | Hits | Source bytes | Process read bytes | Peak working set B |
+|---|---|---|---|---:|---:|---:|---:|
+| SSD | 32/48.6 | 31.2/36.2 | 263.1/275.5 | 0% | 450560 | 1805824 | 5029888 |
+| Hybrid | 40.1/65.3 | 2.3/2.5 | 5.8/9.8 | 95% | 22528 | 90112 | 72167424 |
+| RAM | 3.2/10.4 | 0.3/0.4 | 3/9.4 | 100% | 20480458752 | 20480458752 | 20485558272 |
+
+Ten passes by row and ten by tile. Hybrid used 67108792 B. A one-row
+cache forced 175 evictions. RAM setup 14.21 s. Cancellation, budget,
+duplicate, reinit and concurrent access covered across real and synthetic
+cases. The explicit event ordered a 2048-byte upload per single-token run.
+Observed compute/copy overlap was zero in all eight profiled ranges.
+
+### Gates B–D · numerical evidence
+
+Unpadded [9707,11,1879,0]. All 40 layers include four-way HC, 30 linear
+and 10 full-attention layers, PLE at layer 1, top eight in ID accumulation
+order plus shared FFN, final normalized HC mixer and separate LM head.
+Golden out/q4-decoder contains 1812 tensors. Uninterrupted reference reads
+checkpoint weights independently. No engine library, route input, selected
+hidden states or CUDA operator is linked into either calculation. Only
+localization reuses captured inputs. The ordered check adds independent
+arithmetic primitives after the portable failure, retaining every threshold.
+
+- out/q4-s4-ordered.log has zero absolute and relative L2 error for all
+  1812 comparisons. Four full 248320-logit vectors and top-eight orders
+  match. t0 IDs 13,3296,6,14,17,321,15,16. t3 IDs 510,20612,59,8,695,12,360,4.
+- out/q4-s4-compare.log has 1217 portable failures. First L7/t1 shared
+  relative L2 1.3319615e-5. At L11/t1 component 831 crosses a quantizer
+  boundary (0.23925836 vs 0.23924369), changing packed byte 415 from
+  0x6d to 0x5d for all eight experts. Routed relative L2 0.045118, reduced
+  to 1.165e-7 in a diagnostic using captured MLP input and scores.
+  First t0 failure L12 routed remains on a captured layer input. Portable
+  t0 hidden/logits relative L2 0.209098/0.155695, max absolute 2.92741/1.69612.
+  t3 values 1.32067/1.85128 and 11.3336/10.6786. Top one 13/38789 vs
+  engine 13/510. 86 route rows differ. No index ID differences.
+- out/q4-s4-model.log verifies unbroken vs reset 1+2+1 byte for byte,
+  abort after layer 39 on the fourth token, unchanged position 3 and
+  successful retry. The fourth token completes one group. SSD one-slot
+  and RAM 16-slot runs used BLACKWELL_Q4_REPLAY_ONLY=1 against the same
+  hybrid captures. See q4-s4-ssd.log and q4-s4-ram.log. Working set peaks
+  18354466816 and 38835601408 B, commit 24411693056 and 44943900672 B.
+  Large contiguous state allocations use DeviceBuffer unwind. No injected
+  real CUDA OOM or device-loss recovery claim. The four-token gate exercises
+  persistent histories through their outputs, without dumping every state
+  element. Separate long indexer and PLE history probes remain necessary.
+
+### Hardware-order baseline
+
+Golden out/q4-s4-base.log, q4-s4-profile.{nsys-rep,sqlite}, q4-s4-cpm.log
+and q4-s4-memory.log. Hybrid, 16 slots, no capture I/O inside timed ranges,
+each row rechecked bytewise. Init 14.523 s. Application-first prefill
+402.265 ms and first conditioned decode 289.380 ms. Median of three
+subsequent repeats 287.728 and 286.895 ms. Process peak working set
+18419302400 B. Separate 1120-sample NVML run rose from 2117087232 to
+8121569280 B device-wide, including desktop. Sampling may miss peaks.
+Minimum observed CUDA free 5723127808 B. Pinned payload 16 MiB peak on
+load then 3670080 B. PhysicalDrive3 read delta 10610712576 B across
+the separate run including other processes and initialization. Logical
+dense and expert reads 5650704640 and 18119639040 B. No physical
+per-lookup SSD attribution. The OS may satisfy ranges from file cache.
+
+| Profiled warm median in ms | Prefill | Decode |
+|---|---:|---:|
+| Wall / GPU idle | 303.89 / 242.93 | 305.40 / 244.34 |
+| Kernel union / transfer union | 18.82 / 41.56 | 18.96 / 41.51 |
+| BF16 GEMV / expert GEMM | 9.93 / 4.39 | 9.96 / 4.39 |
+| Host launch / synchronization intervals | 24.04 / 211.15 | 23.88 / 211.10 |
+| PLE kernel sum / PLE BF16 projections | 0.106 / 0.073 | 0.104 / 0.072 |
+| CPM device delay / host | 169.60 / 57.38 | 169.38 / 57.58 |
+
+CPM propagates max(host submission, stream predecessor) with observed delay
+and inferred host joins. Medians and overlapping categories are not additive.
+See the log for each per-range critical path and all 40 per-layer submissions.
+Decode layer 0/1/3/33/39 median host spans 8.20/7.93/7.49/7.58/7.64 ms.
+5408/5438 launches, 3323 warm synchronization calls, zero hits, 320 misses
+and 320 warm evictions, 566241280 B each direction per token. First prefill
+had 304 evictions. Repeats hit all 16 PLE rows. Dominant opportunities
+are reducing synchronous expert status and ownership joins, then safe
+prefetch, static CUDA Graph islands and only then measured fusion. Preserve
+rounding points and explicit last-use events. PLE pipeline changes rank
+low on this workload. No new optimization wave started.
+
+### Regression evidence
+
+Engine out/q4-s4-*.log. Default disconnected Release drafts OFF and Golden
+empty, CPU 29/29 GPU 14/14. Draft CPU 40/40 GPU 28/28. Default and draft
+synthetic integration 13/13 each. Draft memcheck 18/18 and synccheck 15/15,
+zero errors. Golden synthetic 3, nine pinned projections and negative
+controls, Layer0, Ple, Both, CrossShard, Activation, Hyper, Ngram, Indexer
+and Layer0 chain all passed. Portable full-model failure above remains open.
+
+## Historical checkpoint · Stage 3 complete, public generation blocked
 
 This update supersedes the older acquisition holds below. Stop after three
 waves. Resume from the [decoder contracts and fusion matrix](../testing/qwen4-fusion.md),

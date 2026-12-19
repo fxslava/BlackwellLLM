@@ -75,3 +75,16 @@ both variants in each residency mode, preserve raw times and trace again
 with Nsight Systems. Use q4_cpm.py --chain for connected traces only.
 These fixed-route checks stop before router-weighted accumulation.
 Keep real logs, trace pairs and temporary references in Golden.
+
+## Q4 full decoder
+
+Follow the external README section Session Q4 full decoder verification
+for explicit, authorized offline runs. Use Q4Stage.Decoder only from Golden
+with the draft build. Run Integrity first. Require fresh captures before
+comparing, switching modes for replay or timing. Preserve the portable and
+ordered results separately. The portable mismatch starting at layer 7 is
+open. Ordered FP32 is specific to the tested CUDA arithmetic schedule.
+Never replace a reference with captured layer inputs for acceptance.
+The decoder CPM switch expects eight ranges (first and three repeats for
+both prefill and forced decode). Preserve independent cold-cache labels,
+peak working set, pinned payload, physical read observations and GPU reserve.

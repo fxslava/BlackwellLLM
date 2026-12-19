@@ -58,3 +58,27 @@ requested case cannot pass. Record engine and Golden HEADs and local changes, mo
 layer, tensor selection, shapes, seed or deterministic input IDs, execution mode, reference precision,
 acceptance criteria, worst absolute and relative L2 errors, selection agreement and first failure.
 Store real verification artifacts only in Golden.
+
+## Session Q4 decoder acceptance
+
+Frozen before implementation at 01ffbca / eefb267. Extend Q4CpuNgram,
+Q4CudaPagedKV, Golden Q4Stage.Ngram and the same opt-in Q4Stage host.
+Use [9707,11,1879,0] unpadded. Gate A checks multilingual and EOS hashes,
+bytes and projection, first-touch and repeated ranges, cancellation,
+reinit, eviction and ordered DMA. Report OS I/O separately from physical reads.
+Gate B checks HC inputs and joins, PLE, attention, index IDs, both expert
+branches and output, especially layers 0/1/3/33/39. Gate C checks t0.
+Gate D uses t0..2 then forced t3, completing the first index group. Compare
+all four positions and 248320 logits per position. Require finite values,
+exact choices and top-eight order, relative L2 <1e-5 AND maximum absolute
+error <2e-5 times reference peak + 1e-6 for every continuous row, plus
+router maximum 2e-5 and score maximum 2e-6. Require byte-exact uninterrupted
+vs split after reset and after injected failure at the last layer.
+
+Keep portable NumPy and independent ordered FP32 reports separate. The
+second diagnostic was added after the portable mismatch to distinguish
+rounding effects at discrete FP4 boundaries. It changes no tolerances.
+Captured-input localization never qualifies as uninterrupted parity.
+Retain existing long-context selection probes. Four rows alone cannot
+verify ranking between multiple complete groups. Never infer upstream
+serving precision or public readiness from a hardware-order match.
