@@ -73,6 +73,7 @@ __global__ void causal_conv1d_update_kernel(const float* __restrict__ x_new,
 //     writing out[t] over it destroys the window the next K-1 outputs need. x is
 //     read-only here; the ring is the only buffer this kernel mutates in place.
 // ============================================================================
+template<bool Native>
 __global__ void causal_conv1d_chunk_kernel(const float* __restrict__ x,
                                            float* __restrict__ conv_state,
                                            const float* __restrict__ weight,
@@ -94,7 +95,9 @@ __global__ void causal_conv1d_chunk_kernel(const float* __restrict__ x,
     for (int t = 0; t < N; ++t) {
         float acc = b0;
         for (int j = 0; j < K; ++j) acc += wc[j] * x_ext(t - (K - 1) + j);
-        out[(size_t)t * conv_dim + c] = apply_silu ? silu(acc) : acc;
+        if constexpr (Native) acc = round_bf16(acc);
+        const float y = apply_silu ? silu(acc) : acc;
+        out[(size_t)t * conv_dim + c] = Native ? round_bf16(y) : y;
     }
 
     // The ring carries the last K-1 inputs of the extended sequence. Writes run
@@ -181,7 +184,7 @@ void launch_causal_conv1d_chunk(const float* d_x, float* d_conv_state,
     if (num_tokens <= 0 || conv_dim <= 0) return;
     const int threads = 256;
     const int blocks  = (conv_dim + threads - 1) / threads;
-    causal_conv1d_chunk_kernel<<<blocks, threads, 0, stream>>>(
+    causal_conv1d_chunk_kernel<false><<<blocks, threads, 0, stream>>>(
         d_x, d_conv_state, d_weight, d_bias, d_out,
         conv_dim, kernel_width, num_tokens, apply_silu);
 }
@@ -536,15 +539,21 @@ void launch_sigmoid_rmsnorm_per_head(const float* d_x, const float* d_z, const f
 
 #ifdef BLACKWELL_Q4_DRAFTS
 void launch_q4_gdn_inputs(const float* raw, float* history, const float* conv,
-                          float* qkv, float* beta, cudaStream_t stream) {
+                          float* qkv, float* beta, cudaStream_t stream, int rows) {
+    if (rows>1) {
+        causal_conv1d_chunk_kernel<true><<<32,256,0,stream>>>(
+            raw,history,conv,nullptr,qkv,8192,4,rows,true);
+        sigmoid_inplace_kernel<true><<<rows,32,0,stream>>>(beta,32*rows);
+        return;
+    }
     causal_conv1d_update_kernel<true><<<32, 256, 0, stream>>>(
         raw, history, conv, nullptr, qkv, 8192, 4, true);
     sigmoid_inplace_kernel<true><<<1, 32, 0, stream>>>(beta, 32);
 }
 
 void launch_q4_gdn_norm(const float* x, const float* z, const float* gamma,
-                        float* out, cudaStream_t stream) {
-    gated_rmsnorm_per_head_kernel<true, true><<<32, 128, 0, stream>>>(x, z, gamma, out, 128, 1.e-6f);
+                        float* out, cudaStream_t stream, int rows) {
+    gated_rmsnorm_per_head_kernel<true, true><<<32*rows, 128, 0, stream>>>(x, z, gamma, out, 128, 1.e-6f);
 }
 #endif
 

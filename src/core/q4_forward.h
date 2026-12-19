@@ -127,7 +127,7 @@ struct Step {
         emit("ple", y, D);
     }
 
-    void linear(const float* x, float* result, Scratch tmp) const {
+    void linear(const float* x, float* result, Scratch tmp, int rows = 1) const {
         QSA_RANGE("QSA.gdn");
         const auto base = prefix + "linear_attn.";
         const auto promote = [&](const char* name, int count) {
@@ -139,15 +139,15 @@ struct Step {
         auto* dt = promote("dt_bias", 32);
         auto* log_a = promote("A_log", 32);
         auto* gamma = promote("norm.weight", 128);
-        auto* raw = tmp.take(D);
-        auto* qkv = tmp.take(D + 32);
-        auto* z = tmp.take(4096);
-        auto* a = tmp.take(32);
-        auto* b = tmp.take(32);
-        project(base+"in_proj_qkv", x, raw, D);
-        project(base+"in_proj_z", x, z, 4096);
-        project(base+"in_proj_a", x, a, 32);
-        project(base+"in_proj_b", x, b, 32);
+        auto* raw = tmp.take(rows*D);
+        auto* qkv = tmp.take(rows*D + 32);
+        auto* z = tmp.take(rows*4096);
+        auto* a = tmp.take(rows*32);
+        auto* b = tmp.take(rows*32);
+        project(base+"in_proj_qkv", x, raw, D,H,rows);
+        project(base+"in_proj_z", x, z, 4096,H,rows);
+        project(base+"in_proj_a", x, a, 32,H,rows);
+        project(base+"in_proj_b", x, b, 32,H,rows);
         if (numpy) {
             auto* values = tmp.take(4096);
             portable::linear(raw,a,b,z,conv,dt,log_a,gamma,state.conv(layer),
@@ -156,21 +156,22 @@ struct Step {
             project(base+"out_proj",values,result,H,4096);
             return;
         }
-        if (native) ssm::launch_q4_gdn_inputs(raw, state.conv(layer), conv, qkv, b, nullptr);
+        if (native) ssm::launch_q4_gdn_inputs(raw, state.conv(layer), conv, qkv, b, nullptr, rows);
         else ssm::launch_causal_conv1d_update(raw, state.conv(layer), conv, nullptr, qkv, D, 4, true);
-        auto* q = tmp.take(4096);
-        auto* k = tmp.take(4096);
-        auto* v = tmp.take(4096);
-        ssm::launch_ssm_split_norm_broadcast(qkv, q, k, v, 16, 32, 128);
+        auto* q = tmp.take(rows*4096);
+        auto* k = tmp.take(rows*4096);
+        auto* v = tmp.take(rows*4096);
+        ssm::launch_ssm_split_norm_broadcast_batched(qkv, q, k, v, 16, 32, 128, rows);
         if (!native) ssm::launch_sigmoid_inplace(b, 32);
-        auto* out = tmp.take(4096);
-        auto* gated = tmp.take(4096);
-        ssm::launch_selective_scan_update(q, k, v, nullptr, a, dt, log_a, b,
-            state.recurrent(layer), out, 32, 128, 128, false);
-        if (native) ssm::launch_q4_gdn_norm(out, z, gamma, gated, nullptr);
+        auto* out = tmp.take(rows*4096);
+        auto* gated = tmp.take(rows*4096);
+        for (int i=0; i<rows; ++i)
+            ssm::launch_selective_scan_update(q+i*4096,k+i*4096,v+i*4096,nullptr,
+                a+i*32,dt,log_a,b+i*32,state.recurrent(layer),out+i*4096,32,128,128,false);
+        if (native) ssm::launch_q4_gdn_norm(out, z, gamma, gated, nullptr,rows);
         else ssm::launch_sigmoid_rmsnorm_per_head(out, z, gamma, gated, 32, 128, 1.e-6f);
         check(cudaGetLastError());
-        project(base+"out_proj", gated, result, H, 4096);
+        project(base+"out_proj", gated, result, H, 4096,rows);
     }
 
 #ifdef BLACKWELL_QSA_RESEARCH
@@ -551,6 +552,9 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
                 step.position = p+i;
                 step.connected_full(mixed+i*H,block+i*H,tmp,(std::min)(64,rows-i));
             }
+        } else if (rows>8) {
+            for (int i=0; i<rows; i+=64)
+                step.linear(mixed+i*H,block+i*H,tmp,(std::min)(64,rows-i));
         } else
 #endif
         for (int i=0; i<rows; ++i) {
