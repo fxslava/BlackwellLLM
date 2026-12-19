@@ -45,7 +45,10 @@ endif()
 
 add_library(blackwell_core_obj OBJECT ${CORE_SOURCES})
 if(BLACKWELL_Q4_DRAFTS)
-    target_sources(blackwell_core_obj PRIVATE q4_cpu.cpp q4_gemv.cpp q4_team.cpp)
+    target_sources(blackwell_core_obj PRIVATE q4_cpu.cpp q4_gemv.cpp q4_team.cpp q4_chat.cpp)
+    set_source_files_properties(q4_chat.cpp PROPERTIES COMPILE_DEFINITIONS BLACKWELL_Q4_DRAFTS)
+    # Windows SDK ICU for the checkpoint's Unicode pre-token pattern.
+    target_link_libraries(blackwell_core_obj PUBLIC icu)
     set_source_files_properties(q4_cpu.cpp q4_gemv.cpp q4_team.cpp PROPERTIES
         COMPILE_DEFINITIONS BLACKWELL_Q4_DRAFTS COMPILE_OPTIONS "/fp:precise")
 endif()

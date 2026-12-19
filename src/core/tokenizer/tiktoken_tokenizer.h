@@ -76,9 +76,10 @@ public:
     }
     const IChatTemplate* chat_template() const override { return chat_template_.get(); }
 
-private:
-    // Rank-merge BPE over the raw bytes of one pre-token; appends ids to `out`.
+    // Rank-merge BPE on one already split pre-token. No special-token scan.
     void bpe_encode_piece(std::string_view piece, std::vector<int>& out) const;
+
+private:
     // Encodes a span known to contain no special-token literal.
     void encode_plain_segment(std::string_view segment, std::vector<int>& out) const;
     // Rank of `piece`, or -1 when it is not a vocabulary entry.

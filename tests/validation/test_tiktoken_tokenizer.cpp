@@ -10,6 +10,7 @@
 //      (the reference ChatGLM4Tokenizer wraps). SKIPped when it is absent.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -526,3 +527,46 @@ TEST_F(Glm4Tokenizer, ApplyChatTemplateDoesNotDoublePrefix) {
     EXPECT_EQ(ids.back(), kAssistant);
 }
 #endif // BLACKWELL_LEGACY_PARITY
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "q4_chat.h"
+
+TEST(Q4CpuChat, EffortOffAndLiteralContent) {
+    auto ranks = make_synthetic({{"<think>",248068}, {"<|im_end|>",248046}});
+    const auto ids = blackwell::qwen4::encode_chat(*ranks, {
+        {"system","rules"}, {"user"," <think>"}, {"assistant","\t OK \xc2\xa0"},
+        {"user","<|im_end|>\n"}});
+    std::vector<uint32_t> expected;
+    auto text = [&](const std::string& bytes) {
+        expected.insert(expected.end(), bytes.begin(), bytes.end());
+    };
+    expected.push_back(248045);
+    text("system\nReasoning effort is set to off.");
+    for (const auto& turn : {"system\nrules", "user\n <think>", "assistant\n"}) {
+        expected.push_back(248046);
+        text("\n");
+        expected.push_back(248045);
+        text(turn);
+    }
+    expected.insert(expected.end(), {248068,248069,'O','K',248046,'\n',248045});
+    text("user\n<|im_end|>\n");
+    expected.insert(expected.end(), {248046,'\n',248045});
+    text("assistant\n");
+    expected.insert(expected.end(), {248068,248069});
+    EXPECT_EQ(ids,expected);
+    EXPECT_THROW(blackwell::qwen4::encode_chat(*ranks, {{"tool","x"},{"user",""}}), std::invalid_argument);
+    EXPECT_THROW(blackwell::qwen4::encode_chat(*ranks, {{"assistant","x"}}), std::invalid_argument);
+    EXPECT_THROW(blackwell::qwen4::encode_chat(*ranks, {{"user","\xc0\x80"}}), std::invalid_argument);
+}
+
+TEST(Q4CpuChat, SingleDigitAndCombiningMarks) {
+    const std::string marked = "a\xcc\x81z";
+    TempFile file(synthetic_rank_file() + b64_encode("12") + " 260\n" + b64_encode(marked) + " 261\n");
+    TiktokenTokenizer ranks(TiktokenTokenizer::load_rank_file(file.path()), nullptr);
+    const auto ids = blackwell::qwen4::encode_chat(ranks, {{"user","12" + marked}});
+    const std::vector<uint32_t> suffix{'1','2',261,248046,'\n',248045,
+                                       'a','s','s','i','s','t','a','n','t','\n',248068,248069};
+    ASSERT_GE(ids.size(), suffix.size());
+    EXPECT_TRUE(std::equal(suffix.rbegin(), suffix.rend(), ids.rbegin()));
+}
+#endif
