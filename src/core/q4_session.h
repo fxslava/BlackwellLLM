@@ -39,9 +39,17 @@ private:
 public:
     explicit DecoderSession(int capacity, Arithmetic arithmetic = Arithmetic::ordered,
                             KvMode mode = KvMode::legacy, size_t prompt_chunk = tile,
-                            bool batched = false)
+                            bool batched = false
+#ifdef BLACKWELL_QSA_RESEARCH
+                            , QsaPath path = QsaPath::normal
+#endif
+                            )
         : arithmetic_(arithmetic), prompt_chunk_(prompt_chunk), batched_(batched),
-          state_(validate(capacity,arithmetic,mode,prompt_chunk,batched),mode) {
+          state_(validate(capacity,arithmetic,mode,prompt_chunk,batched),mode
+#ifdef BLACKWELL_QSA_RESEARCH
+                 , path
+#endif
+                 ) {
         CUDA_CHECK_THROW(cudaGetDevice(&device_));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
         try {
@@ -141,6 +149,7 @@ public:
         };
         check();
         auto producer = std::async(std::launch::async, [&] {
+            QSA_RANGE("QSA.ple_reader");
             CUDA_CHECK_THROW(cudaSetDevice(device_));
             auto* host = static_cast<uint8_t*>(staging_.base());
             reader.batch({hashes.data(), ids.size()}, {host, ids.size()*row}, stop);

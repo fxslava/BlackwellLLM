@@ -1,7 +1,9 @@
 // Standalone research TU only. Reuse the private arithmetic without changing
 // any production geometry, dispatch or build targets.
 #pragma once
+#ifndef BLACKWELL_QSA_RESEARCH
 #include "../../src/kernels/q4_indexer.cu"
+#endif
 
 namespace blackwell::qwen4 {
 // Incremental stable merge. All retained equal scores precede the next

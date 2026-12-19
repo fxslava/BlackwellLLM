@@ -65,6 +65,9 @@ class FullAttentionChunkValidation : public test_utils::CudaTest {};
 
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "kernels/q4_indexer.cuh"
+#ifdef BLACKWELL_QSA_RESEARCH
+#include "../../research/qsa_prefill/connected.h"
+#endif
 namespace {
 using namespace blackwell::qwen4;
 using Q4CudaIndexer = test_utils::CudaStreamTest;
@@ -125,6 +128,57 @@ TEST_F(Q4CudaIndexer, CausalTop512TiesAndSplitPoolReplay) {
     expect_bitwise_equal(sequential, cache, "pooled keys");
     scores.download(sequential);
     expect_bitwise_equal(sequential, actual, "group scores");
+
+#ifdef BLACKWELL_QSA_RESEARCH
+    // Exercise the long stable merge with padding, then put the only
+    // positive group in its third run. The same six projection rows isolate
+    // channel 64 outside RoPE, so all earlier scores are exactly zero.
+    constexpr int long_capacity = 4100, long_groups = long_capacity/4;
+    CudaVector<float> history(long_groups*128), extended(count*long_groups);
+    auto op = chunk(0,count);
+    op.capacity = long_capacity;
+    op.keys = {history,long_groups*128};
+    op.scores = {extended,count*long_groups};
+    EXPECT_EQ(launch_indexer(op,stream,true),cudaErrorInvalidValue);
+    for (int stop : {capacity,long_capacity}) {
+        op.start = stop-count;
+        std::vector<float> scalar;
+        for (bool tiled : {false,true}) {
+            SCOPED_TRACE(stop);
+            SCOPED_TRACE(tiled);
+            ASSERT_EQ(cudaMemset(history.d_ptr,0,history.num_elements*sizeof(float)),cudaSuccess);
+            ASSERT_EQ(cudaMemset(tail.d_ptr,0,tail.num_elements*sizeof(float)),cudaSuccess);
+            ASSERT_EQ(cudaMemset(ids.d_ptr,0x7f,ids.num_elements*sizeof(int)),cudaSuccess);
+            ASSERT_EQ(cudaMemset(extended.d_ptr,0xff,extended.num_elements*sizeof(float)),cudaSuccess);
+            ASSERT_EQ(connected_indexer(op,tiled),cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+            ids.download(replay);
+            extended.download(actual);
+            for (int t = 0; t < count; ++t) {
+                const int end = op.start+t+1;
+                for (int g = 0; g < long_groups; ++g) {
+                    const float score = actual[t*long_groups+g];
+                    if (g >= end/4) {
+                        ASSERT_EQ(score,-std::numeric_limits<float>::infinity());
+                    } else if (end == stop && g == stop/4-1) {
+                        ASSERT_TRUE(std::isfinite(score) && score > 0);
+                    } else {
+                        ASSERT_EQ(score,0.f);
+                    }
+                }
+                for (int j = 0; j < 2048; ++j) {
+                    const int expected = end == stop ? (j < 4 ? stop-4+j : j-4)
+                                                     : (j < 4*(end/4) ? j : -1);
+                    ASSERT_EQ(replay[t*2051+j],expected) << t << " " << j;
+                }
+                for (int j = 0; j < 3; ++j)
+                    ASSERT_EQ(replay[t*2051+2048+j],j < end%4 ? end-end%4+j : -1);
+            }
+            if (tiled) expect_bitwise_equal(actual,scalar,"connected group scores");
+            else scalar = actual;
+        }
+    }
+#endif
 }
 
 TEST_F(Q4CudaIndexer, SelectedAttentionDeduplicatesAndExcludesFutureKv) {

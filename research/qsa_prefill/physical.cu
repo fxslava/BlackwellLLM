@@ -1,6 +1,8 @@
 // Private standalone benchmark TU. Do not link q4_paged_attention.cu twice.
 // Include the original dispatch for direct parity checks through 4096.
+#ifndef BLACKWELL_QSA_RESEARCH
 #include "../../src/kernels/q4_paged_attention.cu"
+#endif
 
 namespace blackwell::qwen4 {
 namespace {

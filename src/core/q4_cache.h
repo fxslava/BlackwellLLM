@@ -2,6 +2,12 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 
 #include "kv_pages.h"
+#include <span>
+#ifdef BLACKWELL_QSA_RESEARCH
+#include "../../research/qsa_prefill/connected.h"
+#else
+#define QSA_RANGE(label) ((void)0)
+#endif
 #include "kernels/kv_int8.cuh"
 #include "kernels/q4_paged_attention.cuh"
 
@@ -11,11 +17,26 @@ namespace blackwell::qwen4 {
 // The compressed copy, if requested, is always a separate device allocation.
 enum class KvMode { legacy, gpu, ram, gpu_int8, ram_int8 };
 
+#ifdef BLACKWELL_QSA_RESEARCH
+// Check dispatch before either decoder or page storage starts allocating.
+inline bool qsa_research_path(QsaPath path, KvMode mode) {
+    if (path == QsaPath::normal) return false;
+    if ((path != QsaPath::physical && path != QsaPath::pointer) || mode != KvMode::gpu)
+        throw std::invalid_argument("QSA study requires a known path and original GPU BF16");
+    return true;
+}
+#endif
+
 class QsaCache {
     static constexpr int page_rows = 16;
     static constexpr size_t layers = 10;
-    static kv::Geometry geometry(int capacity, KvMode mode) {
-        if (capacity < 4 || capacity > 4096 ||
+    static kv::Geometry geometry(int capacity, KvMode mode, bool research = false) {
+#ifdef BLACKWELL_QSA_RESEARCH
+        if (research && mode != KvMode::gpu) throw std::invalid_argument("QSA study requires GPU BF16");
+#else
+        if (research) throw std::invalid_argument("QSA study disabled");
+#endif
+        if (capacity < 4 || capacity > (research ? 65536 : 4096) ||
             (mode != KvMode::gpu && mode != KvMode::ram &&
              mode != KvMode::gpu_int8 && mode != KvMode::ram_int8))
             throw std::invalid_argument("QSA cache geometry");
@@ -39,16 +60,29 @@ class QsaCache {
             host_.capacity()-sizeof(int));
     }
 
+    explicit QsaCache(const kv::Geometry& g)
+        : QsaCache(g,estimate(g)) {}
+
+    QsaCache(const kv::Geometry& g, kv::Budget limit)
+        : geometry_(g), store_(geometry_,admit(geometry_,limit)),
+          table_(1+(g.capacity-1)/page_rows),
+          host_(table_.size_bytes()*layers*tile + sizeof(int)) {}
+
 public:
     static constexpr size_t tile = 64;
     QsaCache(int capacity, KvMode mode)
-        : QsaCache(capacity,mode,estimate(capacity,mode)) {}
+        : QsaCache(geometry(capacity,mode)) {}
 
     QsaCache(int capacity, KvMode mode, kv::Budget limit)
-        : geometry_(geometry(capacity, mode)), store_(geometry_,admit(geometry_,limit)),
-          table_(1+(capacity-1)/page_rows),
-          host_(table_.size_bytes()*layers*tile + sizeof(int)) {}
+        : QsaCache(geometry(capacity,mode),limit) {}
 
+#ifdef BLACKWELL_QSA_RESEARCH
+    QsaCache(int capacity, KvMode mode, QsaPath path)
+        : QsaCache(geometry(capacity,mode,qsa_research_path(path,mode))) {}
+    static kv::Budget estimate(int capacity, KvMode mode, bool research) {
+        return estimate(geometry(capacity, mode, research));
+    }
+#endif
     // Drain before freeing descriptors and pinned upload sources.
     ~QsaCache() { store_.cancel(); }
 
@@ -91,11 +125,13 @@ public:
         CUDA_CHECK_THROW(cudaMemsetAsync(invalid_.get(),0,sizeof(int),nullptr));
     }
 
-    void attend(size_t layer, int position, const float* k, const float* v,
-                const float* q, const int* ids, const float* gate, float* out) {
+private:
+    void append(size_t layer, int position, const float* k, const float* v) {
         auto* row = static_cast<__nv_bfloat16*>(store_.append(layer,position));
         CUDA_CHECK_THROW(launch_append_bf16({k,512},{v,512},{row,1024},nullptr));
+    }
 
+    size_t describe(size_t layer, int position) {
         const size_t slot = (size_t(position)-store_.position())*layers + layer;
         auto* views = static_cast<kv::PageView*>(host_.base()) + slot*table_.count();
         const bool mixed = phase_ == kv::Phase::decode && geometry_.packed_row_bytes;
@@ -113,10 +149,50 @@ public:
         const size_t bytes = count*sizeof(kv::PageView);
         CUDA_CHECK_THROW(cudaMemcpyAsync(table_.get(),views,bytes,cudaMemcpyHostToDevice,nullptr));
         descriptors_ += bytes;
+        return count;
+    }
+
+public:
+    void attend(size_t layer, int position, const float* k, const float* v,
+                const float* q, const int* ids, const float* gate, float* out) {
+        append(layer,position,k,v);
+        const size_t count = describe(layer,position);
         CUDA_CHECK_THROW(launch_paged_attention({position,1,int(geometry_.capacity),page_rows,
             {table_.get(),count},{q,4096},{ids,2051},{gate,4096},{out,4096},phase_,
             {invalid_.get(),1}},nullptr));
     }
+
+#ifdef BLACKWELL_QSA_RESEARCH
+    void connected(size_t layer, int position, int rows, const float* k, const float* v,
+                   const float* q, const int* ids, const float* gate, float* out,
+                   std::span<float> scratch, QsaPath path) {
+        if (rows < 1 || rows > 8 || position < 0 || position > int(geometry_.capacity)-rows ||
+            (path != QsaPath::physical && path != QsaPath::pointer) ||
+            geometry_.ram || geometry_.packed_row_bytes ||
+            scratch.size_bytes() < (path == QsaPath::pointer ? size_t(rows)*8720 :
+                geometry_.capacity*16*sizeof(float))) throw std::invalid_argument("QSA tile");
+        size_t count;
+        {
+            QSA_RANGE("QSA.append");
+            for (int i=0; i<rows; ++i) append(layer,position+i,k+i*512,v+i*512);
+            count = describe(layer,position+rows-1);
+        }
+        QSA_RANGE("QSA.attention");
+        // Only BF16 originals are admitted. Decode still retains its explicit
+        // transaction phase and one-row restriction in DecoderSession.
+        const int stride = path == QsaPath::pointer ? rows : 1;
+        const size_t t = size_t(stride);
+        for (int i=0; i<rows; i+=stride) {
+            const size_t pages = stride == rows ? count : size_t(1+(position+i)/page_rows);
+            PagedAttention op{position+i,stride,int(geometry_.capacity),page_rows,
+                {table_.get(),pages},{q+i*4096,t*4096},{ids+i*2051,t*2051},
+                {gate+i*4096,t*4096},{out+i*4096,t*4096},phase_,{invalid_.get(),1}};
+            if (path == QsaPath::pointer) pointed(op,scratch.data(),nullptr);
+            else physical(op,scratch.data(),nullptr);
+            CUDA_CHECK_THROW(cudaGetLastError());
+        }
+    }
+#endif
 
     void seal() {
         store_.seal([](const void* original,void* dest,int rows,int* status,cudaStream_t stream) {

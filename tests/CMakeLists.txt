@@ -61,6 +61,9 @@ function(blackwell_add_test_suite target source_dir label)
 
     if(BLACKWELL_Q4_DRAFTS AND target MATCHES "^(validation|golden)_tests$")
         target_compile_definitions(${target} PRIVATE BLACKWELL_Q4_DRAFTS)
+        if(BLACKWELL_QSA_RESEARCH)
+            target_compile_definitions(${target} PRIVATE BLACKWELL_QSA_RESEARCH)
+        endif()
     endif()
 
     # Four-prompt generation is always a direct, explicitly selected run.

@@ -209,6 +209,27 @@ void replay_pages(cudaStream_t stream, int tokens, int packed_mask) {
     ASSERT_EQ(status[0],0);
     result.download(actual);
 
+#ifdef BLACKWELL_QSA_RESEARCH
+    // Both connected readers must reproduce every BF16 boundary on these
+    // reversed pages. The FP64 oracle below checks the common output.
+    if (!packed_mask) {
+        CudaVector<float> scratch(size_t(tokens)*8720/sizeof(float));
+        ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+        for (auto reader : {::physical,::pointed}) {
+            ASSERT_EQ(cudaMemsetAsync(result.d_ptr,0xff,width*sizeof(float),stream),cudaSuccess);
+            ASSERT_EQ(cudaMemsetAsync(scratch.d_ptr,0xff,scratch.num_elements*sizeof(float),stream),cudaSuccess);
+            reader(op,scratch.d_ptr,stream);
+            ASSERT_EQ(cudaGetLastError(),cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+            invalid.download(status);
+            ASSERT_EQ(status[0],0);
+            std::vector<float> connected;
+            result.download(connected);
+            ASSERT_EQ(std::memcmp(connected.data(),actual.data(),width*sizeof(float)),0);
+        }
+    }
+#endif
+
     // Independent causal gather and a single FP64 denominator over both
     // pages. Round only at the native BF16 boundaries.
     auto round_bf = [](double x) { return double(float(BF(float(x)))); };
@@ -322,6 +343,32 @@ TEST(Q4CpuPages, GeometryAndAdmissionAreCheckedBeforeAllocation) {
     g.page_rows = 0;
     EXPECT_THROW(PageStore::estimate(g), std::invalid_argument);
 
+    // Public operators and normal decoder admission keep the original limit.
+    EXPECT_THROW(DecoderState::bytes(4097,true),std::invalid_argument);
+    EXPECT_THROW(QsaCache::estimate(4097,KvMode::gpu),std::invalid_argument);
+#ifdef BLACKWELL_QSA_RESEARCH
+    const auto reject = [](int capacity, KvMode mode, QsaPath path) {
+        EXPECT_THROW((void)DecoderState(capacity,mode,path),std::invalid_argument);
+        EXPECT_THROW((void)QsaCache(capacity,mode,path),std::invalid_argument);
+    };
+    reject(4,KvMode::gpu,static_cast<QsaPath>(-1));
+    reject(4097,KvMode::gpu,QsaPath::normal);
+    for (const auto path : {QsaPath::physical,QsaPath::pointer}) {
+        for (const auto mode : {KvMode::legacy,KvMode::ram,KvMode::gpu_int8,KvMode::ram_int8})
+            reject(4,mode,path);
+        reject(65537,KvMode::gpu,path);
+        reject(3,KvMode::gpu,path);
+    }
+    EXPECT_THROW(DecoderState::bytes(4,false,true),std::invalid_argument);
+    // Ten BF16 layers and one spare page per layer. One device descriptor
+    // table, 64 immutable upload slots per layer, and a status word per tier.
+    constexpr size_t descriptors = 4096*sizeof(PageView);
+    const auto long_cap = QsaCache::estimate(65536,KvMode::gpu,true);
+    EXPECT_EQ(long_cap.device,10ull*4097*16*2048+descriptors+sizeof(int));
+    EXPECT_EQ(long_cap.pinned,descriptors*10*64+sizeof(int));
+    EXPECT_EQ(DecoderState::bytes(65536,true,true)-DecoderState::bytes(4096,true),
+              10ull*((65536-4096)/4)*128*sizeof(float));
+#endif
     // A ragged second page requires its own descriptor and payload slot.
     for (auto mode : {KvMode::gpu,KvMode::ram,KvMode::gpu_int8,KvMode::ram_int8}) {
         const auto cap = QsaCache::estimate(17,mode);

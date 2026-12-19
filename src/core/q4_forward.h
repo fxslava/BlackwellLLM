@@ -86,6 +86,7 @@ struct Step {
 
     void read(const std::string& name, const float* x, float* mixed, float* injection, Scratch tmp, int rows = 1) const {
         const size_t t = rows;
+        QSA_RANGE("QSA.hc_read");
         const auto base = prefix + name + ".";
         HcRead op{rows, H, R, {x,t*D},
             weight(base+"hc_norm.weight", D), weight(base+"input_mix_weight_down.weight", R*D),
@@ -100,6 +101,7 @@ struct Step {
     }
 
     void join(const float* x, const float* block, const float* injection, float* y, int rows = 1) const {
+        QSA_RANGE("QSA.hc_join");
         const size_t t = rows;
         if (numpy) {
             portable::join(x,block,injection,y);
@@ -126,6 +128,7 @@ struct Step {
     }
 
     void linear(const float* x, float* result, Scratch tmp) const {
+        QSA_RANGE("QSA.gdn");
         const auto base = prefix + "linear_attn.";
         const auto promote = [&](const char* name, int count) {
             float* dst = tmp.take(count);
@@ -170,7 +173,11 @@ struct Step {
         project(base+"out_proj", gated, result, H, 4096);
     }
 
+#ifdef BLACKWELL_QSA_RESEARCH
+#include "../../research/qsa_prefill/connected_step.inl"
+#endif
     void full(const float* x, float* result, Scratch tmp) const {
+        QSA_RANGE("QSA.normal");
         const auto base = prefix + "self_attn.";
         auto* qg = tmp.take(D);
         auto* q = tmp.take(4096);
@@ -231,6 +238,7 @@ struct Step {
 
     void expert(const uint8_t* record, const float* x, float* down, Scratch tmp,
                 cudaStream_t stream, const float* factors, int* flags, int rows = 1) const {
+        QSA_RANGE("QSA.expert_gpu");
         const size_t t = rows;
         using Record = Nvfp4Record;
         float local[6];
@@ -289,6 +297,7 @@ struct Step {
     // determines reduction order. M is the number of real users of a record.
     void grouped(const float* x, float* routed, float* scores, const int* ids,
                  ExclusiveExperts& experts, Scratch tmp, int rows) const {
+        QSA_RANGE("QSA.expert_group");
         constexpr size_t batch = moe::ExpertCache::kBatch;
         if (!native || rows < 2 || rows > int(batch)) throw std::invalid_argument("Q4 group size");
         std::array<int,batch*8> selected{};
@@ -356,8 +365,11 @@ struct Step {
         auto* logits = tmp.take(rows*256);
         auto* ids = tmp.take<int>(rows*8);
         auto* scores = tmp.take(rows*8);
-        project(base+"gate", x, logits, 256, H, rows);
-        check(moe::launch_router_topk(logits, ids, scores, rows, 256, 8));
+        {
+            QSA_RANGE("QSA.router");
+            project(base+"gate", x, logits, 256, H, rows);
+            check(moe::launch_router_topk(logits, ids, scores, rows, 256, 8));
+        }
         if (numpy) {
             portable::scores(logits,ids,scores);
             check(cudaGetLastError());
@@ -377,6 +389,7 @@ struct Step {
         auto* shared = tmp.take(rows*H);
         auto* scalar = tmp.take(rows);
         const auto project_shared = [&] {
+            QSA_RANGE("QSA.shared_expert");
             project(base+"shared_expert.gate_proj", x, gate, I, H, rows);
             project(base+"shared_expert.up_proj", x, up, I, H, rows);
             if (numpy || native) {
@@ -492,19 +505,24 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     auto* mixed = tmp.take(t*H);
     auto* injection = tmp.take(t*4);
     auto* block = tmp.take(t*H);
-    const auto embedding = step.weight(step.prefix+"embed_tokens.weight", Step::V*H);
-    for (int i=0; i<rows; ++i) {
-        if (tokens[i] >= Step::V) throw std::out_of_range("Q4 token");
-        for (int s = 0; s < 4; ++s)
-            ssm::launch_bf16_to_f32(embedding.data + tokens[i]*H, x + i*D + s*H, H);
+    {
+        QSA_RANGE("QSA.embedding");
+        const auto embedding = step.weight(step.prefix+"embed_tokens.weight", Step::V*H);
+        for (int i=0; i<rows; ++i) {
+            if (tokens[i] >= Step::V) throw std::out_of_range("Q4 token");
+            for (int s = 0; s < 4; ++s)
+                ssm::launch_bf16_to_f32(embedding.data + tokens[i]*H, x + i*D + s*H, H);
+        }
+        check(cudaGetLastError());
     }
-    check(cudaGetLastError());
 
     for (; step.layer < 40; ++step.layer) {
+        QSA_RANGE("QSA.layer");
         if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 layer");
         step.prefix = "model.language_model.layers." + std::to_string(step.layer) + ".";
         step.emit("input", x, t*D);
         if (step.layer == 1) {
+            QSA_RANGE("QSA.ple");
             if (wait_ple) wait_ple();
             for (int i=0; i<rows; ++i) {
                 step.ple(d_ple_rows+i*H, ple_scale, x+i*D, y+i*D, tmp);
@@ -516,6 +534,12 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         step.emit("attn_input", mixed, t*H);
         // Keep causal updates ordered within each layer, including the
         // indexer's four-row boundaries and the recurrent convolution.
+#ifdef BLACKWELL_QSA_RESEARCH
+        if (step.layer % 4 == 3 && state.path() != QsaPath::normal) {
+            step.position = p;
+            step.connected_full(mixed,block,tmp,rows);
+        } else
+#endif
         for (int i=0; i<rows; ++i) {
             step.position = p+i;
             if (step.layer % 4 == 3) step.full(mixed+i*H, block+i*H, tmp);
@@ -526,7 +550,10 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         step.emit("attn_join", y, t*D);
         step.read("mlp_hyper_connection", y, mixed, injection, tmp,rows);
         step.emit("mlp_input", mixed, t*H);
-        step.ffn(mixed, block, experts, tmp,rows);
+        {
+            QSA_RANGE("QSA.moe");
+            step.ffn(mixed, block, experts, tmp,rows);
+        }
         step.join(y,block,injection,x,rows);
         step.emit("output", x, t*D);
     }
@@ -535,7 +562,10 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     auto* logits = tmp.take(Step::V);
     for (int i=0; i<rows; ++i) {
         step.emit("hidden", mixed+i*H, H);
-        step.project("lm_head", mixed+i*H, logits, Step::V);
+        {
+            QSA_RANGE("QSA.logits");
+            step.project("lm_head", mixed+i*H, logits, Step::V);
+        }
         step.emit("logits", logits, Step::V);
     }
     return logits;

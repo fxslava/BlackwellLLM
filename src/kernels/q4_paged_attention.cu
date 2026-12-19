@@ -179,3 +179,7 @@ cudaError_t launch_paged_attention(PagedAttention op, cudaStream_t stream) noexc
 }
 
 } // namespace blackwell::qwen4
+
+#ifdef BLACKWELL_QSA_RESEARCH
+#include "../../research/qsa_prefill/physical.cu"
+#endif

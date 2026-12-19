@@ -217,8 +217,7 @@ cudaError_t launch_native_qk(MixView<float> rows, MixView<const __nv_bfloat16> n
     return cudaGetLastError();
 }
 
-cudaError_t launch_indexer(Indexer op, cudaStream_t stream, bool native) noexcept {
-    if (!geometry(op.start, op.tokens, op.capacity)) return cudaErrorInvalidValue;
+static cudaError_t prepare_indexer(Indexer op, cudaStream_t stream, bool native) noexcept {
     const int t = op.tokens, groups = op.capacity/4;
     if (!valid(op.projected, t*640) || !valid(op.q_norm, 128) || !valid(op.k_norm, 128) ||
         !valid(op.queries, t*512) || !valid(op.keys, groups*128) || !valid(op.tail, 3*128) ||
@@ -244,6 +243,13 @@ cudaError_t launch_indexer(Indexer op, cudaStream_t stream, bool native) noexcep
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
     index_rope<<<dim3(4,t),32,0,stream>>>(q, op.start, 1, 128, native);
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+    return cudaSuccess;
+}
+
+cudaError_t launch_indexer(Indexer op, cudaStream_t stream, bool native) noexcept {
+    if (!geometry(op.start, op.tokens, op.capacity)) return cudaErrorInvalidValue;
+    if (auto e = prepare_indexer(op,stream,native); e != cudaSuccess) return e;
+    const int t = op.tokens, groups = op.capacity/4;
     group_scores<<<dim3(groups,t),32,0,stream>>>(op);
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
     select_groups<<<t,256,0,stream>>>(op);
@@ -268,3 +274,7 @@ cudaError_t launch_selected_attention(SelectedAttention op, cudaStream_t stream,
 }
 
 } // namespace blackwell::qwen4
+
+#ifdef BLACKWELL_QSA_RESEARCH
+#include "../../research/qsa_prefill/connected_index.cuh"
+#endif

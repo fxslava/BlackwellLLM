@@ -32,6 +32,14 @@ set(SOURCES
 add_library(blackwell_kernels STATIC ${SOURCES})
 
 option(BLACKWELL_Q4_DRAFTS "Private synthetic Qwen4 operator experiments" OFF)
+option(BLACKWELL_QSA_RESEARCH "Private connected QSA experiments" OFF)
+if(BLACKWELL_QSA_RESEARCH)
+    if(NOT BLACKWELL_Q4_DRAFTS)
+        message(FATAL_ERROR "BLACKWELL_QSA_RESEARCH requires BLACKWELL_Q4_DRAFTS")
+    endif()
+    set_source_files_properties(q4_indexer.cu q4_paged_attention.cu PROPERTIES
+        COMPILE_DEFINITIONS BLACKWELL_QSA_RESEARCH)
+endif()
 if(BLACKWELL_Q4_DRAFTS)
     target_compile_definitions(blackwell_kernels PRIVATE BLACKWELL_Q4_DRAFTS)
     target_sources(blackwell_kernels PRIVATE q4_gemm.cu q4_mix.cu q4_ple.cu q4_indexer.cu q4_portable.cu

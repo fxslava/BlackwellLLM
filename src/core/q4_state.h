@@ -19,8 +19,11 @@ class DecoderState {
     static constexpr size_t ple_size = 9 * 8192;
     static constexpr size_t mutable_size = history + 2 * ple_size;
 
-    static size_t plane(int capacity, bool paged = false) {
-        if (capacity < 4 || capacity > 4096) throw std::invalid_argument("Q4 context");
+    static size_t plane(int capacity, bool paged = false, bool research = false) {
+#ifndef BLACKWELL_QSA_RESEARCH
+        if (research) throw std::invalid_argument("QSA study disabled");
+#endif
+        if (capacity < 4 || capacity > (paged && research ? 65536 : 4096)) throw std::invalid_argument("Q4 context");
         return (paged ? 0 : size_t(capacity) * 1024) + size_t(capacity / 4) * 128;
     }
     static int full(int layer) {
@@ -29,6 +32,9 @@ class DecoderState {
     }
 
     int capacity_;
+#ifdef BLACKWELL_QSA_RESEARCH
+    QsaPath path_ = QsaPath::normal;
+#endif
     PrefixCursor cursor_;
     DeviceBuffer<float> appended_, live_, pending_;
     std::unique_ptr<QsaCache> cache_;
@@ -48,6 +54,22 @@ public:
         if (mode != KvMode::legacy) cache_ = std::make_unique<QsaCache>(capacity, mode);
         reset();
     }
+
+#ifdef BLACKWELL_QSA_RESEARCH
+    static size_t bytes(int capacity, bool paged, bool research) {
+        if (research && !paged) throw std::invalid_argument("QSA study requires GPU pages");
+        return (10 * plane(capacity,paged,research) + 2 * mutable_size) * sizeof(float);
+    }
+
+    DecoderState(int capacity, KvMode mode, QsaPath path)
+        : capacity_(capacity), path_(path), cursor_(size_t(capacity), 1),
+          appended_(10 * plane(capacity, mode != KvMode::legacy,qsa_research_path(path,mode))),
+          live_(mutable_size), pending_(mutable_size) {
+        if (mode != KvMode::legacy) cache_ = std::make_unique<QsaCache>(capacity,mode,path);
+        reset();
+    }
+    QsaPath path() const { return path_; }
+#endif
 
     void reset() {
         if (active_ || poisoned_) throw std::logic_error("Unavailable Q4 chunk");
@@ -78,7 +100,7 @@ public:
     }
     float* v(int layer) { return k(layer) + capacity_ * 512; }
     float* keys(int layer) {
-        if (cache_) return appended_.get() + full(layer)*plane(capacity_,true);
+        if (cache_) return appended_.get() + full(layer)*(appended_.count()/10);
         return v(layer) + capacity_ * 512;
     }
     float* tail(int layer) { return pending_.get() + tails + full(layer) * 384; }
