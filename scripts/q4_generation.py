@@ -125,6 +125,17 @@ def run_modes():
         raise SystemExit(f"Failed decoder runs: {failed}")
 
 
+def row_error(a, r, key):
+    delta = np.abs(a.astype("d") - r)
+    peak = float(np.max(np.abs(r)))
+    rel = float(np.linalg.norm(delta) / max(np.linalg.norm(r.astype("d")), 1e-300))
+    err = float(delta.max())
+    ok = rel < 1e-5 and err < 2e-5 * peak + 1e-6 if peak else err == 0
+    if not ok or (key == "router" and err > 2e-5) or (key == "scores" and err > 2e-6):
+        return rel, err
+    return None
+
+
 def read_trace(path, reference, n):
     first = {}
     with path.open("rb") as stream:
@@ -144,13 +155,10 @@ def read_trace(path, reference, n):
                         if not np.array_equal(a, r):
                             first.setdefault(key, [t, layer, a[:8].tolist(), r[:8].tolist()])
                         continue
-                    delta = np.abs(a.astype("d") - r)
-                    peak = float(np.max(np.abs(r)))
-                    rel = float(np.linalg.norm(delta) / max(np.linalg.norm(r.astype("d")), 1e-300))
-                    err = float(delta.max())
-                    ok = rel < 1e-5 and err < 2e-5 * peak + 1e-6 if peak else err == 0
-                    if not ok or (key == "router" and err > 2e-5) or (key == "scores" and err > 2e-6):
-                        first.setdefault("numeric", [t, layer, key, rel, err])
+                    error = row_error(a, r, key)
+                    if error:
+                        first.setdefault("numeric", [t, layer, key, *error])
+
 
         if stream.read(1):
             raise ValueError("Unexpected trailing trace")
