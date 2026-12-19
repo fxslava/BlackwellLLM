@@ -103,7 +103,8 @@ def main():
             gate, up, product, down = np.split(rows, (512, 1024, 1536))
             with redirect_stdout(None):
                 d, g, u = (np.array(v, "f") for v in expert_chain(x, blobs, ordered))
-            p = ordered.silu(g) * u
+            p = (g / (1 + np.exp(-g))) * u
+            require(np.array_equal(product, p), f"SwiGLU {eid}")
             require(np.array_equal(gate, g) and np.array_equal(up, u), f"Gate/up {eid}")
             scale = np.frombuffer(blobs["scalars"], "<f4")[0]
             a = quantize(product.reshape(-1, 16), scale)

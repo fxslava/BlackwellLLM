@@ -88,13 +88,15 @@ def expert_chain(x, blobs, math=None):
 
     def project(p, v):
         _, _, restored = quantize(v.reshape(-1, 16), g[p])
-        if math:
+        # Widen gate/up before rounding once for SwiGLU. Only down still
+        # uses the ordered FP32 pair tree in the mixed-precision replay.
+        if math and p == 0:
             return math.dot(restored.reshape(1, -1), weights[p], pair=True)[0]
         return (weights[p].astype("d") @ restored.ravel().astype("d")).astype("f")
 
     gate = project(1, x)
     up = project(2, x)
-    product = (math.silu(gate) if math else gate / (1 + np.exp(-gate))) * up
+    product = (gate / (1 + np.exp(-gate))) * up
     return [project(0, product).tolist(), gate.tolist(), up.tolist()]
 
 

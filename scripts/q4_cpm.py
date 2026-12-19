@@ -96,7 +96,14 @@ def union_ns(intervals):
 Submission = namedtuple("Submission", "issue returned begin end name size")
 
 
-def hybrid_layers(db, owner, layers, sections, submissions, counts, durations, intervals):
+def expert_projections(work, experts, legacy):
+    # Archived FP32 captures use three gemm kernels. Current ordered
+    # captures widen only gate and up. Reject partial or mixed traces.
+    expected = (3*experts, 0) if legacy else (experts, 2*experts)
+    return (work["gemm"], work["gemm64"]) == expected
+
+
+def hybrid_layers(db, owner, layers, sections, submissions, counts, durations, intervals, legacy):
     # NVTX point marks may have a NULL end. Pair each to the *host* FFN range.
     marks = db.execute(
         "SELECT start,text FROM NVTX_EVENTS WHERE start>=? AND start<? "
@@ -115,7 +122,7 @@ def hybrid_layers(db, owner, layers, sections, submissions, counts, durations, i
         rows = submissions[label]
         ffn = [r for r in rows if first <= r.issue < last]
         work = Counter(r.name for r in ffn)
-        if work["gemm"] != 3*(8-cpu) or work["scatter_kernel"] != 8 or work["finish_kernel"] != 1:
+        if not expert_projections(work, 8-cpu, legacy) or work["scatter_kernel"] != 8 or work["finish_kernel"] != 1:
             raise ValueError(f"Incomplete hybrid expert or join kernels in {label}: {work}")
         copies = Counter((r.name, r.size) for r in ffn if r.name in ("H2D", "D2H"))
         expected = Counter([("D2H", 64), ("H2D", 32)])
@@ -158,7 +165,7 @@ def hybrid_layers(db, owner, layers, sections, submissions, counts, durations, i
             print("layer_us", key, "n", len(sample), "p50", round(median(sample),3), "p95", round(p95,3))
 
 
-def decoder(db, start, end, owner, hybrid=False):
+def decoder(db, start, end, owner, hybrid=False, legacy=False):
     # Assign asynchronous work to the range containing the host submission.
     # Host ranges can end before their GPU work, so report both separately.
     layers, sections = [], []
@@ -263,14 +270,16 @@ def decoder(db, start, end, owner, hybrid=False):
                 intervals[name].append((x, y))
             for n in ["all", *ranges]:
                 durations[n][kind] += y - x
-                if size or name in ("gemm", "half_gemv_warp_kernel", "quantize"):
+                if size or name in ("gemm", "gemm64", "half_gemv_warp_kernel", "quantize"):
                     durations[n][name] += y - x
             if size:
                 counts[name + "_bytes"] += size
                 counts[name + "_copies"] += 1
             if kind == "KERNEL":
                 counts["kernels"] += 1
-                counts["expert_gemm"] += name == "gemm"
+                if name in ("gemm", "gemm64"):
+                    counts[name] += 1
+                    counts["expert_gemm"] += 1
         if sync:
             if api == "cudaDeviceSynchronize":
                 joined = max(streams.values(), key=lambda s: s[0], default=initial)
@@ -293,7 +302,7 @@ def decoder(db, start, end, owner, hybrid=False):
     if sum(critical.values()) != end - start:
         raise ValueError("Invalid critical path")
     if hybrid:
-        hybrid_layers(db, owner, layers, sections, submissions, counts, durations, intervals)
+        hybrid_layers(db, owner, layers, sections, submissions, counts, durations, intervals, legacy)
     active = {k: union_ns(v) for k, v in intervals.items()}
     def overlap(a, b):
         return active.get(a, 0) + active.get(b, 0) - union_ns(intervals[a] + intervals[b])
@@ -321,7 +330,7 @@ def decoder(db, start, end, owner, hybrid=False):
     return counts
 
 
-def decoder_runs(db, samples=None, hybrid=False):
+def decoder_runs(db, samples=None, hybrid=False, legacy=False):
     print("Union times overlap across categories. Only critical path terms are additive.",
           "Submission buckets include nested ranges. CUPTI stream and event edges, observed scheduling gaps.")
     for mode in ("q4-prefill", "q4-decode"):
@@ -331,8 +340,8 @@ def decoder_runs(db, samples=None, hybrid=False):
             raise ValueError(f"Unexpected {mode} samples: {len(runs)}")
         for i, row in enumerate(runs):
             print(mode, "sample", i, "first" if not i else "repeat")
-            counts = decoder(db, *row, hybrid=hybrid)
-            if counts["expert_gemm"] != (40 * 8 - counts["cpu_experts"]) * 3 or counts["ple_H2D_copies"] != 1:
+            counts = decoder(db, *row, hybrid=hybrid, legacy=legacy)
+            if not expert_projections(counts, 40 * 8 - counts["cpu_experts"], legacy) or counts["ple_H2D_copies"] != 1:
                 raise ValueError("Incomplete expert or PLE trace")
 
 
@@ -343,7 +352,10 @@ def main():
     parser.add_argument("--decoder", action="store_true", help="Single-token prefill and decode NVTX ranges")
     parser.add_argument("--hybrid", action="store_true", help="Validate per-layer cpu=N marks and hybrid transfers")
     parser.add_argument("--samples", type=int, help="Require this many decoder samples per mode")
+    parser.add_argument("--legacy-fp32", action="store_true", help="Archived decoder traces with FP32 gate/up")
     args = parser.parse_args()
+    if args.legacy_fp32 and not args.decoder:
+        parser.error("--legacy-fp32 requires --decoder")
     if args.hybrid and not args.decoder:
         parser.error("--hybrid needs --decoder")
     if args.samples is not None and (not args.decoder or args.samples < 1):
@@ -352,7 +364,7 @@ def main():
         if args.chain:
             parser.error("--chain and --decoder are mutually exclusive")
         with sqlite3.connect(Path(args.trace).resolve().as_uri() + "?mode=ro", uri=True) as db:
-            decoder_runs(db, args.samples, args.hybrid)
+            decoder_runs(db, args.samples, args.hybrid, args.legacy_fp32)
         return
     with sqlite3.connect(args.trace) as db:
         for mode in (("chain-cold", "chain-hot", "reuse-cold", "reuse-hot")
