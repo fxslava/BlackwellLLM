@@ -216,9 +216,17 @@ struct LayerStream {
     int device = 0;
     size_t requested = empty_key, pending = empty_key, ready = empty_key;
     struct Upload { size_t bytes; uint64_t ns; bool cancelled; };
-    std::future<Upload> worker;
+    std::shared_future<Upload> worker, queued;
     std::vector<uint8_t> used;
     explicit LayerStream(size_t count) : used(count) { CUDA_CHECK_THROW(cudaGetDevice(&device)); }
+
+    void drain() {
+        if (worker.valid()) worker.wait();
+        if (queued.valid()) queued.wait();
+        worker = std::shared_future<Upload>{};
+        queued = std::shared_future<Upload>{};
+        pending = empty_key;
+    }
 
     void join(CacheStats& counters, bool discard) {
         if (!worker.valid()) return;
@@ -228,6 +236,8 @@ struct LayerStream {
         counters.stream_upload_ns += result.ns;
         counters.upload_bytes += result.bytes;
         counters.stream_bytes += result.bytes;
+        worker = std::move(queued);
+        pending = worker.valid() ? pending+1 : empty_key;
         if (result.cancelled && !discard)
             throw OperationCancelled("MoE: cancelled layer upload");
     }
@@ -340,7 +350,7 @@ struct ExpertCache::Impl {
     ~Impl() {
         // Also safe after a failed enqueue or cancellation before release().
         if (pipeline) {
-            if (pipeline->worker.valid()) pipeline->worker.wait();
+            pipeline->drain();
             for (auto& event : pipeline->last_use) cudaEventSynchronize(event.value);
         }
         if (migration) {
@@ -380,7 +390,13 @@ struct ExpertCache::Impl {
     void issue_layer(size_t layer, std::stop_token stop) {
         QSA_RANGE("QSA.issue_upload");
         auto& p = *pipeline;
-        p.worker = std::async(std::launch::async,[this,layer,stop] {
+        if (p.queued.valid() || (p.worker.valid() && p.pending+1 != layer))
+            throw std::logic_error("MoE: invalid layer lookahead");
+        auto task = std::async(std::launch::async,[this,layer,stop,prior=p.worker] {
+            // This dependency covers both pinned halves and the transfer
+            // stream. A failed or cancelled producer cannot release a writer.
+            if (prior.valid() && prior.get().cancelled)
+                return LayerStream::Upload{0,0,true};
             QSA_RANGE("QSA.upload_worker");
             const auto start = LayerStream::Clock::now();
             auto& stream = *pipeline;
@@ -402,8 +418,12 @@ struct ExpertCache::Impl {
             }
             CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
             return LayerStream::Upload{uploaded,LayerStream::elapsed(start),uploaded != count*stride};
-        });
-        p.pending = layer;
+        }).share();
+        if (p.worker.valid()) p.queued = std::move(task);
+        else {
+            p.worker = std::move(task);
+            p.pending = layer;
+        }
     }
 
     void join_layer(bool discard) {
@@ -412,7 +432,7 @@ struct ExpertCache::Impl {
         } catch (...) {
             // A worker can throw after submitting a partial upload. Do not
             // reuse either staging half until that work has drained.
-            pipeline->pending = empty_key;
+            pipeline->drain();
             faulted = true;
             CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
             throw;
@@ -425,15 +445,14 @@ struct ExpertCache::Impl {
         if (p.ready == layer) return;
         if (p.pending != layer || !p.worker.valid()) throw std::logic_error("MoE: missing layer upload");
         { QSA_RANGE("QSA.wait_upload"); join_layer(false); }
-        p.pending = empty_key;
         p.ready = layer;
         std::fill(p.used.begin(),p.used.end(),0);
-        if (layer+1 < host.size()/count) issue_layer(layer+1,stop);
+        if (!p.worker.valid() && layer+1 < host.size()/count) issue_layer(layer+1,stop);
     }
 
     void reset_pipeline() {
         auto& p = *pipeline;
-        join_layer(true);
+        while (p.worker.valid()) join_layer(true);
         p.requested = p.pending = p.ready = empty_key;
     }
 
@@ -741,13 +760,11 @@ void ExpertCache::prepare_layer(size_t layer, std::stop_token stop) {
     if (p.requested == layer) return;
     if (p.pending == empty_key) c.issue_layer(layer,stop);
     else if (p.pending != layer) throw std::logic_error("MoE: nonsequential stream");
+    // At this boundary all prior consumers have recorded their last-use
+    // events. Queueing early lets the next upload start even during GDN.
+    if (c.migration->config.eager && layer+1 < c.host.size()/c.count)
+        c.issue_layer(layer+1,stop);
     p.requested = layer;
-    // When this layer is already staged, its predecessor has issued all
-    // consumers, so we can start filling the other bank immediately. If
-    // still busy, defer the join until a real router demand needs the data.
-    if (c.migration->config.eager && p.worker.valid() &&
-        p.worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-        c.ensure_layer(layer,stop);
 }
 
 void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
