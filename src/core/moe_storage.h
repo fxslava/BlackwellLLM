@@ -154,9 +154,11 @@ public:
     // Pointers cannot escape it. A batch joins DMA once before publishing
     // ownership. The caller still owns completion of its compute stream.
     // Multirow batches carry a nonempty bitmask of actual rows for each ID.
+    struct RowUse { unsigned count, last; }; // zero-based last token within generation
     void migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                  const std::function<void(size_t, const uint8_t*)>& consume,
-                 std::stop_token stop = {}, std::span<const uint8_t> row_masks = {});
+                 std::stop_token stop = {}, std::span<const uint8_t> row_masks = {},
+                 std::span<const RowUse> usage = {});
     static constexpr size_t aligned_stride(size_t bytes) {
         if (!bytes || bytes > kBudgetBytes / 2)
             throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");

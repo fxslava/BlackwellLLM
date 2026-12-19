@@ -592,7 +592,12 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
 ExpertCache::~ExpertCache() = default;
 
 uint64_t ExpertCache::begin_token(uint64_t sequence, size_t rows) {
-    if (!rows || rows > kBatch) throw std::invalid_argument("MoE: invalid migration rows");
+#ifdef BLACKWELL_QSA_RESEARCH
+    constexpr size_t limit = 1024;
+#else
+    constexpr size_t limit = kBatch;
+#endif
+    if (!rows || rows > limit) throw std::invalid_argument("MoE: invalid migration rows");
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active)
         throw std::logic_error("MoE: unavailable migration scheduler");
@@ -605,7 +610,8 @@ uint64_t ExpertCache::begin_token(uint64_t sequence, size_t rows) {
 
 void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                           const std::function<void(size_t, const uint8_t*)>& consume,
-                          std::stop_token stop, std::span<const uint8_t> row_masks) {
+                          std::stop_token stop, std::span<const uint8_t> row_masks,
+                          std::span<const RowUse> usage) {
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active || !c.migration->generation)
         throw std::logic_error("MoE: begin a token before migration");
@@ -616,7 +622,13 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     if (!(flags & cudaStreamNonBlocking)) throw std::invalid_argument("MoE: blocking expert stream");
     auto& m = *c.migration;
     static_assert(kBatch == 8);
-    if (!row_masks.empty() || m.rows > 1) {
+    if (!usage.empty()) {
+        if (usage.size()!=ids.size() || !row_masks.empty()) throw std::invalid_argument("MoE: usage extent");
+        for (auto u : usage)
+            if (!u.count || u.last>=m.rows || u.count>u.last+1)
+                throw std::invalid_argument("MoE: invalid demand");
+    } else if (m.rows>kBatch) throw std::invalid_argument("MoE: missing wide demand");
+    else if (!row_masks.empty() || m.rows > 1) {
         if (row_masks.size() != ids.size()) throw std::invalid_argument("MoE: missing row masks");
         for (auto mask : row_masks)
             if (!mask || (mask >> m.rows)) throw std::invalid_argument("MoE: invalid row mask");
@@ -675,7 +687,11 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,compute));
             if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
             m.keys[move.slot] = move.key;
-            if (row_masks.empty()) m.policy.touch(move.key);
+            if (!usage.empty()) {
+                auto u = usage[r];
+                m.policy.touch(move.key, unsigned(m.rows-1-u.last), u.count);
+                saved += u.count-1;
+            } else if (row_masks.empty()) m.policy.touch(move.key);
             else {
                 const unsigned mask = row_masks[r];
                 const auto demands = static_cast<unsigned>(std::popcount(mask));

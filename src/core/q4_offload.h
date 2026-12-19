@@ -180,6 +180,15 @@ public:
         cache_.migrate(layer,ids,stream(),consume,stop,masks);
     }
 
+#ifdef BLACKWELL_QSA_RESEARCH
+    template<class Consume>
+    void dispatch_wide(size_t layer, std::span<const int> ids, std::span<const Cache::RowUse> usage,
+                       Consume&& consume, std::stop_token stop) {
+        if (!batch_ || hybrid()) throw std::logic_error("Wide experts require GPU execution");
+        fence_inputs();
+        cache_.migrate(layer,ids,stream(),consume,stop,{},usage);
+    }
+#endif
 private:
     void fence_inputs() {
         CUDA_CHECK_THROW(cudaEventRecord(batch_->inputs,nullptr));
