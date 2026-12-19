@@ -234,20 +234,18 @@ The `batched_prefill` diagnostic reports the resolved selection. `device_workspa
 
 ## Effective configuration example
 
-This historical `--inspect` result predates the additional workspace diagnostics and was captured in the local draft build.
-Line breaks are added for readability. Free memory and unpinned capacity
-can vary between processes. The schedule and KV lists describe the build's
-choices, each subject to the constraints above.
+Default `--inspect` on the draft CLI at Engine `1bc892e`. Free memory and unpinned capacity can vary between processes. The schedule and KV lists describe the build's choices, each subject to the constraints above.
 
 ```text
 model=F:/AI/models/Qwen4-35B-A3B-NVFP4 architecture=qwen4_moe context_limit=384
-full_layers=10 recurrent_layers=30 single_session=1 streaming=1
-context=384 max_new_tokens=64 temperature=0 top_p=1 tuning=auto preference=balanced
+full_layers=10 recurrent_layers=30 single_session=1 streaming=1 context=384
+max_new_tokens=64 temperature=0 top_p=1 tuning=auto preference=balanced
 available_kv=gpu,ram,gpu_int8,ram_int8,legacy available_schedules=first,gpu,dynamic
-top_k=20 seed=0 experimental=1 arithmetic=bf16 schedule=first
-teams=4 threads=1 slots=1024 protection=1 chunk=64 kv=gpu ple=hybrid ple_bytes=67108864
-ram_bytes=20463765180/36122783744 vram_bytes=8686696836/9663676416
-pinned_bytes=28762852/100663296
+top_k=20 seed=0 experimental=1 arithmetic=bf16 schedule=first teams=4 threads=1
+slots=1024 batched_prefill=0 host_workspace=2300704 device_workspace=8519680
+host_allowance=2248146944 device_allowance=1073741824 protection=1 chunk=64 kv=gpu
+ple=hybrid ple_bytes=67108864 ram_bytes=20466311612/36835082240
+vram_bytes=8686559876/9663676416 pinned_bytes=28762852/100663296
 ```
 
 ## Diagnosing failures

@@ -177,3 +177,7 @@ effort off. It emits protocol IDs separately from literal UTF-8 tokenization.
 It returns raw token bytes, not a public text stream. Tools, media, other
 reasoning levels, beam search, rewind and public request options are outside
 this verified subset. No public factory, ABI or application flag changes.
+
+## Development option for grouped GPU demands
+
+The [Wave 2 candidate](handoffs/develop-wave2.md) keeps the one-row rules above for hybrid scheduling. The explicit layer-major path is confined to the GPU expert schedule. Each tile advances one generation per row. Per-layer masks track the validated rows selecting a given expert. The highest selected bit determines last-use age and the number of set bits determines frequency. Physical demand counts can therefore fall while logical demand stays constant. Only full per-row distributions are normalized. The ordered scatter uses each row's original rank. No predictor participates.

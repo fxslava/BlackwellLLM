@@ -391,3 +391,7 @@ fields concurrently with a writer requires a new synchronization contract.
 The existing Qwen3.5 manager retains its native layout. Demand migration,
 separate QSA indexing and explicit prefill/decode phase remain mandatory.
 No experimental prefetch or alternate public model path was introduced.
+
+## A9. Layer-major development option
+
+The [Wave 2 candidate](handoffs/develop-wave2.md) adds explicit GPU batched prefill on develop. A tile has 2–8 rows in this mode, with single-row tails. The scalar and grouped paths both enter one state transaction per tile. The QSA backend still visits each absolute position in order. Only consecutive original reads on the same layer and stream can reuse the staged sealed prefix. Another layer, a packed description, cancellation or tile retirement invalidates this reuse. Admission includes descriptors, status, retained versions and staging. Check completion before status consumption. No change to layout, probability rounding, decode eligibility, causal selection, or the 384-position session cap.
