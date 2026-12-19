@@ -39,32 +39,33 @@ def sigmoid(x):
         return 1 / (1 + np.exp(-x))
 
 
+def hc_reference(file, origin, header, prefix, x, *, collapse=False):
+    offsets = {}
+
+    def weight(name, shape):
+        key = prefix + name + ".weight"
+        offsets[name] = origin + header[key]["data_offsets"][0]
+        return tensor(file, origin, header, key, shape)
+
+    z = norm(x, weight("hc_norm", [8192]).reshape(4, 2048)).reshape(len(x), 8192)
+    d = z @ weight("input_mix_weight_down", [256, 8192]).T / 4
+    low = d * sigmoid(d)
+    high = low @ weight("input_mix_weight_up", [8192, 256]).T
+    mixed = (sigmoid(high) * z).reshape(x.shape).mean(axis=1)
+    plan = dict(weights=file.name, offsets=offsets, x=x, z=z, low=low, high=high, mixed=mixed)
+    if not collapse:
+        inject = 2 * sigmoid(z @ weight("block_inject_weight", [4, 8192]).T / 4)
+        plan["inject"] = inject
+    return plan
+
+
 def hyper(file, origin, header, rng):
     # Qwen4MoeTextGatedResidual and the decoder's post-block injection.
     x = rng.uniform(-1, 1, (2, 4, 2048)).astype("f")
     block = rng.uniform(-1, 1, (2, 2048)).astype("f")
-    def compute(file, origin, header, prefix, collapse=False):
-        offsets = {}
-
-        def weight(name, shape):
-            key = prefix + name + ".weight"
-            offsets[name] = origin + header[key]["data_offsets"][0]
-            return tensor(file, origin, header, key, shape)
-
-        z = norm(x, weight("hc_norm", [8192]).reshape(4, 2048)).reshape(2, 8192)
-        d = z @ weight("input_mix_weight_down", [256, 8192]).T / 4
-        low = d * sigmoid(d)
-        high = low @ weight("input_mix_weight_up", [8192, 256]).T
-        mixed = (sigmoid(high) * z).reshape(x.shape).mean(axis=1)
-        plan = dict(weights=file.name, offsets=offsets, x=x, z=z, low=low, high=high, mixed=mixed)
-        if not collapse:
-            inject = 2 * sigmoid(z @ weight("block_inject_weight", [4, 8192]).T / 4)
-            plan.update(block=block, inject=inject, joined=x + inject[:, :, None] * block[:, None, :])
-        print(prefix, "T=2 H=2048 S=4", offsets, flush=True)
-        return plan
-
     for branch in ("attn", "mlp"):
-        yield compute(file, origin, header, L0 + branch + "_hyper_connection.")
+        plan = hc_reference(file, origin, header, L0 + branch + "_hyper_connection.", x)
+        yield dict(plan, block=block, joined=x + plan["inject"][:, :, None] * block[:, None, :])
     state, root = manifest()
     name = "model-00004-of-00004.safetensors"
     pin = PINS["files"][name]
@@ -76,7 +77,7 @@ def hyper(file, origin, header, rng):
         raw = f.read(pin["read"])
         require(digest(raw) == pin["sha256"], "Unexpected final shard header")
         start, h = validate_header(name, raw, pin["bytes"], index)
-        yield compute(f, start, h, "model.language_model.hyper_connection_mixer.", collapse=True)
+        yield hc_reference(f, start, h, "model.language_model.hyper_connection_mixer.", x, collapse=True)
 
 
 def activation(file, origin, header, rng):
@@ -103,6 +104,12 @@ def ngram(file, origin, header, rng):
     tokenizer = Tokenizer.from_str(verified(root/name, meta["bytes"], meta["sha256"]).decode())
     eos = 248044
     ids = tokenizer.encode("Qwen4, привет!\n你好").ids + [eos] + tokenizer.encode("after EOS").ids
+    x = rng.uniform(-1, 1, (len(ids), 4, 2048)).astype("f")
+    yield ple_reference(file, origin, header, ids, x)
+
+
+def ple_reference(file, origin, header, ids, x):
+    eos = 248044
     prefix = "model.language_model.layers.1.ple.ple_embedding."
 
     def parameters(key, size):
@@ -141,7 +148,6 @@ def ngram(file, origin, header, rng):
         return norm(x.reshape(-1, 4, 2048), weight(name, [8192]).reshape(4, 2048))
 
     emb = emb.reshape(-1, 2048)
-    x = rng.uniform(-1, 1, (len(ids), 4, 2048)).astype("f")
     key = normalize(emb @ weight("key_proj", [8192, 2048]).T, "norm_key")
     value = emb @ weight("value_proj", [2048, 2048]).T
     query = normalize(x, "norm_query")
@@ -153,7 +159,7 @@ def ngram(file, origin, header, rng):
     taps = weight("conv1d", [8192, 1, 4]).reshape(4, 2048, 4)
     conv = sum(padded[i:i+len(ids)] * taps[..., i//3] for i in range(0, 10, 3))
     y = x + (gated + conv * sigmoid(conv))
-    yield dict(plan, ids=ids, mult=mult.tolist(), sizes=sizes.tolist(), head_offsets=offsets.tolist(),
+    return dict(plan, ids=ids, mult=mult.tolist(), sizes=sizes.tolist(), head_offsets=offsets.tolist(),
                hashes=hashes, embedding=emb, weights=file.name, offsets=weight_offsets,
                x=x, key=key, value=value, query=query, gated=gated, normalized=normalized,
                y=y, next_history=padded[-9:])
@@ -165,6 +171,17 @@ def rotate(x, positions):
     a, b = x[..., :32], x[..., 32:64]
     c, s = np.cos(angles), np.sin(angles)
     return np.concatenate([a*c - b*s, b*c + a*s, x[..., 64:]], axis=-1)
+
+
+def select_groups(q, keys, end):
+    scores = np.maximum(q[end-1] @ keys.T, 0).sum(axis=0) / np.float32(np.sqrt(128))
+    groups = np.argsort(-scores, kind="stable")[:512]
+    indices = np.full(2051, -1, dtype=np.int32)
+    indices[:4*len(groups)] = (4*groups[:, None] + np.arange(4)).ravel()
+    indices[2048:2048+end%4] = np.arange(4*(end//4), end)
+    valid = indices[indices >= 0]
+    require(len(np.unique(valid)) == min(end//4, 512)*4 + end%4 and (valid < end).all(), "Causality")
+    return indices
 
 
 def indexer(file, origin, header, rng):
@@ -183,16 +200,6 @@ def indexer(file, origin, header, rng):
         means = keys.reshape(-1, 4, 128).mean(axis=1)
         return rotate(norm(means, kw)[:, None], np.arange(start, start + len(keys), 4))[:, 0]
 
-    def select(keys, end):
-        scores = np.maximum(q[end-1] @ keys.T, 0).sum(axis=0) / np.float32(np.sqrt(128))
-        groups = np.argsort(-scores, kind="stable")[:512]
-        indices = np.full(2051, -1, dtype=np.int32)
-        indices[:4*len(groups)] = (4*groups[:, None] + np.arange(4)).ravel()
-        indices[2048:2048+end%4] = np.arange(4*(end//4), end)
-        valid = indices[indices >= 0]
-        require(len(np.unique(valid)) == min(end//4, 512)*4 + end%4 and (valid < end).all(), "Causality")
-        return indices
-
     # Compare cached ragged chunks (tail carried over) against fresh prefixes.
     cached, tail = raw[:0], raw[:0]
     start = 0
@@ -206,8 +213,8 @@ def indexer(file, origin, header, rng):
         fresh = compress(raw[:end//4*4], 0)
         np.testing.assert_array_equal(tail, raw[end//4*4:end])
         np.testing.assert_array_equal(cached, fresh)
-        np.testing.assert_array_equal(select(cached, end), select(fresh, end))
-        expected.append(select(fresh, end))
+        np.testing.assert_array_equal(select_groups(q, cached, end), select_groups(q, fresh, end))
+        expected.append(select_groups(q, fresh, end))
         start = end
     print(prefix, "T=2055 H=2048 FP32 ragged vs fresh exact keys, tails, selections at lengths", probes)
 

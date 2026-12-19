@@ -211,27 +211,32 @@ def complete():
     return root, *audit(root)
 
 
+def read_expert(root, index, headers, layer, expert):
+    records = []
+    planes = {"packed": bytearray(), "scales": bytearray(), "scalars": bytearray()}
+    for proj in ("down", "gate", "up"):
+        prefix = f"model.language_model.layers.{layer}.mlp.experts.{expert}.{proj}_proj."
+        name = index[prefix + "weight"]
+        origin, h = headers[name]
+        offsets = []
+        with (root / name).open("rb") as f:
+            for field, plane in (("weight", "packed"), ("weight_scale", "scales"),
+                                 ("input_scale", "scalars"), ("weight_scale_2", "scalars")):
+                key = prefix + field
+                require(index[key] == name, f"Split inside projection: {key}")
+                lo, hi = h[key]["data_offsets"]
+                offsets.append(origin + lo)
+                planes[plane].extend(read_at(f, origin + lo, hi - lo))
+        records.append(dict(path=str(root / name), offsets=offsets))
+    return records, planes
+
+
 def cross_shard(samples):
     root, index, headers = complete()
     x = np.random.default_rng(411).uniform(-1, 1, 8192).astype("<f4")
     cases = []
     for layer, expert in samples:
-        records = []
-        planes = {"packed": bytearray(), "scales": bytearray(), "scalars": bytearray()}
-        for proj in ("down", "gate", "up"):
-            prefix = f"model.language_model.layers.{layer}.mlp.experts.{expert}.{proj}_proj."
-            name = index[prefix + "weight"]
-            origin, h = headers[name]
-            offsets = []
-            with (root / name).open("rb") as f:
-                for field, plane in (("weight", "packed"), ("weight_scale", "scales"),
-                                     ("input_scale", "scalars"), ("weight_scale_2", "scalars")):
-                    key = prefix + field
-                    require(index[key] == name, f"Split inside projection: {key}")
-                    lo, hi = h[key]["data_offsets"]
-                    offsets.append(origin + lo)
-                    planes[plane].extend(read_at(f, origin + lo, hi - lo))
-            records.append(dict(path=str(root / name), offsets=offsets))
+        records, planes = read_expert(root, index, headers, layer, expert)
         print("Expert", layer, expert, [Path(r["path"]).name for r in records])
         cases.append(dict(layer=layer, expert=expert, records=records, matmul=dots(x, planes)))
     return dict(x=x.tolist(), cases=cases)

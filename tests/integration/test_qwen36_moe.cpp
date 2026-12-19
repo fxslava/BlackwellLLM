@@ -414,6 +414,13 @@ INSTANTIATE_TEST_SUITE_P(Export, Q4RealWeights, ::testing::Values(0, 1, 2),
 #include <map>
 #include <optional>
 #include <nvtx3/nvToolsExt.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 #include "q4_ngram.h"
 #include "q4_offload.h"
 #include "q4_record.h"
@@ -898,6 +905,86 @@ TEST(Q4Stage, Hyper) {
 }
 
 
+// The CPU reference has already read these rows. "First" measures an empty
+// private cache, with no claim of flushing Windows' file cache. Count logical
+// payload and process I/O separately; neither measures physical SSD sectors.
+void check_residency(std::span<const NgramPart> parts,
+                     std::span<const std::array<uint64_t,16>> hashes,
+                     const std::vector<uint8_t>& expected) {
+#ifdef _WIN32
+    using Clock = std::chrono::steady_clock;
+    auto us_since = [](Clock::time_point t) {
+        return std::chrono::duration<double,std::micro>(Clock::now()-t).count();
+    };
+    auto quantile = [](std::vector<double> samples, double q) {
+        std::sort(samples.begin(),samples.end());
+        return samples[size_t(std::ceil(samples.size()*q))-1];
+    };
+    constexpr uint64_t table_bytes = 128ull*1250028*128;
+    constexpr uint64_t reserve = 8ull << 30;
+    NgramReader reader;
+    std::vector<uint8_t> got(expected.size());
+    for (auto mode : {NgramMode::Ssd,NgramMode::Hybrid,NgramMode::Ram}) {
+        const char* name = mode==NgramMode::Ram ? "ram" : mode==NgramMode::Hybrid ? "hybrid" : "ssd";
+        const auto budget = mode==NgramMode::Ram ? table_bytes : mode==NgramMode::Hybrid ? 64ull<<20 : 0ull;
+        MEMORYSTATUSEX available{};
+        available.dwLength = sizeof(available);
+        ASSERT_TRUE(GlobalMemoryStatusEx(&available));
+        ASSERT_GE(available.ullAvailPhys,budget+reserve);
+        ASSERT_GE(available.ullAvailPageFile,budget+reserve);
+        IO_COUNTERS before{},after{};
+        ASSERT_TRUE(GetProcessIoCounters(GetCurrentProcess(),&before));
+        const auto start = Clock::now();
+        reader.configure(parts,mode,budget);
+        const double setup = us_since(start);
+        std::vector<double> first,warm,tile;
+        for (int pass=0; pass<10; ++pass) {
+            for (size_t t=0; t<hashes.size(); ++t) {
+                const auto begin = Clock::now();
+                reader.batch(hashes.subspan(t,1),std::span(got).subspan(t*2048,2048));
+                (pass ? warm : first).push_back(us_since(begin));
+            }
+            ASSERT_EQ(got,expected);
+        }
+        for (int i=0; i<10; ++i) {
+            const auto begin = Clock::now();
+            reader.batch(hashes,got);
+            tile.push_back(us_since(begin));
+            ASSERT_EQ(got,expected);
+        }
+        ASSERT_TRUE(GetProcessIoCounters(GetCurrentProcess(),&after));
+        PROCESS_MEMORY_COUNTERS memory{};
+        ASSERT_TRUE(K32GetProcessMemoryInfo(GetCurrentProcess(),&memory,sizeof(memory)));
+        const auto s = reader.stats();
+        ASSERT_LE(s.resident_bytes,budget);
+        ASSERT_EQ(s.hits+s.misses+s.duplicates,20*hashes.size()*16);
+        ASSERT_EQ(s.source_bytes,mode==NgramMode::Ram ? table_bytes : s.misses*128);
+        if (mode!=NgramMode::Ssd) ASSERT_GT(s.hits,0u);
+        std::cout << "PLE mode=" << name << " tokens=" << hashes.size()
+                  << " init_us=" << setup << " first_us_p50/p95=" << quantile(first,.5) << "/" << quantile(first,.95)
+                  << " warm_us_p50/p95=" << quantile(warm,.5) << "/" << quantile(warm,.95)
+                  << " tile_us_p50/p95=" << quantile(tile,.5) << "/" << quantile(tile,.95)
+                  << " storage_bytes=" << s.resident_bytes << " logical_bytes=" << s.source_bytes
+                  << " process_read_bytes=" << after.ReadTransferCount-before.ReadTransferCount
+                  << " peak_working_set=" << memory.PeakWorkingSetSize << " hits=" << s.hits
+                  << " misses=" << s.misses << " hit_rate=" << double(s.hits)/(s.hits+s.misses)
+                  << " evictions=" << s.evictions << " duplicates=" << s.duplicates << "\n";
+    }
+    reader.configure(parts,NgramMode::Hybrid,136);
+    std::stop_source stop;
+    stop.request_stop();
+    std::fill(got.begin(),got.end(),42);
+    ASSERT_THROW(reader.batch(hashes,got,stop.get_token()),std::runtime_error);
+    ASSERT_EQ(got,std::vector<uint8_t>(got.size(),42));
+    reader.batch(hashes,got);
+    ASSERT_EQ(got,expected);
+    ASSERT_GT(reader.stats().evictions,0u);
+    std::cout << "PLE forced evictions=" << reader.stats().evictions << "\n";
+#else
+    FAIL() << "The extended residency preflight requires Windows memory counters";
+#endif
+}
+
 TEST(Q4Stage, Ngram) {
     const auto plan = env_or("BLACKWELL_Q4_STAGE", "");
     if (plan.empty()) GTEST_SKIP() << "Use q4_semantics.py";
@@ -917,11 +1004,16 @@ TEST(Q4Stage, Ngram) {
     NgramReader reader;
     NgramHistory previous;
     std::vector<uint8_t> bytes(T*H);
+    std::vector<std::array<uint64_t,16>> hashes;
     for (size_t t = 0; t < T; ++t) {
         const auto rows = hash.rows(tokens[t], previous);
         ASSERT_EQ(rows, (data.at("hashes").at(t).get<std::array<uint64_t,16>>())) << t;
+        hashes.push_back(rows);
         reader.gather(parts, rows, std::span<uint8_t>(bytes).subspan(t*H,H));
         previous.append(std::span<const uint32_t>(tokens).subspan(t,1));
+    }
+    if (env_or("BLACKWELL_Q4_RESIDENCY","")=="1") {
+        ASSERT_NO_FATAL_FAILURE(check_residency(parts,hashes,bytes));
     }
     CudaVector<uint8_t> rows(T*H);
     CudaVector<float> x(T*D), history(9*D), next(9*D), embedding(T*H), key(T*D), value(T*H),
@@ -1087,4 +1179,8 @@ TEST(Q4Stage, Indexer) {
 }
 
 } // namespace
+#endif
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "q4_decoder_stage.h"
 #endif
