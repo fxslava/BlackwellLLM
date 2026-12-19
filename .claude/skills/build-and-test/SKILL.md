@@ -149,3 +149,15 @@ the injection unnecessary (verify: bare `cmake --build --preset x64-debug` from 
 shell), delete `build_target.bat` and the wrapper mentions here and in CLAUDE.md's
 Quickstart.
 </migration_context>
+
+## CPU-only and mixed expert measurements
+
+For the isolated Q4 worktree, use the core-release preset with a separate
+out/build/q4-verify binary directory, BLACKWELL_Q4_DRAFTS=ON and the
+explicit Golden directory. The private CPU translation units are added
+only to that opt-in build. Rebuild validation_tests and golden_tests after
+changes. A default core-Release tree must have drafts and legacy parity off
+and an empty Golden directory. Run the existing integration label serially.
+See [CPU measurements](../../../docs/cpu_expert_results.md) for reproduction,
+host ISA, workload controls, and the difference between an early CPU finish
+and a reduction in elapsed time.

@@ -87,3 +87,28 @@ For b3c2ed8 add Q4CudaGemm.PortablePanelAndWideAccumulatorRounding
 through the existing wildcard. Expect 40 CPU, 29 CUDA, memcheck 19 and
 synccheck 16. The opt-in portable mode has a four-position bound. Keep
 the default hardware-order trace and independent NumPy replay distinct.
+
+## Private CPU expert experiments
+
+Use [the CPU contract](../../../docs/cpu_expert_contract.md) and
+[verification matrix](../../../docs/cpu_expert_verification.md). Reuse
+Q4CpuGemm and Q4CudaOffload, including shared synthetic records in
+tests/common/moe_fixture.h. Build the isolated draft and default trees
+separately. Verify the Release objects postdate the changed sources.
+Require correct dispatch for simulated missing features as well as native
+execution. Keep CPUID, XCR0, fallback and scalar code at baseline ISA.
+Use source-local precise FP32 and noinline SIMD entry points. Never enable
+AVX-512 for the whole application to make one helper compile.
+
+Exercise invalid or overlapping planes, signed-zero ties, unequal input
+scales, failed jobs, drain, concurrent readers, conflicting swaps and
+per-key completion counts after migration. Run host AddressSanitizer on
+the actual test hosts and changed objects. An ignored sanitizer flag is
+an unsupported check. Retain the pass count and diagnostic runtime proof.
+
+Only when explicitly authorized, use Golden for real weights. Follow
+[the CPU handoff](../../../docs/cpu_expert_results.md). Verify the CPU XML
+marker, independent product and down checks and original-score joins.
+Measure a matched GPU prefix for every split. Count jobs ready at the join
+and compare total branch time to the control. Keep activation copies,
+synthetic peak arithmetic and decode probes separate from the timed path.
