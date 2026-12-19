@@ -1,5 +1,66 @@
 # Session Q4 · private operator drafts
 
+## Precision session · private arithmetic GO, public NO-GO
+
+Start at Engine `c95685ed316c960b91adc25db334a7a1d67a67f8` and Golden
+`bbba50db5d62415767407ce833956a74b7d87a70` on codex/qwen-moe.
+Model `00b1f612ea8c24739c2fc38d010d92ce54349e22` was verified read-only.
+Previous heads f1386472f7615994b59c9da66d6964bffdb8698d and
+53d52bafb8816a3e2fb20442dffde8430834ff1f are historical controls.
+See Golden PRECISION_RESULTS.md and GENERATION.md. The architecture and
+test reviewers approved private arithmetic and diagnostic changes only.
+
+The shared FP32 routed activation and widened gate/up fix the reproduced
+t2/L6/E143 and t3/L0/E111 crossings on the tested hardware. The rest of
+the ordered path still differs from promoted NumPy and from cached BF16.
+All 196 expert cases and 784 quantizer checks pass. Both four-token
+controls pass 1812 checks. CPU-first and dynamic each match a new
+GPU control on 24380 comparisons over 115 positions. All three produce
+identical first-chat traces, 21 logit rows and 438 visible IDs.
+Default and draft validation passed 29/14 and 54/40 CPU/CUDA checks
+respectively and 13 serial integrations each. Repeated migration and
+worker checks passed 160 executions. Compute Sanitizer memcheck 30 and
+synccheck 27 reported zero errors. See Engine out/q4-precision-*.log.
+
+| Gate | Decision | Evidence or limitation |
+|---|---|---|
+| Hybrid integration | GO | Private three-policy replay, same shared cache and ownership. |
+| DSV2 compatibility | GO | Weight-free storage and configuration suite only. |
+| Internal generation | GO | Greedy, seeded sampling, streaming IDs, EOS and limit. |
+| Tokenizer and chat | GO | Private text subset with effort off. No public factory support. |
+| Short prefill | GO | Token-wise 16/64/128/256 prompts. |
+| Sustained decode | GO | 32/64/128, exact repeat, valid UTF-8. |
+| Persistent state | GO | Mixed continuation equals GPU prefill. Cancellation, exception, reset and retry passed. |
+| Quality and native parity | NO-GO | 5/7 per policy. NumPy and native failures remain visible. |
+| CPU-first stability | GO | Exact cross-policy results. Performance regressed. |
+| Safe context | GO | 384 total positions under previous headroom rules. Exact fill and overflow checked. |
+| CLI | NO-GO | Real checkpoint refused by public tokenizer factory. |
+| COM and bridge | NO-GO | Real COM creation returned null with 0x80004005. Bridge generation unverified. |
+| GUI | NO-GO | No live generation while gated. |
+| Public short-context generation | NO-GO | No registration or ABI changes. |
+| Long context | DEFERRED | [Cache handoff](qwen4-cache-next.md) unchanged. |
+
+All modes answer Cobalt instead of cobalt and produce prose instead of
+the JSON object. The latter reaches the length limit without EOS. The
+256 + 128 decode rates fell to 13.07 GPU, 12.10 first, 14.79 dynamic
+tokens/s. Keep the candidate private. No automatic policy change.
+
+Against promoted NumPy, the first observed output failure is t19/L1.
+The ordered replay and NumPy each reproduced their own layer exactly.
+All eight routes match there, but a small upstream MLP input difference
+changes FP4 element 317 before gate/up. See Golden PRECISION_RESULTS.md.
+
+The earliest inspected native difference is the first attention HC
+RMSNorm. At t0/L0, native BF16 vs promoted NumPy router[145] differs by
+0.027812, exceeding the combined 0.00004 allowance. Routes and ordered
+top-eight also conflict. One trace cannot simultaneously qualify as both.
+The native probe uses upstream Transformers 5.27.0, BF16 dense and
+cached execution, selected FP8 PLE rows and SM120 scaled_mm with Golden
+activation packing. It is an independent diagnostic with adapters.
+Preserve separate precision contracts, the unchanged failure checks and
+the real public guards. Do not infer native parity from the FP64 expert
+or ordered replay. The remaining records below refer to earlier pairs.
+
 ## Short-context session · internal candidate, public NO-GO
 
 Executable pair Engine fb8c54cd852d30e93ed9f07fa0f2ad9a5e66bcb5 and

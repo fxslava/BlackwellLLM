@@ -142,3 +142,17 @@ each policy. Measure target-token NLL, greedy agreement, top-eight and
 distribution changes independently of smoke scores. This is a local
 regression suite. Neither ordered replay nor the smoke suite establishes
 native BF16 serving parity. Unmeasured paths remain gated.
+
+## Precision rerun
+
+Retain every short-context bound above. Extend the existing CPU GEMV
+host with a widened cancellation-sensitive sum. On a nonblocking CUDA
+stream check the FP32 routed product, E4M3 bytes, packed E2M1 nibbles
+and restored down input against host results. Rebuild the external CPU
+adapter. Check both the old L6/E143 activation crossing and the L0/E111
+gate/up rounding case. Require the FP64 reference, both four-token
+controls, all mixed-policy lifecycle checks and fresh connected GPU
+controls. Keep the native BF16 comparison separate and use the same
+numeric and discrete gates on its cached first chat and all 21 teacher
+logit rows. Demand all seven trimmed answers plus EOS for every policy.
+Never substitute cross-policy reproducibility for independent accuracy.

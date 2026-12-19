@@ -118,3 +118,11 @@ and the added Q4CpuDecoder and Q4CpuChat cases via existing filters.
 Check defaults separately with no Golden path. Any old capture made before
 the sigmoid correction is historical only. An arithmetic mismatch must
 remain visible even when the generation tasks succeed.
+
+For the precision rerun include the widened GEMV check and
+Q4CudaActivation.RoutedProductAndDownQuantizerAgreeOnNonblockingStream.
+The Release selections now contain 54 CPU and 40 CUDA cases with drafts,
+29 and 14 without, plus 13 serial integration cases per build. Expect
+30 memcheck and 27 synccheck cases. Use current captures for validation.
+The Golden mean NLL and top-eight comparison must retain independent
+NumPy, cached BF16 and cross-policy results separately.

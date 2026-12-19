@@ -1,5 +1,24 @@
 # Connected Q4 heterogeneous execution
 
+## Ordered routed arithmetic after the precision rerun
+
+The ordered CPU and CUDA paths now decode weights and activations in
+FP32, accumulate gate and up dot products in FP64, then round each
+projection once to FP32. Both use the shared FP32 SwiGLU in
+`src/kernels/q4_activation.h`. Preserve the exact division and FMA
+sequence before computing the per-16 E4M3 scale and E2M1 nibbles. The
+GPU launch must follow its inputs on the caller's expert stream. The
+down projection retains its ordered FP32 accumulation. The CPU SIMD
+change applies to the ordered AVX-512 path. Avoid generalizing exact
+agreement to untested ISAs, subnormal handling or arbitrary inputs.
+
+The private four-token portable path retains its separate reductions.
+Shared experts, state ownership, cache transfers, policy selection and
+the DSV2 layout are unchanged. The FP64 work is a correctness cost.
+Remeasure before relying on old latency estimates. A BF16 checkpoint
+does not by itself make the FP32 activation stream match cached BF16
+inference. See the current [handoff](handoffs/qwen4-drafts.md).
+
 Wave 1 design for Engine `84564f0` and Golden `6890ab6`. Select CPU arithmetic, worker and lease contracts from `8fd24fc`. This is a private draft extension. Synchronous, portable NumPy and unconfigured asynchronous runs retain their current control flow. Public generation stays closed. No predictor, extra cache, on-disk changes or changes to DSV2 layout.
 
 ## One owner, one row
