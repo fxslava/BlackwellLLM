@@ -90,3 +90,14 @@ Never replace a reference with captured layer inputs for acceptance.
 The decoder CPM switch expects eight ranges (first and three repeats for
 both prefill and forced decode). Preserve independent cold-cache labels,
 peak working set, pinned payload, physical read observations and GPU reserve.
+
+## Expert residency
+
+Use the external README's Session Q4 expert residency replay in Golden.
+Only synchronous ordered execution may write the control. Preserve the
+paired route CSV and binary. Use ASYNC only with REPLAY_ONLY, matching
+SLOTS and PROTECTION, and require q4_routes.py --verify on the replay.
+Check every victim and hit as well as payloads, complete logits, hidden
+states and routing. Disable ROUTES for timing. Compare equal capacities
+first. Keep queue traffic separate from clear, scratch and PLE transfers.
+Verify four samples per mode and event edges in q4_cpm.py --decoder.

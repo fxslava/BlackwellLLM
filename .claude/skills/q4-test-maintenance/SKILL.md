@@ -87,3 +87,14 @@ For b3c2ed8 add Q4CudaGemm.PortablePanelAndWideAccumulatorRounding
 through the existing wildcard. Expect 40 CPU, 29 CUDA, memcheck 19 and
 synccheck 16. The opt-in portable mode has a four-position bound. Keep
 the default hardware-order trace and independent NumPy replay distinct.
+
+## Expert migration
+
+Keep policy, queue and rollback probes in test_moe_storage.cpp and
+admission budgets in test_moe_config.cpp. Exercise Q4CpuOffload,
+Q4CudaMigration and Q4CpuDecoder plus the existing DSV2 storage tests.
+Preserve the two-argument synchronous control and shared ExpertCache.
+Require one generation per row, layer-qualified identities, event-fenced
+leases, one-slot repeated moves, exact victim order, payload bytes,
+allocation and injected failure retry. A soft generation never overrides
+a hard lease. No real weights or reference inputs in this suite.

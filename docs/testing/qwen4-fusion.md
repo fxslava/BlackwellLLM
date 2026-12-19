@@ -359,3 +359,94 @@ The pinned numerical gate is authoritative for compatibility. A different
 CPU, math library, BLAS build or tile may change the result. Tiny differences
 at activation midpoints can alter subsequent discrete routes, even when
 both floating-point calculations pass independent local operator tests.
+
+## Opt-in generational migration
+
+These contracts extend the synchronous sizing and dispatch above. Keep the
+two-argument exclusive constructor and DSV2 disk cache as controls. The
+three-argument constructor enables migration on the same ExpertCache.
+One cache binds one model through its preload callback. Physical key
+`layer * experts_per_layer + id` identifies an aligned record within that
+cache. Shared FFN weights remain dense. No routed cross-layer sharing was
+found. Only the six FP32 launch arguments are indexed separately on CPU
+(245760 bytes total). They cannot reconstruct a record.
+
+### Steps, admission and leases
+
+- One inference owner serializes cache calls. Each prefill row and each
+  teacher-forced decode starts one generation before layer zero. Neither
+  layers nor expert ranks advance it. Reset assigns a new sequence.
+  Changing sequence clears usage history but can retain immutable physical
+  residents. Explicit cache clear drains them. Aborted steps consume their
+  identifier. Decoder position and mutable history still roll back.
+- MigrationQueue uses eight fixed cells. Coalesce equal model-local key,
+  sequence and generation, promote demand, then order by deadline and FIFO.
+  Demand can displace queued speculation. A full demand queue fails without
+  waiting. Reused handles are stale. A router row itself must be unique.
+  No speculative producer, background worker, future route input or pending
+  cross-token request is needed. This is a single-owner queue with
+  concurrent GPU operations. CPU submitters must serialize calls.
+- The second queue is a bounded scan of projected slot keys. Every choice
+  reads current metadata, so there are no stale heap entries. Empty slots
+  win. Depth zero uses recency alone. At depth one prefer older generations
+  over current, at depth two prefer G-2 and older, then G-1, then G.
+  Within a bucket use lowest cumulative demand count, oldest use, physical
+  key. Count hits and misses across evictions within a sequence. Disable
+  frequency to isolate generation-only LRU. When all slots are protected,
+  take the lowest-ranked protected slot and count the fallback.
+- A callback holds a hard lease until it enqueues its last consumer.
+  Reentry, clear and an implicit or blocking compute stream are rejected.
+  The event recorded after the callback fences the physical slot even
+  after the logical lease ends. One slot can process a whole top-eight row
+  in ascending expert ID order with original rank/score pairs.
+
+### Transfers and commit
+
+The legacy route producer records an explicit inputs event for nonblocking
+expert compute. Each reused slot follows the dependency chain below.
+
+```text
+last use -> D2H victim -> saved event -> H2D demand -> ready event
+         -> compute waits -> expert and scatter -> new last use
+```
+
+H2D and D2H run on distinct nonblocking streams. Per-rank event pairs and
+pinned source and recovery ranges live through the batch. A later demand
+for an earlier displaced resident uploads from its saved range. Hit
+consumers chain through last use. No device-wide fence or per-rank host
+wait is required. After the last upload event, the owner publishes all
+moves in chronological order. Every displaced payload reuses the incoming
+host block. Filling an empty slot releases that block. At stable boundaries
+a complete record has exactly one authoritative RAM or VRAM owner. Staging
+is transient and bounded, never used as a second cache.
+
+Expert outputs remain provisional until one 56-status D2H and compute join
+per layer. Initialize provisional scratch before first use because invalid
+data may suppress a write. Any failed status aborts before residual join.
+On pre-commit cancellation or enqueue failure, drain compute and both copy
+streams, restore the original displaced owners, then clear to RAM. An
+unrecoverable CUDA drain error poisons the scheduler and requires rebuild.
+A failed host allocation during clear leaves remaining owners intact and
+blocks admission until a successful clear. Device loss is outside retry
+coverage. Transfer counters include rollback and teardown, so compare
+per-sequence deltas excluding clear.
+
+### Joint limits
+
+Size each slot at 1769504 bytes including eight bytes of padding. A single
+step accesses 320 records (540.01 MiB). Migration requires the requested
+capacity to fit exactly, capped at 1024 slots, 2 GiB and the free-memory
+limits above. At 640/1024 slots the reservations are 1080.02/1728.03 MiB.
+Persistent state bytes are `132937728 + 40960*C + 5120*floor(C/4)`.
+The 1024-slot Golden plan needs about 9815 MiB free at C=64 and 9977 MiB
+at C=4096, including budgeted slack and the 1536 MiB reserve. C=4096 is
+a budget projection. Preflight again on the current GPU before allocation.
+
+Pinned runtime storage totals 28443360 bytes (16 record ranges, 131072-byte
+PLE tile and 224 status bytes). Golden's separate payload check adds one
+record temporarily. The GPU has no extra swap slot. Host data peaks at
+18119720960 bytes during preload or full drain. Subtract one stride per
+stable GPU resident for live payload only. Windows commit, allocator
+retention, mapped file pages and process working set are different measures.
+Add SSD, 64 MiB hybrid or 20480458752-byte RAM PLE storage as selected.
+Keep the physical and commit checks, pinned reserve and OS margin above.

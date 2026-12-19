@@ -94,3 +94,20 @@ cross-policy failure for diagnosis. Recheck reset, split, cancellation,
 retry and complete top-eight order. Test PortablePanelAndWideAccumulatorRounding
 in the existing Q4CudaGemm host, including rejection beyond the four-token
 context. A portable pass applies to the tested arithmetic policy only.
+
+## Generational migration acceptance
+
+Frozen before implementation against the ordered control on Engine 62ed0f7
+and Golden 5c473a4. All original numerical limits and public guards apply.
+
+| Existing host | Acceptance |
+|---|---|
+| Q4CpuDecoder, Q4CpuOffload | Exact budget, pinned cap and one-byte short rejection. Generation depth 0/1/2, stable frequency and recency, sequence reset, duplicate promotion, deadlines, stale handles and backpressure. |
+| Q4CudaMigration in moe_storage | No lease reentry. Persistent hits across layers and tokens, single and undersized pools, protected fallback, chronological victims and all payload bytes. Inject after save, upload, consumption and before commit. Fail allocation, cancel and retry, verify owners and unchanged source reads. |
+| MoeStorage and existing regression filters | Keep disk, synchronous exclusive and public guards. Run both draft and weight-free Release selections, serial integration and focused Compute Sanitizer. |
+| Golden Q4Stage.Decoder | Preload once. Check aligned bytes including split (33,48). Replay text/code/multilingual, 21+28+18 steps, each sequence cold. Require bitwise IDs, scores, index IDs, every layer output, final hidden and complete logits against synchronous controls. Reconcile hits, victims and stride bytes against q4_routes.py per access and totals per sequence. |
+| Golden ordered oracle and lifecycle | Rehash shards, run unchanged independent four-row reference, require all 1812 comparisons. Replay uninterrupted, split, abort at layer 39, retry and reset. Keep NumPy diagnostic separate. |
+| Golden timing and CPM | Time identical tokens with post-range logits comparison. Separate first run from repeats and unprofiled from profiled. Require four prefill and four decode ranges, correlated event dependencies, 960 expert GEMMs per step and exact critical-path wall sum. Never add overlapping union times. |
+
+One-slot fallback is a correctness stress test. Policy selection uses
+observed demand history only. Offline optimal is a bound, never a dispatch input.

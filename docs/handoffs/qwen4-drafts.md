@@ -1,6 +1,147 @@
 # Session Q4 · private operator drafts
 
-## Current checkpoint · independent NumPy verification
+## Current checkpoint · generational expert migration
+
+Started at Engine 62ed0f7 / Golden 5c473a4 on codex/qwen-moe. Reviewed
+implementation pair 5d51a3ac5348fd19c19e4911343c80a170db6160 /
+544c0b0336d788a54c363c024e4c65b6fa9f02a2. Read-only model
+00b1f612ea8c24739c2fc38d010d92ce54349e22. Runs used the local changes
+checkpointed in this pair. Reports from development include dirty parent
+refs. Golden retains the pre-existing unrelated untracked DSV2 script.
+See [contracts](../testing/qwen4-fusion.md), [matrix](../testing/qwen4-test-matrix.md)
+and Golden README for replay. Evidence is local, under out/q4-gen-*.
+
+### What caused 320 misses
+
+Sixteen persistent LRU slots never survive the return to a layer. Each
+step visits eight distinct physical records at each of 40 layers. Even
+before the same layer starts again, 312 other-layer records intervene.
+The real control made 21440 accesses and 21392 evictions with zero hits
+across three independently cold sequences. No cache recreation between
+steps, layer aliasing or incorrect keys. Synchronization affected latency.
+A 320-slot pool fits one step but can still evict useful records in order.
+There were 3411 common experts across 20480 continuing accesses and 9551
+distinct keys summed across sequences. No evidence supports treating equal
+IDs across layers as shared.
+
+Golden out/q4-routes.csv SHA-256
+e1172509ced35b2a8b0f53855ae741a84f94559583af7591dc1aaef858d378a7
+and paired q4-routes.bin
+c30ebd8254136044b496c6cb3a553870d67832b6fc82fbb398943fd3f663397c
+were captured with synchronous dispatch before the scheduler changes.
+Post-change synchronous replay matched the binary bytewise and reproduced
+the CSV digest and both traffic totals (q4-gen-sync-routes.log).
+The three forced sequences contain 21 text, 28 code and 18 multilingual
+steps. Use q4-routes-summary.csv for migration counts, bytes, weighted
+and continuing hit rates, and q4-routes-access.csv for reuse intervals.
+
+| Slots | Persistent LRU | Depth 1 LRU | Depth 2 LRU | Depth 1 frequency | Depth 2 frequency | Offline optimum |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 0 | 0 | 0 | 0 | 0 | 936 |
+| 320 | 2289 | 2289 | 2289 | 2211 | 2211 | 8119 |
+| 640 | 5435 | 5435 | 5435 | 5939 | 5400 | 10360 |
+| 1024 | 7094 | 7094 | 7094 | 7991 | 7927 | 11541 |
+
+Counts are hits out of 21440 in deterministic replay. Recency already
+orders the age buckets for pure LRU. Depth one plus historical frequency
+gave the most hits among tested online policies at 640 and 1024, while
+LRU won at 320. This small sample does not select a global default.
+GPU replay confirmed every hit and displaced key for all three 1024-slot
+policies (depth 0 LRU, depths 1 and 2 with frequency) and the one-slot
+depth-one stress case with 21373 protected fallbacks. The 16-slot async
+control also matched all hit decisions and output before victim telemetry.
+At 1024 depth one, 13449 uploads and 10377 evictions moved 23798059296 B
+H2D and 18362143008 B D2H excluding teardown. This saves 44.37% of the
+16-slot control traffic (37938165760 + 37853229568 B) and 897 swaps or
+3174490176 B over identical-capacity LRU.
+
+### Numerical and lifecycle gates
+
+- **GO for internal ordered residency, asynchronous dispatch and state
+  replay.** One shared exclusive cache. No changes to routing or arithmetic.
+  All 67 steps compared bytewise to the synchronous capture, including
+  index selections, ranked IDs, scores, layer outputs, hidden and full
+  logits. Sampled 16 aligned payloads including split-shard (33,48).
+  Four-row uninterrupted and split 1+2+1, cancellation after layer 39,
+  position rollback and retry matched the existing 1812 tensors.
+  Golden q4-gen-integrity.log revalidated 4 shards, 124267 tensors and
+  122880 expert fields. q4-gen-ordered.log independently reran the original
+  ordered oracle with zero failures and zero logit error. The longer
+  sequence comparison is against the frozen synchronous engine.
+- **GO for PLE coexistence at C=64.** At 1024 slots with depth one,
+  SSD, hybrid and RAM modes all reproduced the ordered four-row split,
+  cancellation and retry. Peak process working set / peak commit bytes
+  were 18380947456 / 26224234496, 18448408576 / 26324996096 and
+  38862106624 / 46742974464 respectively. See q4-gen-ssd.log,
+  q4-gen-1024-1-.log and q4-gen-ram.log. Keep admission checks.
+- **Keep arithmetic policies separate.** In an independent CPU experiment
+  over the first 12 text tokens, the unchanged NumPy reference used a
+  twelve-row tile. First threshold failure at layer 7 token 6, first rank
+  changes at layer 12 tokens 6 and 7. Exact ranked routes 219/480,
+  common experts 3380/3840, index order 117/120, top-eight intersection
+  24/96 and top-one agreement 2/12. See Golden out/q4-route-numerics.log
+  and local diagnostic .py. Previously observed reduction differences
+  cross FP4 rounding boundaries and perturb later routing. Original
+  serving kernel order and calibration are unknown. Ordered GPU FP32 is
+  the internal device reference contract. Keep portable NumPy diagnostic
+  confined to the pinned four-token configuration. Synchronous four-row portable
+  replay passed again in q4-gen-numpy.log. No thresholds changed.
+- **GO for focused regressions.** Draft Release CPU 42/42, GPU 32/32.
+  Default offline Release drafts OFF and empty Golden path CPU 29/29,
+  GPU 14/14. Synthetic integration 13/13 in each. Compute Sanitizer
+  memcheck 22/22 and synccheck 19/19, zero errors. Includes injected
+  transfer-stage exceptions and allocation failure. No live device loss
+  was induced. Independent reviews approved scheduler, policy, dispatch,
+  tests, telemetry, CPM and cross-module maintainability.
+- Public generation, CLI, COM and bridge remain **NO-GO**. No public
+  entry point, default scheduler change, speculative prefetch, CUDA Graph
+  conversion or fusion. No protected worktree changes or pushes.
+
+### Timing and resource evidence
+
+RTX 5070, driver 595.79, C=64, hybrid PLE. Each four-row repeat resets
+decoder state while preserving expert residency. Times are milliseconds
+from Q4Stage.Decoder, without profiler or trace dumps. First prefill sees
+an empty device pool. First decode follows the three context rows. Warm
+medians use three more repeats with complete logits checked after timing.
+
+| Mode | First prefill | First decode | Warm prefill | Warm decode | Warm decode misses |
+|---|---:|---:|---:|---:|---:|
+| Sync 16 LRU | 415.334 | 291.472 | 288.584 | 285.562 | 320 |
+| Async 16 LRU | 195.050 | 119.013 | 120.749 | 119.522 | 320 |
+| Async 1024 LRU | 224.269 | 96.415 | 63.470 | 105.024 | 250 |
+| Async 1024 depth 1 frequency | 131.631 | 97.394 | 65.896 | 104.066 | 250 |
+
+The same-capacity gain isolates batching and stream scheduling. At 1024
+both policies see 70 hits in this short decode. Their sub-millisecond
+median difference cannot establish policy superiority. The 67-step trace
+is the evidence for migration savings. The new warm median is 2.74x
+faster than the fresh synchronous control, 2.76x versus 286.895 ms prior.
+
+Golden q4-gen-base.log, q4-gen-base-*-*.log, q4-gen-profile.sqlite and
+q4-gen-cpm.log. Profiled warm decode median wall 119.35 ms, idle 65.42 ms
+(previously 244.34), kernel union 19.91 ms, copy union 33.93 ms, 5438
+kernel launches including 960 expert GEMMs. Synchronizing calls counted
+by the analyzer fell from 3323 to 203, including 40 terminal upload joins
+and 42 stream joins. Expert bytes 442376000 each way. Compute/copy overlap
+0.470 ms, upload/compute 0.035 ms, recovery/compute 0.436 ms, duplex
+0.157 ms. Median critical-stream gap 97.10 ms includes 32.71 ms of DMA on
+other streams in that sample. Only the per-sample critical path is additive.
+Independent reconstruction verified all eight ranges and external event
+dependencies. Remaining idle time and limited overlap justify studying
+submission gaps and staging before any further optimization wave.
+
+Hybrid initialization 14.6005 s, timed peak process working set
+18446266368 B. Separate 679-sample NVML run rose from 2246082560 to
+10048741376 B device-wide (9.36 GiB including desktop). CUDA free after
+warmup 3938451456 B. Pinned runtime payload 28443360 B, plus one stride
+during isolated payload checks. PhysicalDrive3 read delta only 16384 B
+in the sampled run, consistent with warm filesystem cache. This is
+whole-drive activity, not per-expert SSD traffic. No forced OS cache
+flush. Logical model bytes, process commit and observed physical use
+must remain distinct.
+
+## Previous checkpoint · independent NumPy verification
 
 Continuation from Engine fb76652 and Golden 701d1be on codex/qwen-moe.
 Implementation pair b3c2ed8f0c76ccbce63e92a088b8120b756f4b58 /
