@@ -278,8 +278,7 @@ struct Step {
         auto* mid = tmp.take(t*I);
         dot(1, x, gate, I, H);
         dot(2, x, up, I, H);
-        for (int i = 0; i < rows; ++i)
-            portable::swiglu(gate+i*I,up+i*I,mid+i*I,true,stream,native);
+        portable::swiglu(gate,up,mid,true,stream,native,rows);
         check(cudaGetLastError());
         dot(0, mid, down, H, I);
     }
@@ -360,7 +359,10 @@ struct Step {
         }
     }
 
-    void ffn(const float* x, float* result, ExclusiveExperts& experts, Scratch tmp, int rows = 1) const {
+#ifdef BLACKWELL_QSA_RESEARCH
+#include "../../research/qsa_prefill/wide_moe.inl"
+#endif
+    void ffn(const float* x, float* result, ExclusiveExperts& experts, Scratch tmp, int rows = 1, bool group = true) const {
         const auto base = prefix + "mlp.";
         auto* logits = tmp.take(rows*256);
         auto* ids = tmp.take<int>(rows*8);
@@ -393,8 +395,7 @@ struct Step {
             project(base+"shared_expert.gate_proj", x, gate, I, H, rows);
             project(base+"shared_expert.up_proj", x, up, I, H, rows);
             if (numpy || native) {
-                for (int i=0; i<rows; ++i)
-                    portable::swiglu(gate+i*I,up+i*I,mid+i*I,false,nullptr,native);
+                portable::swiglu(gate,up,mid,false,nullptr,native,rows);
             } else moe::expert_swiglu(gate, up, I, 1, I, mid);
             check(cudaGetLastError());
             project(base+"shared_expert.down_proj", mid, shared, H, I, rows);
@@ -403,10 +404,13 @@ struct Step {
         auto* routed = tmp.take(rows*H);
         if (rows > 1) {
             project_shared();
-            grouped(x,routed,scores,ids,experts,tmp,rows);
+#ifdef BLACKWELL_QSA_RESEARCH
+            if (rows>8) wide_group(x,routed,scores,ids,experts,tmp,rows,group);
+            else
+#endif
+                grouped(x,routed,scores,ids,experts,tmp,rows);
             check(cudaMemsetAsync(result,0,rows*H*sizeof(float)));
-            for (int i=0; i<rows; ++i)
-                portable::finish(routed+i*H,shared+i*H,scalar+i,result+i*H,true);
+            portable::finish(routed,shared,scalar,result,true,rows);
             check(cudaGetLastError());
             emit("routed",routed,rows*H);
             emit("shared",shared,rows*H);
@@ -484,13 +488,17 @@ struct Step {
 inline const float* forward_tile(std::span<const uint32_t> tokens, int p, DecoderState& state,
         ExclusiveExperts& experts, const WeightLookup& lookup, const uint8_t* d_ple_rows, float ple_scale,
         std::span<float> d_scratch, const Trace& trace, const std::function<void()>& wait_ple,
-        Arithmetic arithmetic, std::stop_token stop) {
+        Arithmetic arithmetic, std::stop_token stop, bool group = true) {
     using decoder_detail::Step;
     using decoder_detail::check;
     constexpr int H = Step::H, D = Step::D;
     const bool numpy = arithmetic == Arithmetic::numpy;
     const auto t = tokens.size();
-    if (!t || t > moe::ExpertCache::kBatch || p < 0 || p >= state.capacity() ||
+    size_t max_rows = moe::ExpertCache::kBatch;
+#ifdef BLACKWELL_QSA_RESEARCH
+    if (state.path()==QsaPath::pointer) max_rows = 1024;
+#endif
+    if (!t || t > max_rows || p < 0 || p >= state.capacity() ||
         t > size_t(state.capacity()-p) || (numpy && (p >= 4 || experts.stream())) ||
         (t > 1 && (arithmetic != Arithmetic::bf16 || !state.cache() || experts.hybrid() || !experts.stream())) ||
         !lookup || !d_ple_rows || !std::isfinite(ple_scale) || ple_scale <= 0 ||
@@ -520,6 +528,9 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         QSA_RANGE("QSA.layer");
         if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 layer");
         step.prefix = "model.language_model.layers." + std::to_string(step.layer) + ".";
+#ifdef BLACKWELL_QSA_RESEARCH
+        if (rows>8) experts.prepare_layer(step.layer,stop);
+#endif
         step.emit("input", x, t*D);
         if (step.layer == 1) {
             QSA_RANGE("QSA.ple");
@@ -536,8 +547,10 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         // indexer's four-row boundaries and the recurrent convolution.
 #ifdef BLACKWELL_QSA_RESEARCH
         if (step.layer % 4 == 3 && state.path() != QsaPath::normal) {
-            step.position = p;
-            step.connected_full(mixed,block,tmp,rows);
+            for (int i=0; i<rows; i+=64) {
+                step.position = p+i;
+                step.connected_full(mixed+i*H,block+i*H,tmp,(std::min)(64,rows-i));
+            }
         } else
 #endif
         for (int i=0; i<rows; ++i) {
@@ -545,6 +558,10 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
             if (step.layer % 4 == 3) step.full(mixed+i*H, block+i*H, tmp);
             else step.linear(mixed+i*H, block+i*H, tmp);
         }
+#ifdef BLACKWELL_QSA_RESEARCH
+        if (trace && step.layer%4!=3)
+            step.emit("gdn_state",state.recurrent(step.layer),32*128*128+3*8192);
+#endif
         step.emit("attn", block, t*H);
         step.join(x,block,injection,y,rows);
         step.emit("attn_join", y, t*D);
@@ -552,7 +569,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         step.emit("mlp_input", mixed, t*H);
         {
             QSA_RANGE("QSA.moe");
-            step.ffn(mixed, block, experts, tmp,rows);
+            step.ffn(mixed, block, experts, tmp,rows,group);
         }
         step.join(y,block,injection,x,rows);
         step.emit("output", x, t*D);
@@ -560,7 +577,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     step.prefix = "model.language_model.";
     step.read("hyper_connection_mixer", x, mixed, nullptr, tmp,rows);
     auto* logits = tmp.take(Step::V);
-    for (int i=0; i<rows; ++i) {
+    for (int i=rows>8 && !trace ? rows-1 : 0; i<rows; ++i) {
         step.emit("hidden", mixed+i*H, H);
         {
             QSA_RANGE("QSA.logits");

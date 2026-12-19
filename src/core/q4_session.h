@@ -23,14 +23,17 @@ class DecoderSession {
     const size_t prompt_chunk_;
     const bool batched_;
     DecoderState state_;
+    bool group_ = true;
+    size_t extent() const { return (std::max)(tile,prompt_chunk_); }
 public:
     static constexpr size_t staging_bytes = tile * row;
     static constexpr size_t scratch_words = 2 * 1024 * 1024;
     static constexpr size_t workspace_bytes = staging_bytes + scratch_words*sizeof(float);
 private:
-    PinnedHostPool staging_{staging_bytes};
-    DeviceBuffer<uint8_t> rows_{staging_bytes};
-    DeviceBuffer<float> scratch_{scratch_words};
+    PinnedHostPool staging_{extent()*row};
+    DeviceBuffer<uint8_t> rows_{extent()*row};
+    DeviceBuffer<float> scratch_{prompt_chunk_>8 && batched_
+        ? scratch_words+40960*prompt_chunk_ : scratch_words};
     cudaStream_t transfer_ = nullptr;
     cudaEvent_t ready_ = nullptr;
     int device_ = 0;
@@ -41,15 +44,22 @@ public:
                             KvMode mode = KvMode::legacy, size_t prompt_chunk = tile,
                             bool batched = false
 #ifdef BLACKWELL_QSA_RESEARCH
-                            , QsaPath path = QsaPath::normal
+                            , QsaPath path = QsaPath::normal, bool group = true
 #endif
                             )
         : arithmetic_(arithmetic), prompt_chunk_(prompt_chunk), batched_(batched),
-          state_(validate(capacity,arithmetic,mode,prompt_chunk,batched),mode
+          state_(validate(capacity,arithmetic,mode,prompt_chunk,batched
+#ifdef BLACKWELL_QSA_RESEARCH
+                          , path
+#endif
+                          ),mode
 #ifdef BLACKWELL_QSA_RESEARCH
                  , path
 #endif
                  ) {
+#ifdef BLACKWELL_QSA_RESEARCH
+        group_ = group;
+#endif
         CUDA_CHECK_THROW(cudaGetDevice(&device_));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
         try {
@@ -60,7 +70,15 @@ public:
         }
     }
 
-    static int validate(int capacity, Arithmetic arithmetic, KvMode mode, size_t chunk, bool batched) {
+    static int validate(int capacity, Arithmetic arithmetic, KvMode mode, size_t chunk, bool batched
+#ifdef BLACKWELL_QSA_RESEARCH
+                        , QsaPath path = QsaPath::normal
+#endif
+                        ) {
+#ifdef BLACKWELL_QSA_RESEARCH
+        if (batched && path==QsaPath::pointer && mode==KvMode::gpu && arithmetic==Arithmetic::bf16 &&
+            chunk>8 && chunk<=1024) return capacity;
+#endif
         if (batched && (mode == KvMode::legacy || chunk < 2 || chunk > moe::ExpertCache::kBatch))
             throw std::invalid_argument("Batched Q4 requires paged BF16 arithmetic and chunk 2..8");
         if (!chunk || chunk > tile)
@@ -131,14 +149,16 @@ public:
         } guard{running_,experts.tile_active_};
         running_ = experts.tile_active_ = true;
         if (!healthy_) throw std::logic_error("Rebuild Q4 session after drain failure");
-        if (ids.empty() || ids.size() > tile || ids.size() > size_t(state_.capacity()) - position())
+        if (ids.empty() || ids.size() > extent() || ids.size() > size_t(state_.capacity()) - position())
             throw std::out_of_range("Q4 tile");
         if (arithmetic_ == Arithmetic::numpy && experts.stream()) throw std::invalid_argument("Migration requires ordered Q4 arithmetic");
         if (arithmetic_ == Arithmetic::numpy && position() + ids.size() > 4) throw std::out_of_range("Q4 NumPy verification context");
         const bool grouped = batched_ && ids.size() > 1;
         if (grouped && (ids.size() > prompt_chunk_ || experts.hybrid() || !experts.stream()))
             throw std::invalid_argument("Invalid batched prefill tile or expert mode");
-        std::array<std::array<uint64_t,16>,tile> hashes;
+        std::array<std::array<uint64_t,16>,tile> local;
+        std::vector<std::array<uint64_t,16>> wide(ids.size()>tile ? ids.size() : 0);
+        auto* hashes = wide.empty() ? local.data() : wide.data();
         auto history = state_.previous();
         for (size_t i = 0; i < ids.size(); ++i) {
             hashes[i] = hash.rows(ids[i], history);
@@ -152,7 +172,10 @@ public:
             QSA_RANGE("QSA.ple_reader");
             CUDA_CHECK_THROW(cudaSetDevice(device_));
             auto* host = static_cast<uint8_t*>(staging_.base());
-            reader.batch({hashes.data(), ids.size()}, {host, ids.size()*row}, stop);
+            for (size_t i=0; i<ids.size(); i+=tile) {
+                const auto n = (std::min)(tile,ids.size()-i);
+                reader.batch({hashes+i,n}, {host+i*row,n*row}, stop);
+            }
             check();
             CUDA_CHECK_THROW(cudaMemcpyAsync(rows_.get(), host, ids.size()*row,
                                             cudaMemcpyHostToDevice, transfer_));
@@ -172,7 +195,7 @@ public:
                     check();
                     experts.begin_token(sequence_,ids.size());
                     result = forward_tile(ids,p,state_,experts,weights,rows_.get(),scale,
-                                          {scratch_.get(),scratch_.count()},trace,wait,arithmetic_,stop);
+                                          {scratch_.get(),scratch_.count()},trace,wait,arithmetic_,stop,group_);
                     check();
                 },phase);
             } else state_.run(ids, [&](size_t i, int p) {

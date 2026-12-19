@@ -42,7 +42,7 @@ class QsaCache {
             throw std::invalid_argument("QSA cache geometry");
         const bool pack = mode == KvMode::gpu_int8 || mode == KvMode::ram_int8;
         return {layers,size_t(capacity),page_rows,1024*sizeof(__nv_bfloat16),
-                pack ? sizeof(kv::Int8Row) : 0,tile,mode == KvMode::ram || mode == KvMode::ram_int8};
+                pack ? sizeof(kv::Int8Row) : 0,research ? size_t(1024) : tile,mode == KvMode::ram || mode == KvMode::ram_int8};
     }
 
     const kv::Geometry geometry_;
@@ -53,7 +53,7 @@ class QsaCache {
     DeviceBuffer<int> invalid_{1};
     PinnedHostPool host_;
     kv::Phase phase_ = kv::Phase::prefill;
-    size_t descriptors_ = 0, checks_ = 0;
+    size_t descriptors_used_ = 0, descriptors_ = 0, checks_ = 0;
 
     int* result() const {
         return reinterpret_cast<int*>(static_cast<unsigned char*>(host_.base())+
@@ -121,6 +121,7 @@ public:
         if (phase != kv::Phase::prefill && !(phase == kv::Phase::decode && count == 1))
             throw std::invalid_argument("QSA phase");
         store_.begin(start,count);
+        descriptors_used_ = 0;
         phase_ = phase;
         CUDA_CHECK_THROW(cudaMemsetAsync(invalid_.get(),0,sizeof(int),nullptr));
     }
@@ -132,7 +133,9 @@ private:
     }
 
     size_t describe(size_t layer, int position) {
-        const size_t slot = (size_t(position)-store_.position())*layers + layer;
+        // Research batches use one descriptor table per <=64-query slice.
+        const size_t slot = descriptors_used_++;
+        if (slot >= layers*tile) throw std::logic_error("QSA descriptor staging exhausted");
         auto* views = static_cast<kv::PageView*>(host_.base()) + slot*table_.count();
         const bool mixed = phase_ == kv::Phase::decode && geometry_.packed_row_bytes;
         store_.describe(layer,position+1,mixed,views);
@@ -166,7 +169,7 @@ public:
     void connected(size_t layer, int position, int rows, const float* k, const float* v,
                    const float* q, const int* ids, const float* gate, float* out,
                    std::span<float> scratch, QsaPath path) {
-        if (rows < 1 || rows > 8 || position < 0 || position > int(geometry_.capacity)-rows ||
+        if (rows < 1 || rows > 64 || position < 0 || position > int(geometry_.capacity)-rows ||
             (path != QsaPath::physical && !compact_path(path)) ||
             geometry_.ram || geometry_.packed_row_bytes ||
             scratch.size_bytes() < (compact_path(path) ? size_t(rows)*8720 :

@@ -286,6 +286,7 @@ __global__ void probabilities(const float* logits, const int* ids, float* weight
     for (int i = 0; i < 8; ++i) weights[i] = __fdiv_rn(weights[i],selected);
 }
 __global__ void cast_scores(float* scores) {
+    scores += 8*blockIdx.x;
     scores[threadIdx.x] = activation::bf16(scores[threadIdx.x]);
 }
 
@@ -296,8 +297,22 @@ __global__ void scatter(const float* row, const int* rank, const float* scores, 
     routed[i] = activation::bf16(routed[i] + activation::bf16(row[i] * scores[*rank]));
 }
 
+// Each permutation entry encodes token * 8 + original route rank.
+// Within one expert each token occurs at most once.
+template<bool Scatter>
+__global__ void permute(const float* src, float* dst, const float* scores, const int* ranks) {
+    const int slot = ranks[blockIdx.y];
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int token = (slot/8)*H + col;
+    const int packed = blockIdx.y*H + col;
+    if constexpr (Scatter)
+        dst[token] = activation::bf16(dst[token] + activation::bf16(src[packed] * scores[slot]));
+    else dst[packed] = src[token];
+}
+
 __global__ void merge(const float* routed, float* shared, const float* scalar, float* y, bool native) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
+    scalar += i/H;
     if (native) {
         shared[i] = activation::bf16(shared[i] * activation::bf16(sig(*scalar)));
         y[i] = activation::bf16(routed[i] + shared[i]);
@@ -337,11 +352,17 @@ void attend(SelectedAttention op, const float* gate) {
         throw std::invalid_argument("Portable Q4 attention context");
     selected<<<16,256>>>(op,gate);
 }
-void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream, bool native) {
-    product<<<2,256,0,stream>>>(gate,up,mid,expert,native);
+void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream, bool native, int rows) {
+    product<<<2*rows,256,0,stream>>>(gate,up,mid,expert,native);
 }
-void round_scores(float* scores) {
-    cast_scores<<<1,8>>>(scores);
+void gather_rows(const float* x, float* packed, const int* ranks, int rows, cudaStream_t stream) {
+    permute<false><<<dim3(H/256,rows),256,0,stream>>>(x,packed,nullptr,ranks);
+}
+void scatter_rows(const float* down, float* routed, const float* scores, const int* ranks, int rows, cudaStream_t stream) {
+    permute<true><<<dim3(H/256,rows),256,0,stream>>>(down,routed,scores,ranks);
+}
+void round_scores(float* scores, int rows) {
+    cast_scores<<<rows,8>>>(scores);
 }
 void scatter_bf16(const float* row, const int* rank, const float* scores, float* routed, cudaStream_t stream) {
     scatter<<<H/256,256,0,stream>>>(row,rank,scores,routed);
@@ -349,7 +370,7 @@ void scatter_bf16(const float* row, const int* rank, const float* scores, float*
 void scores(const float* logits, const int* ids, float* weights) {
     probabilities<<<1,1>>>(logits,ids,weights);
 }
-void finish(const float* routed, float* shared, const float* scalar, float* result, bool native) {
-    merge<<<H/256,256>>>(routed,shared,scalar,result,native);
+void finish(const float* routed, float* shared, const float* scalar, float* result, bool native, int rows) {
+    merge<<<rows*H/256,256>>>(routed,shared,scalar,result,native);
 }
 } // namespace blackwell::qwen4::portable
