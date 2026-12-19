@@ -70,9 +70,20 @@ public:
                      HybridConfig mode) : ExclusiveExperts(source,slots,config) {
         if (mode.mode != HybridMode::gpu) hybrid_ = std::make_unique<HybridRuntime>(mode);
     }
-    bool hybrid() const { return bool(hybrid_); }
+    // Phase changes preserve cache ownership, teams, streams and pinned buffers.
+    // GPU phases take the original dispatch path even on a hybrid owner.
+    void set_mode(HybridMode mode) {
+        if (tile_active_) throw std::logic_error("Active Q4 tile");
+        if (!hybrid_) {
+            if (mode != HybridMode::gpu) throw std::invalid_argument("GPU-only Q4 owner");
+            return;
+        }
+        (void)cache_.free_slots(); // reject a reentrant migration callback
+        hybrid_->set_mode(mode);
+    }
+    bool hybrid() const { return hybrid_ && hybrid_->enabled(); }
     const HybridRow& last_row() const {
-        if (!hybrid_) throw std::logic_error("No hybrid runtime");
+        if (!hybrid()) throw std::logic_error("No active hybrid mode");
         return hybrid_->last();
     }
     [[nodiscard]] moe::HostLease lease_host(size_t layer, int expert) {
@@ -140,7 +151,7 @@ public:
     std::array<size_t,8> hybrid_dispatch(size_t layer, std::span<const int> ids,
             std::span<const float> scores, const float* x, float* down, int* flags,
             Prepare&& prepare, Consume&& consume, std::stop_token stop = {}) {
-        if (!hybrid_ || !flags) throw std::logic_error("Missing hybrid runtime or status");
+        if (!hybrid() || !flags) throw std::logic_error("Missing hybrid runtime or status");
         validate(ids,scores);
         return hybrid_->run(cache_,stream(),layer,ids,x,down,[&] {
             prepare();
@@ -177,6 +188,8 @@ private:
         return count;
     }
 
+    friend class DecoderSession;
+    bool tile_active_ = false;
     size_t experts_;
     std::unique_ptr<Batch> batch_;
     Cache cache_;

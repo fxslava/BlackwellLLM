@@ -252,7 +252,31 @@ TEST(Q4CudaPagedKV, CapacityAndExhaustionLeaveSequenceRetryable) {
 }
 
 #ifdef BLACKWELL_Q4_DRAFTS
+#include "q4_generation.h"
 #include "q4_state.h"
+
+TEST(Q4CpuDecoder, GenerationReservesHistoryPromptAndAllNewTokens) {
+    using blackwell::qwen4::Generation;
+    EXPECT_EQ(Generation::limit, 384u);
+    EXPECT_NO_THROW(Generation::admit(384, 0, 256, 128));
+    EXPECT_NO_THROW(Generation::admit(4096, 127, 256, 1));
+    EXPECT_THROW(Generation::admit(4096, 127, 256, 2), std::out_of_range);
+    EXPECT_NO_THROW(Generation::admit(64, 31, 1, 32));
+    EXPECT_THROW(Generation::admit(64, 32, 1, 32), std::out_of_range);
+    EXPECT_THROW(Generation::admit(384, 384, 1, 1), std::out_of_range);
+    EXPECT_THROW(Generation::admit(384, 0, 0, 1), std::invalid_argument);
+    EXPECT_THROW(Generation::admit(384, 0, 1, 0), std::invalid_argument);
+    EXPECT_THROW(Generation::admit(SIZE_MAX, SIZE_MAX, 1, 1), std::out_of_range);
+    EXPECT_THROW(Generation::admit(384, 1, SIZE_MAX, 1), std::out_of_range);
+    EXPECT_THROW(Generation::admit(384, 1, 1, SIZE_MAX), std::out_of_range);
+}
+
+TEST(Q4CpuDecoder, GenerationStopsOnlyOnEndOfTextOrMessage) {
+    using blackwell::qwen4::Generation;
+    EXPECT_EQ(Generation::vocab, 248320u);
+    for (uint32_t id = 0; id < Generation::vocab; ++id)
+        ASSERT_EQ(Generation::is_eos(id), id == 248044 || id == 248046) << id;
+}
 
 TEST(Q4CudaPagedKV, DecoderChunkRollbackAndReset) {
     using blackwell::qwen4::DecoderState;

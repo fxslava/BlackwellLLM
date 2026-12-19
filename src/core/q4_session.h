@@ -51,7 +51,28 @@ public:
         sequence_ = next_sequence();
     }
     size_t position() const { return state_.position(); }
+    int capacity() const { return state_.capacity(); }
     size_t pinned_bytes() const { return staging_.capacity(); }
+
+    // PLE reads use existing tiles. Decoder work stays causal and token-wise.
+    // Each tile commits separately. The generation owner restores the prior
+    // request prefix on a later failure. Only the final logits are returned.
+    const float* run_prompt(std::span<const uint32_t> ids, NgramReader& reader,
+                            const NgramHash& hash, float scale, ExclusiveExperts& experts,
+                            const WeightLookup& weights, const Trace& trace = {},
+                            std::stop_token stop = {}) {
+        if (ids.empty() || ids.size() > size_t(capacity()) - position())
+            throw std::out_of_range("Q4 prompt");
+        for (auto id : ids)
+            if (id >= decoder_detail::Step::V) throw std::out_of_range("Q4 token");
+        const float* logits = nullptr;
+        while (!ids.empty()) {
+            const auto part = ids.first((std::min)(tile, ids.size()));
+            logits = run(part,reader,hash,scale,experts,weights,trace,stop);
+            ids = ids.subspan(part.size());
+        }
+        return logits;
+    }
 
     // Returned logits are borrowed until next run/reset. Traces are provisional
     // and may abort a transaction by throwing, including between layers.
@@ -59,9 +80,13 @@ public:
                      const NgramHash& hash, float scale, ExclusiveExperts& experts,
                      const WeightLookup& weights, const Trace& trace = {},
                      std::stop_token stop = {}) {
-        if (running_) throw std::logic_error("Active Q4 session");
-        struct Guard { bool& active; ~Guard() { active = false; } } guard{running_};
-        running_ = true;
+        if (running_ || experts.tile_active_) throw std::logic_error("Active Q4 session");
+        struct Guard {
+            bool& active;
+            bool& tile_active;
+            ~Guard() { active = tile_active = false; }
+        } guard{running_,experts.tile_active_};
+        running_ = experts.tile_active_ = true;
         if (!healthy_) throw std::logic_error("Rebuild Q4 session after drain failure");
         if (ids.empty() || ids.size() > tile || ids.size() > size_t(state_.capacity()) - position())
             throw std::out_of_range("Q4 tile");

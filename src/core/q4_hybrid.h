@@ -40,6 +40,13 @@ public:
         for (size_t i = 0; i < config.teams; ++i)
             teams_.push_back(std::make_unique<cpu::Team>(config.threads));
     }
+    bool enabled() const { return config_.mode != HybridMode::gpu; }
+    void set_mode(HybridMode mode) {
+        if (running_) throw std::logic_error("Active Q4 hybrid row");
+        if (mode < HybridMode::gpu || mode > HybridMode::dynamic)
+            throw std::invalid_argument("Invalid Q4 expert mode");
+        config_.mode = mode;
+    }
     const HybridRow& last() const { return row_; }
     size_t pinned_bytes() const { return io_.pinned_bytes(); }
     void drain() { io_.drain(); }

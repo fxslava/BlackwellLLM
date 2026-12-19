@@ -1,0 +1,207 @@
+#pragma once
+#ifdef BLACKWELL_Q4_DRAFTS
+
+#include "q4_session.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numeric>
+#include <random>
+#include <span>
+#include <vector>
+
+namespace blackwell::qwen4 {
+
+// One owner, one request at a time. The owner must use this object for all
+// mutations of the borrowed session and expert bank until it is discarded.
+class Generation {
+public:
+    static constexpr size_t limit = 384;
+    static constexpr size_t vocab = decoder_detail::Step::V;
+    struct Result {
+        std::vector<uint32_t> tokens;
+        bool eos = false;
+        bool stopped = false;
+        uint32_t terminal = 0;
+    };
+
+    Generation(DecoderSession& session, NgramReader& reader, const NgramHash& hash,
+               float scale, ExclusiveExperts& experts, WeightLookup weights)
+        : session_(session), reader_(reader), hash_(hash), scale_(scale),
+          experts_(experts), weights_(std::move(weights)), logits_(vocab) {
+        if (session_.position() || !weights_) throw std::invalid_argument("Q4 generation initialization");
+    }
+    Generation(const Generation&) = delete;
+    Generation& operator=(const Generation&) = delete;
+
+    size_t position() const { return committed_; }
+
+    void reset() {
+        check_idle();
+        healthy_ = false;
+        experts_.cancel();
+        session_.reset();
+        committed_ = 0;
+        healthy_ = true;
+    }
+
+    static void admit(size_t capacity, size_t history, size_t prompt, size_t max_new) {
+        const auto cap = (std::min)(capacity, limit);
+        if (!prompt || !max_new) throw std::invalid_argument("Empty Q4 prompt or generation");
+        if (history > cap || prompt > cap-history || max_new > cap-history-prompt)
+            throw std::out_of_range("Q4 generation exceeds context");
+    }
+
+    static bool is_eos(uint32_t id) { return id == 248046 || id == 248044; }
+
+    // prompt is an already formatted suffix, with no implicit BOS. Each
+    // selected ID, even EOS or the stop sequence, advances the decoder.
+    // Only visible tokens reach the callback. Streaming is provisional
+    // until return; discard the request's output if a callback or run fails.
+    Result generate(std::span<const uint32_t> prompt, size_t max_new,
+                    const std::function<void(uint32_t)>& stream = {},
+                    std::stop_token stop = {}, const Trace& trace = {},
+                    HybridMode prefill = HybridMode::first, HybridMode decode = HybridMode::first,
+                    std::span<const uint32_t> stop_sequence = {},
+                    float temperature = 0.f, float top_p = 1.f, size_t top_k = 20, uint32_t seed = 0) {
+        check_idle();
+        admit(size_t(session_.capacity()), committed_, prompt.size(), max_new);
+        if (stop_sequence.size() > limit || !std::isfinite(temperature) || temperature < 0 ||
+            !(top_p > 0 && top_p <= 1) || !top_k || top_k > vocab)
+            throw std::invalid_argument("Invalid Q4 generation options");
+        for (auto seq : {prompt, stop_sequence})
+            for (auto id : seq) if (id >= vocab) throw std::out_of_range("Q4 token");
+        auto check = [&] {
+            if (stop.stop_requested()) throw std::runtime_error("Cancelled Q4 request");
+        };
+        check();
+        Result result;
+        result.tokens.reserve(max_new);
+        std::mt19937 rng(seed);
+        if (temperature > 0) ranks_.resize(vocab);
+        experts_.set_mode(decode); // validate both policies before processing the prompt
+        experts_.set_mode(prefill);
+
+        struct Guard { bool& active; ~Guard() { active = false; } } guard{active_};
+        active_ = true;
+        size_t used = committed_, sent = 0;
+        auto append = [&](uint32_t id, HybridMode mode) {
+            ids_[used] = id;
+            modes_[used++] = mode;
+        };
+        for (auto id : prompt) append(id, prefill);
+        auto flush = [&](size_t count) {
+            while (sent < count) {
+                check();
+                if (stream) stream(result.tokens[sent]);
+                ++sent;
+                check();
+            }
+        };
+        try {
+            auto* next = session_.run_prompt(std::span(ids_).subspan(committed_,prompt.size()),
+                reader_,hash_,scale_,experts_,weights_,trace,stop);
+            experts_.set_mode(decode);
+            for (size_t step = 0; step < max_new; ++step) {
+                check();
+                const auto id = select(next,temperature,top_p,top_k,rng);
+                append(id,decode);
+                if (is_eos(id)) {
+                    result.eos = true;
+                    result.terminal = id;
+                } else {
+                    result.tokens.push_back(id);
+                    // Withhold only the suffix that could still become a stop.
+                    auto pending = std::span(result.tokens).subspan(sent);
+                    auto held = (std::min)(pending.size(),stop_sequence.size());
+                    while (held && !std::equal(pending.end()-held,pending.end(),stop_sequence.begin()))
+                        --held;
+                    if (held && held == stop_sequence.size()) {
+                        result.stopped = true;
+                        result.tokens.resize(result.tokens.size()-held);
+                    } else {
+                        flush(result.tokens.size()-held);
+                    }
+                }
+                check();
+                next = session_.run(std::span(ids_).subspan(used-1,1),
+                    reader_,hash_,scale_,experts_,weights_,trace,stop);
+                if (result.eos || result.stopped) break;
+            }
+            flush(result.tokens.size());
+            check();
+            committed_ = used;
+            return result;
+        } catch (...) {
+            restore();
+            throw;
+        }
+    }
+
+private:
+    void check_idle() const {
+        if (active_) throw std::logic_error("Active Q4 generation");
+        if (!healthy_ || session_.position() != committed_)
+            throw std::logic_error("Rebuild Q4 generation session");
+    }
+
+    // DecoderSession commits one tile. A later failure must roll back earlier
+    // tiles too. Replay the bounded committed prefix without callbacks or
+    // cancellation, preserving scheduling boundaries. Fail closed on error.
+    void restore() {
+        healthy_ = false;
+        experts_.cancel();
+        session_.reset();
+        for (size_t i = 0; i < committed_;) {
+            size_t end = i+1;
+            while (end < committed_ && modes_[end] == modes_[i]) ++end;
+            experts_.set_mode(modes_[i]);
+            session_.run_prompt(std::span(ids_).subspan(i,end-i),reader_,hash_,scale_,experts_,weights_);
+            i = end;
+        }
+        healthy_ = true;
+    }
+
+    // The existing CUDA argmax does not break ties by ID. sample_top_p
+    // uses a process-wide RNG and has no top-k or deterministic retry.
+    // Use one checked readback for finite validation and both selections.
+    uint32_t select(const float* device, float temperature, float top_p,
+                    size_t top_k, std::mt19937& rng) {
+        CUDA_CHECK_THROW(cudaMemcpy(logits_.data(),device,vocab*sizeof(float),cudaMemcpyDeviceToHost));
+        for (float value : logits_)
+            if (!std::isfinite(value)) throw std::runtime_error("Nonfinite Q4 logits");
+        if (!temperature)
+            return uint32_t(std::max_element(logits_.begin(),logits_.end())-logits_.begin());
+
+        std::iota(ranks_.begin(),ranks_.end(),0u);
+        std::partial_sort(ranks_.begin(), ranks_.begin()+top_k, ranks_.end(), [&](uint32_t a, uint32_t b) {
+            return logits_[a] == logits_[b] ? a < b : logits_[a] > logits_[b];
+        });
+        const double peak = logits_[ranks_[0]];
+        auto weight = [&](size_t i) { return std::exp((logits_[ranks_[i]]-peak)/temperature); };
+        double sum = 0, mass = 0;
+        for (size_t i = 0; i < top_k; ++i) sum += weight(i);
+        size_t count = 0;
+        while (count < top_k && mass < top_p*sum) mass += weight(count++);
+        double draw = std::generate_canonical<double,53>(rng)*mass;
+        for (size_t i = 0; i+1 < count; ++i)
+            if ((draw -= weight(i)) < 0) return ranks_[i];
+        return ranks_[count-1];
+    }
+
+    DecoderSession& session_;
+    NgramReader& reader_;
+    NgramHash hash_;
+    float scale_;
+    ExclusiveExperts& experts_;
+    WeightLookup weights_;
+    std::vector<float> logits_;
+    std::vector<uint32_t> ranks_;
+    std::array<uint32_t,limit> ids_{};
+    std::array<HybridMode,limit> modes_{};
+    size_t committed_ = 0;
+    bool healthy_ = true, active_ = false;
+};
+
+} // namespace blackwell::qwen4
+#endif
