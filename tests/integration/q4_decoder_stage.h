@@ -1,6 +1,7 @@
 #pragma once
 #include <iomanip>
-#include "q4_session.h"
+#include "q4_generation.h"
+#include "q4_chat.h"
 
 namespace {
 namespace q4_stage {
@@ -145,6 +146,8 @@ struct Weights {
 };
 } // namespace q4_stage
 
+#include "q4_generation_stage.h"
+
 TEST(Q4Stage, Decoder) {
     using namespace q4_stage;
     const auto root = env_or("BLACKWELL_Q4_MODEL", "");
@@ -155,7 +158,8 @@ TEST(Q4Stage, Decoder) {
                            (numpy ? "q4-portable" : "q4-decoder");
     std::cout << "capture=" << directory << std::endl;
     std::filesystem::create_directories(directory);
-    constexpr int context = 64;
+    const bool generation=env_or("BLACKWELL_Q4_GENERATE","")=="1";
+    const int context=generation ? int(Generation::limit) : 64;
     const auto policy = env_or("BLACKWELL_Q4_PLE", "hybrid");
     ASSERT_TRUE(policy == "ssd" || policy == "ram" || policy == "hybrid");
     const auto mode = policy == "ssd" ? NgramMode::Ssd :
@@ -169,6 +173,11 @@ TEST(Q4Stage, Decoder) {
     if (async) {
         ASSERT_FALSE(numpy);
         ASSERT_TRUE(replay_only);
+    }
+    if (generation) {
+        ASSERT_TRUE(async && !routes && !numpy && policy=="hybrid");
+        ASSERT_EQ(env_or("BLACKWELL_Q4_CONNECTED","0"),"0");
+        ASSERT_EQ(env_or("BLACKWELL_Q4_BASELINE","0"),"0");
     }
     const auto slot_text = env_or("BLACKWELL_Q4_SLOTS","16");
     const auto depth_text = env_or("BLACKWELL_Q4_PROTECTION","0");
@@ -196,7 +205,7 @@ TEST(Q4Stage, Decoder) {
     Cache::Preload source{records,256,Nvfp4Record::raw,bank,
         [&](size_t i, std::span<uint8_t> dst) { weights.preload(i,dst); }};
     Cache::MigrationConfig config{depth,slots*Nvfp4Record::stride};
-    const auto path_mode = env_or("BLACKWELL_Q4_HYBRID","gpu");
+    const auto path_mode = env_or("BLACKWELL_Q4_HYBRID",generation ? "first" : "gpu");
     ASSERT_TRUE(path_mode=="gpu" || (async && !routes && (path_mode=="first" ||
                 path_mode=="fixed" || path_mode=="dynamic")));
     HybridConfig hybrid{path_mode=="first" ? HybridMode::first :
@@ -221,6 +230,12 @@ TEST(Q4Stage, Decoder) {
         std::chrono::steady_clock::now()-start).count() << " free_device=" << free_device()
         << " pinned=" << experts.pinned_bytes()+session.pinned_bytes() << std::endl;
 
+    if (generation) {
+        const auto init_ms=std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-start).count();
+        generate_cases(root,path_mode,hybrid.mode,session,reader,weights,experts,lookup,init_ms);
+        return;
+    }
     const std::array<uint32_t,4> ids{9707,11,1879,0};
     const std::span<const uint32_t> tokens(ids);
     auto run = [&](std::span<const uint32_t> chunk, const Trace& trace) {
