@@ -93,9 +93,14 @@ public:
         return cache_.host_completions(layer, expert);
     }
     size_t pinned_bytes() const { return cache_.pinned_bytes() + (hybrid_ ? hybrid_->pinned_bytes() : 0) + (batch_ ? batch_->flags.capacity() : 0); }
+    static constexpr size_t auxiliary_pinned(bool hybrid) {
+        return batch_flags*sizeof(int) + (hybrid ? HybridTransport::staging_bytes : 0);
+    }
+    HybridStats worker_stats() const { return hybrid_ ? hybrid_->stats() : HybridStats{}; }
+    size_t free_slots() const { return cache_.free_slots(); }
     cudaStream_t stream() const { return batch_ ? batch_->compute : nullptr; }
-    void begin_token(uint64_t sequence) {
-        if (batch_) cache_.begin_token(sequence);
+    void begin_token(uint64_t sequence, size_t rows = 1) {
+        if (batch_) cache_.begin_token(sequence,rows);
     }
     const float* factors(size_t layer, int id) const {
         return batch_ ? batch_->factors.at(layer*experts_ + id).data() : nullptr;
@@ -159,6 +164,20 @@ public:
         },[&](size_t ordinal,int id,const uint8_t* src,float* dst) {
             consume(id,src,dst,flags+flags_per_expert*ordinal);
         },[&] { check_batch(flags); },stop,native);
+    }
+
+    // A group is a subset of several complete routes. Validate each full
+    // row before admitting the first demand. Never normalize a subset.
+    void validate_route(std::span<const int> ids, std::span<const float> scores) const {
+        validate(ids,scores);
+    }
+
+    template<class Consume>
+    void dispatch_group(size_t layer, std::span<const int> ids, std::span<const uint8_t> masks,
+                        Consume&& consume, std::stop_token stop) {
+        if (!batch_ || hybrid()) throw std::logic_error("Grouped experts require GPU execution");
+        fence_inputs();
+        cache_.migrate(layer,ids,stream(),consume,stop,masks);
     }
 
 private:

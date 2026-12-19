@@ -1,8 +1,10 @@
+#include "operation_cancelled.h"
 #include "moe_storage.h"
 #include "moe_policy.h"
 #include "memory_pool.h"  // PinnedHostPool, DeviceBuffer, ModelConfig, SafetensorsLoader
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <climits>
 #ifdef _WIN32
@@ -211,6 +213,7 @@ struct Migration {
     std::array<Move,ExpertCache::kBatch> moves;
     std::vector<size_t> keys; // projected slot map, never externally visible
     uint64_t sequence = 0, generation = 0;
+    size_t rows = 0;
     bool active = false, poisoned = false;
     cudaStream_t download = nullptr;
 
@@ -368,6 +371,7 @@ struct ExpertCache::Impl {
             block.reset();
             --counters.host_experts;
             ++counters.device_experts;
+            counters.peak_device_experts = (std::max)(counters.peak_device_experts,counters.device_experts);
         }
         slot.layer = move.key / count;
         slot.expert = int(move.key % count);
@@ -405,6 +409,7 @@ struct ExpertCache::Impl {
         m.queue.clear();
         m.policy.reset();
         m.generation = 0;
+        m.rows = 0;
         for (size_t start = 0; start < slots.size(); start += kBatch) {
             const auto rows = (std::min)(kBatch,slots.size()-start);
             for (size_t i = 0; i < rows; ++i) {
@@ -470,6 +475,7 @@ struct ExpertCache::Impl {
         }
         if (slot.expert >= 0) ++counters.evictions;
         else ++counters.device_experts;
+        counters.peak_device_experts = (std::max)(counters.peak_device_experts,counters.device_experts);
         slot.layer = layer;
         slot.expert = expert;
         ++counters.misses;
@@ -567,19 +573,21 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
 
 ExpertCache::~ExpertCache() = default;
 
-uint64_t ExpertCache::begin_token(uint64_t sequence) {
+uint64_t ExpertCache::begin_token(uint64_t sequence, size_t rows) {
+    if (!rows || rows > kBatch) throw std::invalid_argument("MoE: invalid migration rows");
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active)
         throw std::logic_error("MoE: unavailable migration scheduler");
     auto& m = *c.migration;
-    m.generation = m.policy.begin_token(sequence);
+    m.generation = m.policy.begin_token(sequence, rows);
+    m.rows = rows;
     m.sequence = sequence;
     return m.generation;
 }
 
 void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                           const std::function<void(size_t, const uint8_t*)>& consume,
-                          std::stop_token stop) {
+                          std::stop_token stop, std::span<const uint8_t> row_masks) {
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active || !c.migration->generation)
         throw std::logic_error("MoE: begin a token before migration");
@@ -589,6 +597,13 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     CUDA_CHECK_THROW(cudaStreamGetFlags(compute,&flags));
     if (!(flags & cudaStreamNonBlocking)) throw std::invalid_argument("MoE: blocking expert stream");
     auto& m = *c.migration;
+    static_assert(kBatch == 8);
+    if (!row_masks.empty() || m.rows > 1) {
+        if (row_masks.size() != ids.size()) throw std::invalid_argument("MoE: missing row masks");
+        for (auto mask : row_masks)
+            if (!mask || (mask >> m.rows)) throw std::invalid_argument("MoE: invalid row mask");
+    }
+    size_t saved = 0;
     std::array<MigrationQueue::Handle,kBatch> handles{};
     // Validate the entire route before scheduling anything. A duplicate
     // would otherwise lose its accumulation rank when the queue coalesces it.
@@ -618,7 +633,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     size_t soft = 0;
     try {
         const auto check_cancel = [&] {
-            if (stop.stop_requested()) throw std::runtime_error("MoE: cancelled migration");
+            if (stop.stop_requested()) throw OperationCancelled("MoE: cancelled migration");
         };
         cudaEvent_t terminal = nullptr;
         for (size_t r = 0; r < ids.size(); ++r) {
@@ -642,7 +657,13 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,compute));
             if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
             m.keys[move.slot] = move.key;
-            m.policy.touch(move.key);
+            if (row_masks.empty()) m.policy.touch(move.key);
+            else {
+                const unsigned mask = row_masks[r];
+                const auto demands = static_cast<unsigned>(std::popcount(mask));
+                m.policy.touch(move.key, static_cast<unsigned>(m.rows) - std::bit_width(mask), demands);
+                saved += demands - 1;
+            }
         }
         // All victim copies precede their corresponding uploads. The last
         // upload event therefore joins both directions, including one-slot reuse.
@@ -664,6 +685,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         else c.publish(r,m.moves[r]);
     }
     ++c.counters.batches;
+    c.counters.grouped_savings += saved;
     c.counters.last_hit_mask = hit_mask;
     c.counters.soft_evictions += soft;
     m.active = false;

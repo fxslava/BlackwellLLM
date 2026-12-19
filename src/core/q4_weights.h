@@ -20,6 +20,9 @@ public:
     static constexpr size_t records = 40 * 256;
     static constexpr size_t bank = records * Nvfp4Record::stride;
     static constexpr size_t dense_limit = 5389ull << 20;
+    static constexpr size_t upload_bytes = 16u << 20;
+    static constexpr size_t ple_bytes = 128ull * 1250028 * 128;
+    static size_t dense_bytes();
     std::map<std::string,DeviceBuffer<__nv_bfloat16>> dense;
     NgramHash hash{};
     float scale{};
@@ -28,6 +31,13 @@ public:
     explicit TextWeights(const std::string& root);
     void preload(size_t id, std::span<uint8_t> dst) {
         Nvfp4Record::read(sources_.at(id),dst);
+    }
+
+    // Call only after the last preload. Golden's replay verifier can retain
+    // the locations and handles to read selected records again.
+    void release_preload() noexcept {
+        std::vector<Nvfp4Record::Source>{}.swap(sources_);
+        files_.clear();
     }
 };
 } // namespace blackwell::qwen4

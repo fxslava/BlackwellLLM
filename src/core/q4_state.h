@@ -34,7 +34,7 @@ class DecoderState {
     std::unique_ptr<QsaCache> cache_;
     NgramHistory ids_;
     size_t phase_ = 0;
-    bool valid_ = false, active_ = false;
+    bool valid_ = false, active_ = false, poisoned_ = false;
 
 public:
     static size_t bytes(int capacity, bool paged = false) {
@@ -50,13 +50,15 @@ public:
     }
 
     void reset() {
-        if (active_) throw std::logic_error("Active Q4 chunk");
+        if (active_ || poisoned_) throw std::logic_error("Unavailable Q4 chunk");
         valid_ = false;
+        poisoned_ = true;
         if (cache_) cache_->reset();
         live_.zero();
         CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
         cursor_.reset();
         ids_.reset();
+        poisoned_ = false;
         valid_ = true;
     }
 
@@ -87,6 +89,18 @@ public:
     // entire chunk, including earlier tokens. No partial position is exposed.
     template<class Step>
     void run(std::span<const uint32_t> ids, Step&& step, kv::Phase phase = kv::Phase::prefill) {
+        transaction(ids,[&](int start) {
+            for (size_t i = 0; i < ids.size(); ++i) {
+                step(i, start + static_cast<int>(i));
+                advance_ple();
+            }
+        },phase);
+    }
+
+    void advance_ple() { phase_ ^= 1; }
+
+    template<class Tile>
+    void transaction(std::span<const uint32_t> ids, Tile&& tile, kv::Phase phase) {
         if (!valid_ || active_) throw std::logic_error("Unavailable Q4 state");
         for (auto id : ids) if (id >= 248320) throw std::out_of_range("Q4 token");
         cursor_.begin(ids.size());
@@ -96,10 +110,7 @@ public:
             phase_ = 0;
             CUDA_CHECK_THROW(cudaMemcpyAsync(pending_.get(), live_.get(), live_.size_bytes(),
                                             cudaMemcpyDeviceToDevice, nullptr));
-            for (size_t i = 0; i < ids.size(); ++i) {
-                step(i, static_cast<int>(position() + i));
-                phase_ ^= 1;
-            }
+            tile(static_cast<int>(position()));
             if (phase_)
                 CUDA_CHECK_THROW(cudaMemcpyAsync(next_ple(), ple(), ple_size * sizeof(float),
                                                 cudaMemcpyDeviceToDevice, nullptr));
@@ -115,6 +126,8 @@ public:
             if (cache_ && !cache_->cancel()) valid_ = false;
             cursor_.cancel();
             active_ = false;
+            poisoned_ = !valid_;
+            if (poisoned_) throw std::runtime_error("Q4 state drain failed");
             throw;
         }
     }

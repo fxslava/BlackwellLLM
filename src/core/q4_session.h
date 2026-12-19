@@ -1,5 +1,6 @@
 #pragma once
 #ifdef BLACKWELL_Q4_DRAFTS
+#include "operation_cancelled.h"
 #include "memory_pool.h"
 #include "q4_forward.h"
 #include <future>
@@ -20,10 +21,16 @@ class DecoderSession {
     uint64_t sequence_ = next_sequence();
     const Arithmetic arithmetic_;
     const size_t prompt_chunk_;
+    const bool batched_;
     DecoderState state_;
-    PinnedHostPool staging_{tile * row};
-    DeviceBuffer<uint8_t> rows_{tile * row};
-    DeviceBuffer<float> scratch_{2 * 1024 * 1024};
+public:
+    static constexpr size_t staging_bytes = tile * row;
+    static constexpr size_t scratch_words = 2 * 1024 * 1024;
+    static constexpr size_t workspace_bytes = staging_bytes + scratch_words*sizeof(float);
+private:
+    PinnedHostPool staging_{staging_bytes};
+    DeviceBuffer<uint8_t> rows_{staging_bytes};
+    DeviceBuffer<float> scratch_{scratch_words};
     cudaStream_t transfer_ = nullptr;
     cudaEvent_t ready_ = nullptr;
     int device_ = 0;
@@ -31,14 +38,10 @@ class DecoderSession {
 
 public:
     explicit DecoderSession(int capacity, Arithmetic arithmetic = Arithmetic::ordered,
-                            KvMode mode = KvMode::legacy, size_t prompt_chunk = tile)
-        : arithmetic_(arithmetic), prompt_chunk_(prompt_chunk), state_(capacity,mode) {
-        if (!prompt_chunk_ || prompt_chunk_ > tile)
-            throw std::invalid_argument("Q4 prompt chunk must be in [1,64]");
-        if (mode != KvMode::legacy && arithmetic != Arithmetic::bf16)
-            throw std::invalid_argument("Paged QSA requires BF16");
-        if (arithmetic != Arithmetic::ordered && arithmetic != Arithmetic::numpy && arithmetic != Arithmetic::bf16)
-            throw std::invalid_argument("Unsupported Q4 arithmetic");
+                            KvMode mode = KvMode::legacy, size_t prompt_chunk = tile,
+                            bool batched = false)
+        : arithmetic_(arithmetic), prompt_chunk_(prompt_chunk), batched_(batched),
+          state_(validate(capacity,arithmetic,mode,prompt_chunk,batched),mode) {
         CUDA_CHECK_THROW(cudaGetDevice(&device_));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
         try {
@@ -49,6 +52,18 @@ public:
         }
     }
 
+    static int validate(int capacity, Arithmetic arithmetic, KvMode mode, size_t chunk, bool batched) {
+        if (batched && (mode == KvMode::legacy || chunk < 2 || chunk > moe::ExpertCache::kBatch))
+            throw std::invalid_argument("Batched Q4 requires paged BF16 arithmetic and chunk 2..8");
+        if (!chunk || chunk > tile)
+            throw std::invalid_argument("Q4 prompt chunk must be in [1,64]");
+        if (mode != KvMode::legacy && arithmetic != Arithmetic::bf16)
+            throw std::invalid_argument("Paged QSA requires BF16");
+        if (arithmetic != Arithmetic::ordered && arithmetic != Arithmetic::numpy && arithmetic != Arithmetic::bf16)
+            throw std::invalid_argument("Unsupported Q4 arithmetic");
+        return capacity;
+    }
+
     Arithmetic arithmetic() const noexcept { return arithmetic_; }
     ~DecoderSession() {
         cudaEventDestroy(ready_);
@@ -56,7 +71,7 @@ public:
     }
 
     void reset() {
-        if (running_) throw std::logic_error("Active Q4 session");
+        if (running_ || !healthy_) throw std::logic_error("Unavailable Q4 session");
         state_.reset();
         sequence_ = next_sequence();
     }
@@ -72,7 +87,7 @@ public:
     }
     size_t pinned_bytes() const { return staging_.capacity()+kv_budget().pinned; }
 
-    // PLE reads use existing tiles. Decoder work stays causal and token-wise.
+    // PLE reads use existing tiles. Layer-major execution is an explicit opt-in.
     // Each tile commits separately. The generation owner restores the prior
     // request prefix on a later failure. Only the final logits are returned.
     const float* run_prompt(std::span<const uint32_t> ids, NgramReader& reader,
@@ -112,6 +127,9 @@ public:
             throw std::out_of_range("Q4 tile");
         if (arithmetic_ == Arithmetic::numpy && experts.stream()) throw std::invalid_argument("Migration requires ordered Q4 arithmetic");
         if (arithmetic_ == Arithmetic::numpy && position() + ids.size() > 4) throw std::out_of_range("Q4 NumPy verification context");
+        const bool grouped = batched_ && ids.size() > 1;
+        if (grouped && (ids.size() > prompt_chunk_ || experts.hybrid() || !experts.stream()))
+            throw std::invalid_argument("Invalid batched prefill tile or expert mode");
         std::array<std::array<uint64_t,16>,tile> hashes;
         auto history = state_.previous();
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -119,7 +137,7 @@ public:
             history.append(ids.subspan(i, 1));
         }
         auto check = [&] {
-            if (stop.stop_requested()) throw std::runtime_error("Cancelled Q4 tile");
+            if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 tile");
         };
         check();
         auto producer = std::async(std::launch::async, [&] {
@@ -140,20 +158,34 @@ public:
         };
         const float* result = nullptr;
         try {
-            state_.run(ids, [&](size_t i, int p) {
+            if (grouped) {
+                state_.transaction(ids, [&](int p) {
+                    check();
+                    experts.begin_token(sequence_,ids.size());
+                    result = forward_tile(ids,p,state_,experts,weights,rows_.get(),scale,
+                                          {scratch_.get(),scratch_.count()},trace,wait,arithmetic_,stop);
+                    check();
+                },phase);
+            } else state_.run(ids, [&](size_t i, int p) {
                 check();
                 experts.begin_token(sequence_);
-                result = forward_one(int(ids[i]), p, state_, experts, weights, rows_.get() + i*row,
+                result = forward_tile(ids.subspan(i,1), p, state_, experts, weights, rows_.get() + i*row,
                                      scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop);
                 check();
             },phase);
         } catch (...) {
-            if (producer.valid()) producer.wait();
+            auto error = std::current_exception();
+            if (producer.valid()) {
+                try { producer.get(); }
+                catch (const OperationCancelled&) {}
+                catch (...) { error = std::current_exception(); }
+            }
             healthy_ = false;
-            CUDA_CHECK_THROW(cudaStreamSynchronize(transfer_));
+            const auto drained = cudaStreamSynchronize(transfer_);
             experts.cancel();
+            CUDA_CHECK_THROW(drained);
             healthy_ = true;
-            throw;
+            std::rethrow_exception(error);
         }
         return result;
     }

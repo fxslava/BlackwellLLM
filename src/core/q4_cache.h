@@ -42,9 +42,15 @@ class QsaCache {
 public:
     static constexpr size_t tile = 64;
     QsaCache(int capacity, KvMode mode)
-        : geometry_(geometry(capacity, mode)), store_(geometry_),
+        : QsaCache(capacity,mode,estimate(capacity,mode)) {}
+
+    QsaCache(int capacity, KvMode mode, kv::Budget limit)
+        : geometry_(geometry(capacity, mode)), store_(geometry_,admit(geometry_,limit)),
           table_(1+(capacity-1)/page_rows),
           host_(table_.size_bytes()*layers*tile + sizeof(int)) {}
+
+    // Drain before freeing descriptors and pinned upload sources.
+    ~QsaCache() { store_.cancel(); }
 
     static kv::Budget estimate(int capacity, KvMode mode) {
         return estimate(geometry(capacity, mode));
@@ -52,6 +58,13 @@ public:
     kv::Budget budget() const { return estimate(geometry_); }
 
 private:
+    static kv::Budget admit(const kv::Geometry& g, kv::Budget limit) {
+        const auto total = estimate(g);
+        if (total.device > limit.device || total.pinned > limit.pinned || total.host > limit.host)
+            throw std::length_error("QSA cache budget");
+        return kv::PageStore::estimate(g);
+    }
+
     static kv::Budget estimate(const kv::Geometry& g) {
         auto b = kv::PageStore::estimate(g);
         const size_t descriptors = (1+(g.capacity-1)/page_rows)*sizeof(kv::PageView);
@@ -73,8 +86,8 @@ public:
     void begin(size_t start, size_t count, kv::Phase phase) {
         if (phase != kv::Phase::prefill && !(phase == kv::Phase::decode && count == 1))
             throw std::invalid_argument("QSA phase");
-        phase_ = phase;
         store_.begin(start,count);
+        phase_ = phase;
         CUDA_CHECK_THROW(cudaMemsetAsync(invalid_.get(),0,sizeof(int),nullptr));
     }
 
@@ -106,17 +119,15 @@ public:
     }
 
     void seal() {
-        CUDA_CHECK_THROW(cudaMemcpyAsync(result(),invalid_.get(),sizeof(int),cudaMemcpyDeviceToHost,nullptr));
-        checks_ += sizeof(int);
         store_.seal([](const void* original,void* dest,int rows,int* status,cudaStream_t stream) {
             return kv::launch_pack_int8(static_cast<const __nv_bfloat16*>(original),
                                        static_cast<kv::Int8Row*>(dest),rows,status,stream);
+        },[this](cudaStream_t stream) {
+            CUDA_CHECK_THROW(cudaMemcpyAsync(result(),invalid_.get(),sizeof(int),cudaMemcpyDeviceToHost,stream));
+            checks_ += sizeof(int);
         });
     }
-    void commit() {
-        if (*result()) throw std::runtime_error("Invalid QSA attention descriptor");
-        store_.commit();
-    }
+    void commit() { store_.commit(result()); }
     bool cancel() noexcept { return store_.cancel(); }
 };
 

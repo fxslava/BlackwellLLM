@@ -11,7 +11,7 @@ using Shape = std::initializer_list<size_t>;
 // Enumerate the expected text tensors, not arbitrary fields supplied by
 // the checkpoint. SafetensorsLoader's selected path enforces local shards.
 template<class Visit>
-void schema(Visit visit) {
+void schema(Visit visit, bool dense_only = false) {
     auto bf = [&](const std::string& name, Shape shape) { visit(name,"BF16",shape); };
     auto mix = [&](const std::string& base) {
         bf(base+"hc_norm.weight",{8192});
@@ -56,6 +56,7 @@ void schema(Visit visit) {
         bf(m+"shared_expert.gate_proj.weight",{512,2048});
         bf(m+"shared_expert.up_proj.weight",{512,2048});
         bf(m+"shared_expert_gate.weight",{1,2048});
+        if (dense_only) continue;
         for (int e=0;e<256;++e) {
             const auto prefix=m+"experts."+std::to_string(e)+".";
             for (std::string_view proj : {"down","gate","up"}) {
@@ -74,6 +75,7 @@ void schema(Visit visit) {
     bf(ple+"value_proj.weight",{2048,2048});
     for (auto name : {"norm_conv","norm_key","norm_query"})
         bf(ple+name+".weight",{8192});
+    if (dense_only) return;
     visit(ngram+"layer_multipliers","I64",Shape{3});
     visit(ngram+"ngram_heads_vocab_sizes","I64",Shape{16});
     visit(ngram+"ngram_heads_offsets","I64",Shape{16});
@@ -81,7 +83,27 @@ void schema(Visit visit) {
     for (int i=0;i<128;++i)
         visit(ngram+"ngram_embedding.shard_"+std::to_string(i)+".weight","F8_E4M3",Shape{1250028,128});
 }
+
+// Shapes and element widths come only from the fixed schema above.
+size_t tensor_bytes(std::string_view dtype, Shape shape) {
+    size_t bytes = dtype=="BF16" ? 2 : dtype=="I64" ? 8 : dtype=="F32" ? 4 : 1;
+    for (auto n : shape) bytes *= n;
+    return bytes;
+}
 } // namespace
+
+size_t TextWeights::dense_bytes() {
+    static const size_t total = [] {
+        size_t bytes = 0;
+        schema([&](const std::string&,std::string_view dtype,Shape shape) {
+            const auto count = tensor_bytes(dtype,shape);
+            if (count > dense_limit-bytes) throw std::runtime_error("Qwen4 dense budget exceeded");
+            bytes += count;
+        },true);
+        return bytes;
+    }();
+    return total;
+}
 
 std::ifstream& TextWeights::file(const TensorEntry& t) {
     auto& f=files_.try_emplace(t.file_path,t.file_path,std::ios::binary).first->second;
@@ -97,17 +119,13 @@ TextWeights::TextWeights(const std::string& root) {
     size_t bytes=0;
     schema([&](const std::string& key,std::string_view dtype,Shape shape) {
         const auto& t=loader.get_tensor(key);
-        size_t expected=dtype=="BF16"?2:dtype=="I64"?8:dtype=="F32"?4:1;
-        for (auto n : shape) expected*=n;
-        if (t.dtype!=dtype || t.byte_size!=expected ||
+        if (t.dtype!=dtype || t.byte_size!=tensor_bytes(dtype,shape) ||
             !std::equal(t.shape.begin(),t.shape.end(),shape.begin(),shape.end()))
             throw std::runtime_error("Qwen4 tensor dtype or shape mismatch: "+key);
         tensors.push_back(&t);
-        if (dtype=="BF16") {
-            if (t.byte_size>dense_limit-bytes) throw std::runtime_error("Qwen4 dense budget exceeded");
-            bytes+=t.byte_size;
-        }
+        if (dtype=="BF16") bytes+=t.byte_size;
     });
+    if (bytes != dense_bytes()) throw std::runtime_error("Qwen4 dense size mismatch");
     std::sort(tensors.begin(),tensors.end(),[](auto* a,auto* b) {
         return std::tie(a->file_path,a->file_offset)<std::tie(b->file_path,b->file_offset);
     });
@@ -133,6 +151,8 @@ TextWeights::TextWeights(const std::string& root) {
         const auto& t=loader.get_tensor(ngram+"ngram_embedding.shard_"+std::to_string(i)+".weight");
         parts.push_back({t.file_path,t.file_offset,t.byte_size,128});
     }
+    if (NgramReader::layout(parts).bytes != ple_bytes)
+        throw std::runtime_error("Qwen4 PLE size mismatch");
     sources_.resize(records);
     for (size_t id=0;id<records;++id) {
         const auto prefix=language+"layers."+std::to_string(id/256)+".mlp.experts."+
@@ -151,12 +171,14 @@ TextWeights::TextWeights(const std::string& root) {
         }
     }
     // All geometry and physical extents have been checked before device allocation.
-    PinnedHostPool chunk(16u<<20);
+    PinnedHostPool chunk(upload_bytes);
+    size_t allocated = 0;
     for (auto* tensor : tensors) {
         const auto& t=*tensor;
         if (t.dtype!="BF16") continue;
         auto& dst=dense[t.name];
         dst.allocate(t.byte_size/2);
+        allocated += dst.size_bytes();
         auto& f=file(t);
         f.seekg(t.file_offset);
         for (size_t pos=0;pos<t.byte_size;pos+=chunk.capacity()) {
@@ -165,5 +187,6 @@ TextWeights::TextWeights(const std::string& root) {
             CUDA_CHECK_THROW(cudaMemcpy(dst.get()+pos/2,chunk.base(),count,cudaMemcpyHostToDevice));
         }
     }
+    if (allocated != bytes) throw std::runtime_error("Qwen4 dense allocation mismatch");
 }
 } // namespace blackwell::qwen4

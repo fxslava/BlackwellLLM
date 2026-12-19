@@ -2,6 +2,7 @@
 #include "q4_chat.h"
 #include "q4_generation.h"
 #include "q4_weights.h"
+#include "q4_tuning.h"
 #include <chrono>
 #include <windows.h>
 
@@ -10,18 +11,7 @@ namespace {
 using namespace qwen4;
 using Clock = std::chrono::steady_clock;
 constexpr size_t MiB = 1u << 20;
-struct Cancelled {};
 
-KvMode storage(KvStorage value) {
-    switch (value) {
-    case KvStorage::gpu: return KvMode::gpu;
-    case KvStorage::ram: return KvMode::ram;
-    case KvStorage::gpu_int8: return KvMode::gpu_int8;
-    case KvStorage::ram_int8: return KvMode::ram_int8;
-    case KvStorage::legacy: return KvMode::legacy;
-    }
-    throw std::invalid_argument("Invalid Qwen4 KV mode");
-}
 
 std::vector<uint32_t> initial_prompt(const EffectiveConfig& config,const Chat& chat,std::string_view user) {
     TextTurns turns;
@@ -58,10 +48,9 @@ public:
           chat_(config.model_dir), weights_(checked_model_path(config,chat_)),
           session_(static_cast<int>(config.max_context_length),
                    config.q4->arithmetic == ArithmeticMode::bf16 ? Arithmetic::bf16 : Arithmetic::ordered,
-                   storage(config.q4->kv),config.q4->chunk) {
+                   cache_mode(config.q4->kv),config.q4->chunk,config.q4->batched_prefill) {
         const auto& p = *config.q4;
-        reader_.configure(weights_.parts,p.ple == PleStorage::ram ? NgramMode::Ram :
-                          p.ple == PleStorage::ssd ? NgramMode::Ssd : NgramMode::Hybrid,p.ple_bytes);
+        reader_.configure(weights_.parts,ple_mode(p.ple),p.ple_bytes);
         MEMORYSTATUSEX host{};
         host.dwLength = sizeof(host);
         if (!GlobalMemoryStatusEx(&host) ||
@@ -73,6 +62,7 @@ public:
         Cache::MigrationConfig migration{p.protection,p.slots*Nvfp4Record::stride};
         HybridConfig hybrid{mode_,8,p.teams,p.threads};
         experts_ = std::make_unique<ExclusiveExperts>(source,p.slots,migration,hybrid);
+        weights_.release_preload();
         generation_ = std::make_unique<Generation>(session_,reader_,weights_.hash,weights_.scale,*experts_,
             [this](const std::string& key) {
                 const auto& w = weights_.dense.at(key);
@@ -95,7 +85,7 @@ public:
                                     : initial_prompt(config_,chat_,user);
         GenerationResult turn;
         turn.prompt_tokens = ids.size();
-        auto check = [&] { if (stop.stop_requested()) throw Cancelled{}; };
+        auto check = [&] { if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 turn"); };
         const auto start = Clock::now();
         auto ready = start;
         size_t rows = 0;
@@ -116,11 +106,11 @@ public:
                 turn.text += bytes;
                 if (stream) stream(token,bytes);
                 check();
-            },{},trace,mode_,mode_,{},config_.temperature,config_.top_p,config_.top_k,config_.seed);
+            },stop,trace,mode_,mode_,{},config_.temperature,config_.top_p,config_.top_k,config_.seed);
             closed_ = result.eos && result.terminal == 248046;
             turn.eos = result.eos;
             turn.generated_tokens = result.tokens.size();
-        } catch (const Cancelled&) {
+        } catch (const OperationCancelled&) {
             GenerationResult cancelled;
             cancelled.cancelled = true;
             return cancelled;

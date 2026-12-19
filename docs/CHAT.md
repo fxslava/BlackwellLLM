@@ -203,7 +203,8 @@ chat autotune setting controls only Qwen4 resource sizing. Dense chat rejects ma
 | `--protection N` | 1, allowed 0–2 | Fixed expert protection depth |
 | `--ram-mib`, `--vram-mib`, `--pinned-mib` | Positive MiB limits, API units are bytes | Bounds checked before allocation, never increased to fit the request |
 | `--ple` | `hybrid` (64 MiB cache), `ram`, `ssd` | Explicit placement, no storage benchmark |
-| `--chunk N` | 64, allowed 1–64 | Fixed prompt tile size. Computation within a tile remains sequential. |
+| `--chunk N` | 64, allowed 1–64 | Fixed prompt tile size. Default execution processes rows sequentially. The explicit batched option uses 2–8 rows. |
+| `--batched-prefill` | Off. Requires GPU expert scheduling, paged KV and BF16 arithmetic. Defaults to chunk 8 when selected. | No implicit fallback for incompatible requests. A final single row uses the scalar path. |
 | `--arithmetic` | `bf16` or experimental `ordered` | Ordered requires `legacy` KV and selects it when omitted |
 | `--kv` | `gpu` (default BF16), `ram`, `gpu_int8`, `ram_int8`, `legacy` | Paged modes require BF16. Experimental INT8 is additive for decode. Original history remains available for prefill. |
 | `--top-k N`, `--seed N` | Top-k defaults to 20 in 1–248,320. Seed defaults to unsigned 32-bit 0. | The sampler initializes from this seed each turn. |
@@ -221,9 +222,19 @@ The separate pinned budget must fit staging and transfer buffers. In
 are estimates for admission. They do not measure process peaks or reserve
 memory against other applications.
 
+## Experimental layer-wise prefill
+
+```powershell
+& $chat --execution gpu --batched-prefill --chunk 8 --kv gpu --trace-tokens
+```
+
+This private option groups actual routed tokens within each layer. Hyper-connection reads and joins, routing, shared projections and the NVFP4 expert calls can process multiple rows together. Each expert sees only the rows that selected it. PLE, GDN and attention update in causal order. A prefill after decode still uses original BF16 K/V. The decoder publishes a tile only after the workers, copies and status checks succeed. A cancelled conversation turn restores the previously committed prefix. GPU execution remains explicit. CPU-first and dynamic retain the original prompt loop.
+
+The `batched_prefill` diagnostic reports the resolved selection. `device_workspace` includes decoder scratch and device PLE rows. `host_workspace` includes the PLE workspace, team objects and host sampling arrays. Both are subsets of the totals. `host_allowance` and `device_allowance` report extra conservative planning amounts in bytes. Pinned memory counts once toward RAM and also has an independent limit. The temporary model upload ends before session staging begins. Estimates exclude any guarantee against a competing allocation. See the [resource contracts](handoffs/develop-contracts.md) for what still needs measurement.
+
 ## Effective configuration example
 
-This default `--inspect` result was captured in the local draft build.
+This historical `--inspect` result predates the additional workspace diagnostics and was captured in the local draft build.
 Line breaks are added for readability. Free memory and unpinned capacity
 can vary between processes. The schedule and KV lists describe the build's
 choices, each subject to the constraints above.

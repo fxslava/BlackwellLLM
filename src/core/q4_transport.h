@@ -13,7 +13,10 @@ class HybridTransport {
     static constexpr size_t width = 2048;
     static constexpr size_t rows = moe::ExpertCache::kBatch;
     static constexpr size_t bytes = width * sizeof(float);
-    PinnedHostPool host_{(1 + rows) * bytes};
+    public:
+    static constexpr size_t staging_bytes = (1 + rows) * bytes;
+private:
+    PinnedHostPool host_{staging_bytes};
     cudaEvent_t ready_{};
     enum class Phase { Idle, Downloading, Ready, Uploading, NeedsDrain };
     Phase phase_ = Phase::Idle;

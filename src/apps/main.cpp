@@ -58,6 +58,7 @@ void print_usage(const char* exe) {
         "\nLocal Qwen4 chat (requires a draft-enabled build)\n"
         "  --execution first|gpu|dynamic  --schedule first|gpu|dynamic (override)\n"
         "  --teams N  --threads N  --slots N  --protection 0|1|2  --chunk N\n"
+        "  --batched-prefill   experimental GPU, paged BF16 arithmetic, --chunk 2..8\n"
         "  --ple hybrid|ram|ssd  --kv gpu|ram|gpu_int8|ram_int8|legacy\n"
         "  --arithmetic bf16|ordered  --ram-mib N  --vram-mib N  --pinned-mib N\n"
         "\nDense models\n"
@@ -153,6 +154,10 @@ bool parse_args(int argc, char** argv, Options& opt) {
             else if (name == "--teams") q.teams = count();
             else if (name == "--threads") q.threads = count();
             else if (name == "--slots") q.slots = count();
+            else if (name == "--batched-prefill") {
+                if (eq != arg.npos) bad_usage("--batched-prefill takes no value");
+                q.batched_prefill = true;
+            }
             else if (name == "--chunk") q.chunk = count();
             else if (name == "--protection") q.protection = number<unsigned>(value(),name,true);
             else if (name == "--gemm-threshold") chat.overrides.batched_gemm_threshold = number<int>(value(),name);

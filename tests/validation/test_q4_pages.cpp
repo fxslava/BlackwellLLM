@@ -321,6 +321,59 @@ TEST(Q4CpuPages, GeometryAndAdmissionAreCheckedBeforeAllocation) {
     EXPECT_THROW(PageStore::estimate(g), std::overflow_error);
     g.page_rows = 0;
     EXPECT_THROW(PageStore::estimate(g), std::invalid_argument);
+
+    // A ragged second page requires its own descriptor and payload slot.
+    for (auto mode : {KvMode::gpu,KvMode::ram,KvMode::gpu_int8,KvMode::ram_int8}) {
+        const auto cap = QsaCache::estimate(17,mode);
+        for (auto axis : {&Budget::device,&Budget::pinned,&Budget::host}) {
+            auto short_limit = cap;
+            ASSERT_GT(short_limit.*axis,0u);
+            --(short_limit.*axis);
+            EXPECT_THROW((void)QsaCache(17,mode,short_limit),std::length_error);
+        }
+    }
+}
+
+TEST_F(Q4CudaPages, StagedHistoryTracksLayerAndTileAndConsumerFailure) {
+    for (auto mode : {KvMode::gpu,KvMode::ram,KvMode::gpu_int8,KvMode::ram_int8}) {
+        const auto cap = QsaCache::estimate(17,mode);
+        QsaCache cache(17,mode,cap);
+        EXPECT_THROW(cache.seal(),std::logic_error);
+    }
+    PageStore store({2,3,1,16,0,2,true}, {}, stream);
+    auto append = [&](size_t row) {
+        store.begin(row,1);
+        for (size_t layer=0; layer<2; ++layer)
+            ASSERT_EQ(cudaMemsetAsync(store.append(layer,row),int(layer+1),16,stream),cudaSuccess);
+    };
+    ASSERT_NO_FATAL_FAILURE(append(0));
+    store.seal();
+    ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+    store.commit();
+    for (size_t attempt=0; attempt<2; ++attempt) {
+        ASSERT_NO_FATAL_FAILURE(append(1));
+        PageView table[2]{};
+        for (size_t layer : {0u,0u,1u,0u}) {
+            store.describe(layer,2,false,table);
+            std::array<unsigned char,16> copy{};
+            ASSERT_EQ(cudaMemcpyAsync(copy.data(),table[0].data,copy.size(),
+                                      cudaMemcpyDeviceToHost,stream),cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+            EXPECT_TRUE(std::all_of(copy.begin(),copy.end(),[&](auto b){ return b==layer+1; }));
+        }
+        EXPECT_EQ(store.stats().h2d,48u*(attempt+1));
+        store.seal();
+        ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+        if (!attempt) {
+            const int invalid = 1;
+            EXPECT_THROW(store.commit(&invalid),std::runtime_error);
+            EXPECT_EQ(store.position(),1u);
+            ASSERT_TRUE(store.cancel());
+        } else {
+            store.commit();
+        }
+    }
+    EXPECT_EQ(store.position(),2u);
 }
 
 TEST_F(Q4CudaPages, ReaderCowRollbackPublicationAndOriginalContinuation) {
@@ -332,6 +385,7 @@ TEST_F(Q4CudaPages, ReaderCowRollbackPublicationAndOriginalContinuation) {
         SCOPED_TRACE(ram);
         Geometry g{1,4,2,2048,1040,2,ram};
         PageStore store(g, PageStore::estimate(g), stream);
+        const auto empty = store.stats();
         EXPECT_THROW(store.begin(0,3), std::logic_error);
         store.begin(0,1);
         ASSERT_EQ(cudaMemsetAsync(store.append(0,0),0x3f,2048,stream), cudaSuccess);
@@ -387,15 +441,27 @@ TEST_F(Q4CudaPages, ReaderCowRollbackPublicationAndOriginalContinuation) {
         EXPECT_EQ(table[1].rows,1);
         store.describe(0,3,false,table);
         EXPECT_EQ(table[0].format,Format::bf16);
+        store.describe(0,3,false,table);
+        EXPECT_EQ(store.stats().h2d,ram ? 4096u : 0u);
+        store.describe(0,3,true,table);
+        EXPECT_EQ(table[0].format,Format::int8);
+        store.describe(0,3,false,table);
         ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
         std::vector<unsigned char> data(4096);
         ASSERT_EQ(cudaMemcpy(data.data(),table[0].data,data.size(),cudaMemcpyDeviceToHost),cudaSuccess);
         EXPECT_TRUE(std::all_of(data.begin(),data.begin()+2048,[](auto x){return x == 0x3f;}));
         EXPECT_TRUE(std::all_of(data.begin()+2048,data.end(),[](auto x){return x == 0x40;}));
-        EXPECT_EQ(store.stats().h2d,ram ? 4096u : 0u);
+        EXPECT_EQ(store.stats().h2d,ram ? 8192u : 0u);
         EXPECT_EQ(store.stats().d2h,(ram ? 8192u : 0u) + 2*sizeof(int));
         store.reset();
         EXPECT_EQ(store.position(),0u);
+        const auto kept = store.stats(); // retained original, COW version and packed lease
+        EXPECT_EQ(kept.live_device,4096u + (ram ? 0u : 4096u) + 2080u);
+        EXPECT_EQ(kept.live_pinned,ram ? 4096u : 0u);
+        EXPECT_EQ(kept.live_device + kept.available_device,empty.available_device);
+        EXPECT_EQ(kept.live_pinned + kept.available_pinned,empty.available_pinned);
+        EXPECT_GE(kept.peak_device,kept.live_device);
+        EXPECT_GE(kept.peak_pinned,kept.live_pinned);
         EXPECT_THROW((void)store.lease(0,0), std::logic_error);
         ASSERT_EQ(cudaMemcpy(data.data(),old.data(),2048,cudaMemcpyDeviceToHost),cudaSuccess);
         EXPECT_TRUE(std::all_of(data.begin(),data.begin()+2048,[](auto x){return x == 0x3f;}));

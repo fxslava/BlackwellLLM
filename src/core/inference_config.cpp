@@ -12,6 +12,7 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "q4_generation.h"
 #include "q4_tuning.h"
+#include "q4_weights.h"
 #include <windows.h>
 #endif
 
@@ -107,7 +108,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 }
 
 bool has_q4_options(const Q4Overrides& o) {
-    return o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
+    return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic;
 }
 
@@ -148,7 +149,8 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     plan.arithmetic=p.arithmetic.value_or(ArithmeticMode::bf16);
     plan.kv=p.kv.value_or(plan.arithmetic==ArithmeticMode::ordered ? KvStorage::legacy : KvStorage::gpu);
     plan.ple=p.ple.value_or(PleStorage::hybrid);
-    plan.chunk=p.chunk.value_or(QsaCache::tile);
+    plan.batched_prefill=p.batched_prefill;
+    plan.chunk=p.chunk.value_or(p.batched_prefill ? moe::ExpertCache::kBatch : QsaCache::tile);
     plan.protection=p.protection.value_or(1);
     require(plan.schedule>=Execution::cpu_first && plan.schedule<=Execution::dynamic,
             "Invalid Qwen4 scheduling policy");
@@ -165,8 +167,6 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     require(!p.slots || (*p.slots && *p.slots<=moe::ExpertCache::kMaxMigrationSlots),
             "Qwen4 expert slots must be in [1,1024]");
     require(plan.ple>=PleStorage::hybrid && plan.ple<=PleStorage::ssd, "Invalid Qwen4 PLE placement");
-    plan.ple_bytes=plan.ple==PleStorage::ram ? 128ull*1250028*128 :
-                   plan.ple==PleStorage::hybrid ? 64*MiB : 0;
     const bool hybrid=plan.schedule!=Execution::gpu;
     if (hybrid) {
         plan.threads=p.threads.value_or(1);
@@ -179,48 +179,74 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
         plan.teams=plan.threads=0;
     }
 
-    kv::Budget pages{0,0,0};
-    if (plan.kv!=KvStorage::legacy) {
-        const auto mode=plan.kv==KvStorage::ram ? KvMode::ram :
-                        plan.kv==KvStorage::gpu_int8 ? KvMode::gpu_int8 :
-                        plan.kv==KvStorage::ram_int8 ? KvMode::ram_int8 : KvMode::gpu;
-        pages=QsaCache::estimate(static_cast<int>(context),mode);
-    }
-    // One session staging tile, the expert status words and optional hybrid
-    // input/output rows live alongside the cache's upload and recovery bank.
-    constexpr auto batch=moe::ExpertCache::kBatch;
-    constexpr size_t staging=QsaCache::tile*2048;
-    const size_t extra_pin=staging + ExclusiveExperts::batch_flags*sizeof(int) +
-                           (hybrid ? (1+batch)*2048*sizeof(float) : 0) + pages.pinned;
     plan.pinned_budget=o.pinned_bytes.value_or(moe::ExpertCache::kBudgetBytes);
-    plan.pinned_bytes=extra_pin + 2*batch*Nvfp4Record::stride;
-    require(plan.pinned_budget>=plan.pinned_bytes, "Qwen4 needs at least " +
-            std::to_string(plan.pinned_bytes) + " bytes of pinned staging");
     MEMORYSTATUSEX host{};
     host.dwLength=sizeof(host);
     if (!GlobalMemoryStatusEx(&host)) throw std::runtime_error("Cannot query available host memory");
     const size_t available=(std::min)(host.ullAvailPhys,host.ullAvailPageFile);
     plan.ram_budget=(std::min)({available-(std::min)(available,8192*MiB),
                                 o.ram_bytes.value_or(SIZE_MAX),65536*MiB});
+    // Reject invalid fixed constraints without initializing CUDA.
+    const auto requested=p.slots.value_or(moe::ExpertCache::kMaxMigrationSlots);
+    const bool adaptive=o.autotune && !p.slots;
+    plan.vram_budget=(std::min)(o.vram_bytes.value_or(SIZE_MAX),9216*MiB);
+    plan_chat_resources(plan,context,requested,adaptive);
     size_t free=0,total=0;
     CUDA_CHECK_THROW(cudaMemGetInfo(&free,&total));
-    constexpr size_t margin=1536*MiB;
-    plan.vram_budget=(std::min)({free-(std::min)(free,margin),o.vram_bytes.value_or(SIZE_MAX),9216*MiB});
-    // plan_prefix deducts its own 1536 MiB reserve. Explicit budgets describe
-    // usable model memory. Account for the complete KV and recurrent geometry.
-    const auto state=DecoderState::bytes(static_cast<int>(context),plan.kv!=KvStorage::legacy);
-    const auto prefix=tune_prefix({1,2048,40*256,p.slots.value_or(moe::ExpertCache::kMaxMigrationSlots),
-        Nvfp4Record::packed,Nvfp4Record::scales+Nvfp4Record::scalars,5389*MiB,
-        state+pages.device,0,staging,1032*MiB,2048*MiB+96*MiB+plan.ple_bytes+extra_pin+pages.host,
-        plan.ram_budget,plan.vram_budget+margin},o.autotune,p.slots.has_value());
-    plan.slots=prefix.slots;
-    plan.ram_bytes=prefix.peak_host_bytes;
-    plan.vram_bytes=prefix.device_bytes;
+    plan.vram_budget=(std::min)(free-(std::min)(free,1536*MiB),plan.vram_budget);
+    if (plan.vram_bytes>plan.vram_budget) plan_chat_resources(plan,context,requested,adaptive);
     return plan;
 }
 #endif
 
 } // namespace
+
+#ifdef BLACKWELL_Q4_DRAFTS
+void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested_slots, bool adaptive) {
+    auto plan = target;
+    using Cache = moe::ExpertCache;
+    require(context>=4 && context<=Generation::limit && requested_slots && requested_slots<=Cache::kMaxMigrationSlots,
+            "Invalid Q4 resource geometry");
+    const bool hybrid = plan.schedule!=Execution::gpu;
+    require(!hybrid || (plan.teams && plan.threads && plan.teams<=6/plan.threads), "Invalid Q4 worker count");
+    require(!plan.batched_prefill || !hybrid, "Batched prefill requires GPU expert execution");
+    const auto mode = cache_mode(plan.kv);
+    DecoderSession::validate(static_cast<int>(context),
+        plan.arithmetic==ArithmeticMode::bf16 ? Arithmetic::bf16 : Arithmetic::ordered,
+        mode,plan.chunk,plan.batched_prefill);
+    const auto pages = mode==KvMode::legacy ? kv::Budget{0,0,0} :
+        QsaCache::estimate(static_cast<int>(context),mode);
+    const auto state = DecoderState::bytes(static_cast<int>(context),mode!=KvMode::legacy);
+    plan.ple_bytes = plan.ple==PleStorage::ram ? TextWeights::ple_bytes :
+                     plan.ple==PleStorage::hybrid ? 64*MiB : 0;
+    const auto ple = NgramReader::resident_bytes(ple_mode(plan.ple),TextWeights::ple_bytes,plan.ple_bytes);
+    const size_t extra_pin = DecoderSession::staging_bytes + ExclusiveExperts::auxiliary_pinned(hybrid) + pages.pinned;
+    // The load-only pinned upload is gone before session construction.
+    const auto migration_pin = 2*Cache::kBatch*Nvfp4Record::stride;
+    plan.pinned_bytes = (std::max)(TextWeights::upload_bytes,extra_pin+migration_pin);
+    require(plan.pinned_budget>=plan.pinned_bytes, "Qwen4 needs at least " +
+            std::to_string(plan.pinned_bytes) + " bytes of pinned staging");
+
+    plan.host_workspace = NgramReader::workspace_bytes + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
+                        + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
+    plan.device_workspace = DecoderSession::workspace_bytes;
+    // Preserve driver and metadata slack separately from known payloads.
+    plan.host_allowance = 2048*MiB + 96*MiB;
+    plan.device_allowance = 1024*MiB;
+    const auto host = plan.host_allowance + plan.host_workspace + ple + extra_pin + pages.host
+                    + TextWeights::records*6*sizeof(float);
+    // plan_prefix includes the two mixer rows already inside decoder scratch.
+    constexpr size_t mix = 2*4*2048*sizeof(float);
+    const auto prefix=tune_prefix({1,2048,TextWeights::records,requested_slots,
+        Nvfp4Record::packed,Nvfp4Record::scales+Nvfp4Record::scalars,TextWeights::dense_bytes(),
+        state+pages.device,0,0,plan.device_allowance+plan.device_workspace-mix,host,
+        plan.ram_budget,(std::min)(plan.vram_budget,9216*MiB)+1536*MiB},adaptive,!adaptive);
+    plan.slots=prefix.slots;
+    plan.ram_bytes=prefix.peak_host_bytes;
+    plan.vram_bytes=prefix.device_bytes;
+    target=plan;
+}
+#endif
 
 ModelInfo inspect_model(const std::string& model_dir) {
     ModelConfig dense{};
@@ -305,6 +331,9 @@ std::string describe(const EffectiveConfig& c) {
           << " arithmetic=" << (q.arithmetic==ArithmeticMode::bf16 ? "bf16" : "ordered")
           << " schedule=" << (q.schedule==Execution::gpu ? "gpu" : q.schedule==Execution::dynamic ? "dynamic" : "first")
           << " teams=" << q.teams << " threads=" << q.threads << " slots=" << q.slots
+          << " batched_prefill=" << q.batched_prefill
+          << " host_workspace=" << q.host_workspace << " device_workspace=" << q.device_workspace
+          << " host_allowance=" << q.host_allowance << " device_allowance=" << q.device_allowance
           << " protection=" << q.protection << " chunk=" << q.chunk << " kv=" << kv
           << " ple=" << (q.ple==PleStorage::ram ? "ram" : q.ple==PleStorage::ssd ? "ssd" : "hybrid")
           << " ple_bytes=" << q.ple_bytes << " ram_bytes=" << q.ram_bytes << "/" << q.ram_budget

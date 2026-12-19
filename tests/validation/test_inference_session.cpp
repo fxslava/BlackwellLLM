@@ -1,6 +1,7 @@
 #include "blackwell/inference_session.h"
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "core/q4_tuning.h"
+#include "core/q4_weights.h"
 #endif
 #include <gtest/gtest.h>
 #include <filesystem>
@@ -91,6 +92,9 @@ TEST_F(InferenceChat, ResolvesExplicitDenseHybridWithoutOpeningWeights) {
     options.q4.kv = KvStorage::gpu;
     EXPECT_THROW(resolve_chat(options),std::invalid_argument);
     options.q4 = {};
+    options.q4.batched_prefill = true;
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+    options.q4 = {};
     options.execution = Execution::dynamic;
     EXPECT_THROW(resolve_chat(options),std::invalid_argument);
     options.execution.reset();
@@ -176,6 +180,17 @@ TEST_F(InferenceChat, RecognizesOnlySupportedQ4LayoutAndGuardsDraftAdmission) {
     bad = options;
     bad.q4.chunk = 65;
     reject(bad);
+    bad.q4.batched_prefill = true;
+    bad.q4.chunk = 8;
+    reject(bad); // CPU-first
+    bad.execution = Execution::gpu;
+    for (size_t chunk : {1u,9u,64u}) {
+        bad.q4.chunk = chunk;
+        reject(bad);
+    }
+    bad.q4.chunk = 8;
+    bad.q4.kv = KvStorage::legacy;
+    reject(bad);
     bad = options;
     bad.execution = Execution::gpu;
     bad.pinned_bytes = 1;
@@ -195,6 +210,53 @@ TEST_F(InferenceChat, RecognizesOnlySupportedQ4LayoutAndGuardsDraftAdmission) {
 }
 
 #ifdef BLACKWELL_Q4_DRAFTS
+TEST(Q4CpuDecoder, ChatAdmissionChecksAllBudgetsBeforePublication) {
+    using namespace blackwell::qwen4;
+    constexpr size_t MiB = 1u << 20;
+    EXPECT_EQ(TextWeights::dense_bytes(),5650704640ull);
+    Q4Plan plan;
+    plan.kv = KvStorage::ram_int8;
+    plan.ram_budget = 65536*MiB;
+    plan.vram_budget = 9216*MiB;
+    plan.pinned_budget = 96*MiB;
+    plan_chat_resources(plan,384,4,false);
+    ASSERT_EQ(plan.slots,4u);
+    const auto pages = QsaCache::estimate(384,KvMode::ram_int8);
+    const auto ple = NgramReader::resident_bytes(NgramMode::Hybrid,TextWeights::ple_bytes,64*MiB);
+    const auto factors = 40u*256*6*sizeof(float);
+    EXPECT_EQ(plan.ram_bytes,TextWeights::bank + factors + ple + pages.host +
+              plan.host_workspace + plan.host_allowance + plan.pinned_bytes);
+    EXPECT_GE(plan.vram_bytes,TextWeights::dense_bytes()+4*Nvfp4Record::stride);
+    plan.ram_budget = plan.ram_bytes;
+    plan.vram_budget = plan.vram_bytes;
+    plan.pinned_budget = plan.pinned_bytes;
+    EXPECT_NO_THROW(plan_chat_resources(plan,384,4,false));
+    for (auto axis : {&Q4Plan::ram_budget,&Q4Plan::vram_budget,&Q4Plan::pinned_budget}) {
+        auto short_plan = plan;
+        --(short_plan.*axis);
+        short_plan.slots = short_plan.vram_bytes = short_plan.pinned_bytes = short_plan.ram_bytes = 0;
+        const auto deny = [&](bool automatic) {
+            if (axis == &Q4Plan::pinned_budget) {
+                EXPECT_THROW(plan_chat_resources(short_plan,384,4,automatic),std::invalid_argument);
+            } else {
+                EXPECT_THROW(plan_chat_resources(short_plan,384,4,automatic),std::runtime_error);
+            }
+        };
+        deny(false);
+        EXPECT_EQ(short_plan.slots,0u);
+        EXPECT_EQ(short_plan.vram_bytes,0u);
+        EXPECT_EQ(short_plan.pinned_bytes,0u);
+        EXPECT_EQ(short_plan.ram_bytes,0u);
+        if (axis == &Q4Plan::vram_budget) {
+            plan_chat_resources(short_plan,384,4,true);
+            EXPECT_EQ(short_plan.slots,3u);
+            EXPECT_EQ(short_plan.vram_bytes+Nvfp4Record::stride,plan.vram_bytes);
+        } else {
+            deny(true);
+        }
+    }
+}
+
 TEST(Q4CpuDecoder, AutomaticResourceTuningPreservesExplicitLimits) {
     using namespace blackwell::qwen4;
     EXPECT_EQ(tune_teams(4,1,2,true,false),2u);

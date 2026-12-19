@@ -173,3 +173,15 @@ Route real model, cancellation, continuation, reset and streaming replay to
 the paired Golden worktree. Record pre-turn and committed positions, token
 IDs, context errors and follow-up results. Keep performance measurements
 and quality scores separate from lifecycle verification.
+
+## Grouped prompt execution on develop
+
+Follow the [development matrix](../../../docs/testing/develop-acceptance.md).
+A tiled PLE read alone cannot establish multirow execution. Check layer output
+extents, exact per-row logits, demand counts including grouped users, page
+crossing, decode, cancellation and continued prefill in Golden. In Engine,
+exercise mask bounds before migration, generation age and demand frequency,
+status reuse and typed cancellation with the original synthetic suites.
+Account for a fixed pool separately from its live slots. Verify one-byte
+deficits on every budget before attempting a real allocation. Keep planning
+allowances separate from measured payload and peak memory.

@@ -77,32 +77,34 @@ struct Step {
         return w;
     }
 
-    void project(const std::string& key, const float* x, float* y, int n, int k = H) const {
+    void project(const std::string& key, const float* x, float* y, int n, int k = H, int rows = 1) const {
         const auto w = weight(key + ".weight", size_t(n)*k);
         if (numpy) portable::project(w.data,x,y,n,k);
-        else launch_bf16_gemv_batched(w.data, x, y, n, k, 1, nullptr, native);
+        else launch_bf16_gemv_batched(w.data, x, y, n, k, rows, nullptr, native);
         check(cudaGetLastError());
     }
 
-    void read(const std::string& name, const float* x, float* mixed, float* injection, Scratch tmp) const {
+    void read(const std::string& name, const float* x, float* mixed, float* injection, Scratch tmp, int rows = 1) const {
+        const size_t t = rows;
         const auto base = prefix + name + ".";
-        HcRead op{1, H, R, {x,D},
+        HcRead op{rows, H, R, {x,t*D},
             weight(base+"hc_norm.weight", D), weight(base+"input_mix_weight_down.weight", R*D),
             weight(base+"input_mix_weight_up.weight", D*R),
             injection ? weight(base+"block_inject_weight.weight", 4*D) : Weight{},
-            {tmp.take(D), D}, {tmp.take(R), R}, {tmp.take(D), D}, {mixed,H},
-            {injection, injection ? 4u : 0u}};
+            {tmp.take(t*D), t*D}, {tmp.take(t*R), t*R}, {tmp.take(t*D), t*D}, {mixed,t*H},
+            {injection, injection ? t*4 : 0u}};
         if (numpy) {
             portable::read(op);
             check(cudaGetLastError());
         } else check(launch_hc_read(op, nullptr, native));
     }
 
-    void join(const float* x, const float* block, const float* injection, float* y) const {
+    void join(const float* x, const float* block, const float* injection, float* y, int rows = 1) const {
+        const size_t t = rows;
         if (numpy) {
             portable::join(x,block,injection,y);
             check(cudaGetLastError());
-        } else check(launch_hc_join({x,D}, {block,H}, {injection,4}, {y,D}, 1, H, nullptr, native));
+        } else check(launch_hc_join({x,t*D}, {block,t*H}, {injection,t*4}, {y,t*D}, rows, H, nullptr, native));
     }
 
     void ple(const uint8_t* rows, float scale, const float* x, float* y, Scratch tmp) const {
@@ -228,7 +230,8 @@ struct Step {
     }
 
     void expert(const uint8_t* record, const float* x, float* down, Scratch tmp,
-                cudaStream_t stream, const float* factors, int* flags) const {
+                cudaStream_t stream, const float* factors, int* flags, int rows = 1) const {
+        const size_t t = rows;
         using Record = Nvfp4Record;
         float local[6];
         if (!factors) {
@@ -247,80 +250,160 @@ struct Step {
         check(launch_ple_decode({record + Record::block_offset(0),Record::scales},
             {blocks,Record::scales}, 1.f, {status,1}, stream));
         complete();
-        auto* packed = tmp.take<uint8_t>(H/2);
-        auto* scales = tmp.take<uint8_t>(H/16);
-        auto* restored = tmp.take(H);
+        auto* packed = tmp.take<uint8_t>(t*H/2);
+        auto* scales = tmp.take<uint8_t>(t*H/16);
+        auto* restored = tmp.take(t*H);
         const auto dot = [&](int p, const float* input, float* output, int n, int k) {
-            check(launch_nvfp4_activation({1, k, factors[2*p], {input,k*sizeof(float)},
-                {packed,size_t(k)/2}, {scales,size_t(k)/16}, {restored,k*sizeof(float)},
+            check(launch_nvfp4_activation({rows, k, factors[2*p], {input,t*k*sizeof(float)},
+                {packed,t*k/2}, {scales,t*k/16}, {restored,t*k*sizeof(float)},
                 {status,sizeof(int)}}, stream, native));
             complete();
             constexpr size_t groups = Record::scales / 3;
-            check(launch_e2m1_gemm({1, n, k, native ? factors[2*p] : 1.f, factors[2*p+1], {restored,k*sizeof(float)},
+            check(launch_e2m1_gemm({rows, n, k, native ? factors[2*p] : 1.f, factors[2*p+1], {restored,t*k*sizeof(float)},
                 {record + Record::weight_offset(p), Record::packed/3},
-                {blocks + p*groups, groups*sizeof(float)}, {output,n*sizeof(float)},
+                {blocks + p*groups, groups*sizeof(float)}, {output,t*n*sizeof(float)},
                 {status,sizeof(int)}}, stream,!native && (numpy || p != 0),native));
             complete();
         };
-        auto* gate = tmp.take(I);
-        auto* up = tmp.take(I);
-        auto* mid = tmp.take(I);
+        auto* gate = tmp.take(t*I);
+        auto* up = tmp.take(t*I);
+        auto* mid = tmp.take(t*I);
         dot(1, x, gate, I, H);
         dot(2, x, up, I, H);
-        portable::swiglu(gate,up,mid,true,stream,native);
+        for (int i = 0; i < rows; ++i)
+            portable::swiglu(gate+i*I,up+i*I,mid+i*I,true,stream,native);
         check(cudaGetLastError());
         dot(0, mid, down, H, I);
     }
 
-    void ffn(const float* x, float* result, ExclusiveExperts& experts, Scratch tmp) const {
+    // A failed conversion can suppress downstream writes. Clear the full
+    // provisional span, including the expert's temporary gate and up rows.
+    static void clear_expert(float* down, Scratch region, size_t rows, cudaStream_t stream) {
+        region.take(Nvfp4Record::scales);
+        region.take<uint8_t>(rows*(H/2 + H/16));
+        region.take(rows*(H + 3*I));
+        check(cudaMemsetAsync(down,0,(region.free.data()-down)*sizeof(float),stream));
+    }
+
+    // Per layer, each bit denotes one validated routing row. Expert order
+    // determines reduction order. M is the number of real users of a record.
+    void grouped(const float* x, float* routed, float* scores, const int* ids,
+                 ExclusiveExperts& experts, Scratch tmp, int rows) const {
+        constexpr size_t batch = moe::ExpertCache::kBatch;
+        if (!native || rows < 2 || rows > int(batch)) throw std::invalid_argument("Q4 group size");
+        std::array<int,batch*8> selected{};
+        std::array<float,batch*8> probabilities{};
+        check(cudaMemcpy(selected.data(),ids,rows*8*sizeof(int),cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(probabilities.data(),scores,rows*8*sizeof(float),cudaMemcpyDeviceToHost));
+        std::array<uint8_t,256> masks{};
+        for (int i=0; i<rows; ++i) {
+            experts.validate_route({selected.data()+8*i,8},{probabilities.data()+8*i,8});
+            for (int j=0; j<8; ++j) {
+                const int id = selected[i*8+j];
+                if (id < 0 || id >= 256) throw std::invalid_argument("Q4 router ID");
+                masks[id] |= static_cast<uint8_t>(1u << i);
+            }
+        }
+        for (int i=0; i<rows; ++i) portable::round_scores(scores+8*i);
+        check(cudaGetLastError());
+        emit("scores",scores,rows*8);
+        auto* ranks = tmp.take<int>(8);
+        constexpr int ordinal[] = {0,1,2,3,4,5,6,7};
+        check(cudaMemcpy(ranks,ordinal,sizeof(ordinal),cudaMemcpyHostToDevice));
+        check(cudaMemsetAsync(routed,0,rows*H*sizeof(float)));
+        auto* flags = tmp.take<int>(ExclusiveExperts::batch_flags);
+        auto* input = tmp.take(rows*H);
+        auto* down = tmp.take(rows*H);
+        const auto compute = experts.stream();
+        for (int id=0; id<256;) {
+            std::array<int,batch> demand{};
+            std::array<uint8_t,batch> members{};
+            size_t count = 0;
+            for (; id<256 && count<batch; ++id) {
+                if (!masks[id]) continue;
+                demand[count] = id;
+                members[count++] = masks[id];
+            }
+            if (!count) break;
+            check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
+            experts.dispatch_group(layer,{demand.data(),count},{members.data(),count},
+                [&](size_t j,const uint8_t* record) {
+                    int m = 0;
+                    for (int i=0; i<rows; ++i) if (members[j] & (1u<<i)) {
+                        check(cudaMemcpyAsync(input+m*H,x+i*H,H*sizeof(float),cudaMemcpyDeviceToDevice,compute));
+                        ++m;
+                    }
+                    // Invalid scales may suppress writes. Never consume a
+                    // previous group's provisional data in the failed group.
+                    clear_expert(down,tmp,m,compute);
+                    expert(record,input,down,tmp,compute,experts.factors(layer,demand[j]),
+                           flags+j*ExclusiveExperts::flags_per_expert,m);
+                    int row = 0;
+                    for (int i=0; i<rows; ++i) if (members[j] & (1u<<i)) {
+                        const auto* first = selected.data()+8*i;
+                        const auto rank = std::find(first,first+8,demand[j])-first;
+                        portable::scatter_bf16(down+row*H,ranks+rank,scores+8*i,routed+i*H,compute);
+                        ++row;
+                    }
+                    check(cudaGetLastError());
+                },stop);
+            experts.check_batch(flags);
+        }
+    }
+
+    void ffn(const float* x, float* result, ExclusiveExperts& experts, Scratch tmp, int rows = 1) const {
         const auto base = prefix + "mlp.";
-        auto* logits = tmp.take(256);
-        auto* ids = tmp.take<int>(8);
-        auto* scores = tmp.take(8);
-        project(base+"gate", x, logits, 256);
-        check(moe::launch_router_topk(logits, ids, scores, 1, 256, 8));
+        auto* logits = tmp.take(rows*256);
+        auto* ids = tmp.take<int>(rows*8);
+        auto* scores = tmp.take(rows*8);
+        project(base+"gate", x, logits, 256, H, rows);
+        check(moe::launch_router_topk(logits, ids, scores, rows, 256, 8));
         if (numpy) {
             portable::scores(logits,ids,scores);
             check(cudaGetLastError());
         }
-        emit("router", logits, 256);
-        emit("ids", ids, 8);
-        if (!native) emit("scores", scores, 8);
+        emit("router", logits, rows*256);
+        emit("ids", ids, rows*8);
         const bool hybrid = experts.hybrid();
         struct Route {
             std::array<int,8> ids;
             std::array<float,8> scores;
-        } route;
+        } route{};
         static_assert(std::is_trivially_copyable_v<Route> && sizeof(Route) == 16*sizeof(float));
-        if (hybrid) {
-            // The two adjacent scratch slices form one router row.
-            check(cudaMemcpy(&route, ids, sizeof(route), cudaMemcpyDeviceToHost));
-        } else {
-            check(cudaMemcpy(route.ids.data(), ids, sizeof(route.ids), cudaMemcpyDeviceToHost));
-            check(cudaMemcpy(route.scores.data(), scores, sizeof(route.scores), cudaMemcpyDeviceToHost));
+        if (rows == 1) check(cudaMemcpy(&route, ids, sizeof(route), cudaMemcpyDeviceToHost));
+        auto* gate = tmp.take(rows*I);
+        auto* up = tmp.take(rows*I);
+        auto* mid = tmp.take(rows*I);
+        auto* shared = tmp.take(rows*H);
+        auto* scalar = tmp.take(rows);
+        const auto project_shared = [&] {
+            project(base+"shared_expert.gate_proj", x, gate, I, H, rows);
+            project(base+"shared_expert.up_proj", x, up, I, H, rows);
+            if (numpy || native) {
+                for (int i=0; i<rows; ++i)
+                    portable::swiglu(gate+i*I,up+i*I,mid+i*I,false,nullptr,native);
+            } else moe::expert_swiglu(gate, up, I, 1, I, mid);
+            check(cudaGetLastError());
+            project(base+"shared_expert.down_proj", mid, shared, H, I, rows);
+            project(base+"shared_expert_gate", x, scalar, 1, H, rows);
+        };
+        auto* routed = tmp.take(rows*H);
+        if (rows > 1) {
+            project_shared();
+            grouped(x,routed,scores,ids,experts,tmp,rows);
+            check(cudaMemsetAsync(result,0,rows*H*sizeof(float)));
+            for (int i=0; i<rows; ++i)
+                portable::finish(routed+i*H,shared+i*H,scalar+i,result+i*H,true);
+            check(cudaGetLastError());
+            emit("routed",routed,rows*H);
+            emit("shared",shared,rows*H);
+            return;
         }
-
-        // Validate the normalized FP32 dispatch probabilities, then use
-        // the checkpoint's BF16 weights for the trace and accumulation.
         if (native) {
             portable::round_scores(scores);
             check(cudaGetLastError());
-            emit("scores", scores, 8);
         }
-        auto* gate = tmp.take(I);
-        auto* up = tmp.take(I);
-        auto* mid = tmp.take(I);
-        auto* shared = tmp.take(H);
-        auto* scalar = tmp.take(1);
-        const auto project_shared = [&] {
-            project(base+"shared_expert.gate_proj", x, gate, I);
-            project(base+"shared_expert.up_proj", x, up, I);
-            if (numpy || native) portable::swiglu(gate,up,mid,false,nullptr,native);
-            else moe::expert_swiglu(gate, up, I, 1, I, mid);
-            check(cudaGetLastError());
-            project(base+"shared_expert.down_proj", mid, shared, H, I);
-            project(base+"shared_expert_gate", x, scalar, 1);
-        };
+        emit("scores", scores, 8);
         if (!hybrid) project_shared();
 
         // Visit experts in ascending ID order. Keep the original route rank
@@ -334,7 +417,6 @@ struct Step {
             weights[j] = route.scores[ranks[j]];
         }
         auto* routes = tmp.take<int>(8);
-        auto* routed = tmp.take(H);
         auto* down = tmp.take(hybrid ? ranks.size()*H : H);
         const auto compute = experts.stream();
         auto* flags = compute ? tmp.take<int>(ExclusiveExperts::batch_flags) : nullptr;
@@ -345,11 +427,7 @@ struct Step {
             if (flags) {
                 // Invalid scales/activations can suppress writes. Clear all
                 // provisional rows, including flags for unused GPU ranks.
-                Scratch region = tmp;
-                region.take(Nvfp4Record::scales);
-                region.take<uint8_t>(H/2 + H/16);
-                region.take(H + 3*I);
-                check(cudaMemsetAsync(down, 0, (region.free.data() - down)*sizeof(float)));
+                clear_expert(down,tmp,1,nullptr);
             }
         };
         const auto add = [&](const float* row, size_t rank, cudaStream_t stream) {
@@ -388,64 +466,78 @@ struct Step {
 
 } // namespace decoder_detail
 
-// Run one row in the caller's pending state. Weights, scratch, PLE rows
-// and state are separate device allocations. wait_ple must order row DMA
-// before layer 1. Caller owns commit, history swap and rollback. Returned
-// logits remain in scratch until the next invocation.
-inline const float* forward_one(int token, int p, DecoderState& state, ExclusiveExperts& experts,
-        const WeightLookup& lookup, const uint8_t* d_ple_rows, float ple_scale,
-        std::span<float> d_scratch, Trace trace, const std::function<void()>& wait_ple = {},
-        Arithmetic arithmetic = Arithmetic::ordered,
-        std::stop_token stop = {}) {
+// State and expert owners are transactional. The caller fences before
+// publishing, so no additional stream synchronization is needed here.
+inline const float* forward_tile(std::span<const uint32_t> tokens, int p, DecoderState& state,
+        ExclusiveExperts& experts, const WeightLookup& lookup, const uint8_t* d_ple_rows, float ple_scale,
+        std::span<float> d_scratch, const Trace& trace, const std::function<void()>& wait_ple,
+        Arithmetic arithmetic, std::stop_token stop) {
     using decoder_detail::Step;
     using decoder_detail::check;
     constexpr int H = Step::H, D = Step::D;
     const bool numpy = arithmetic == Arithmetic::numpy;
-    if (token < 0 || token >= Step::V || p < 0 || p >= state.capacity() || (numpy && (p >= 4 || experts.stream())) ||
+    const auto t = tokens.size();
+    if (!t || t > moe::ExpertCache::kBatch || p < 0 || p >= state.capacity() ||
+        t > size_t(state.capacity()-p) || (numpy && (p >= 4 || experts.stream())) ||
+        (t > 1 && (arithmetic != Arithmetic::bf16 || !state.cache() || experts.hybrid() || !experts.stream())) ||
         !lookup || !d_ple_rows || !std::isfinite(ple_scale) || ple_scale <= 0 ||
         d_scratch.size() < 524288 || !valid(MixView<float>{d_scratch.data(),d_scratch.size()}, d_scratch.size()) ||
-        overlaps(MixView<float>{d_scratch.data(),d_scratch.size()}, MixView<const uint8_t>{d_ple_rows,H}))
+        overlaps(MixView<float>{d_scratch.data(),d_scratch.size()}, MixView<const uint8_t>{d_ple_rows,t*H}))
         throw std::invalid_argument("Invalid Q4 forward inputs");
     decoder_detail::Scratch tmp{d_scratch};
     Step step{lookup, trace, state, p, numpy, arithmetic == Arithmetic::bf16, stop};
-    auto* x = tmp.take(D);
-    auto* y = tmp.take(D);
-    auto* mixed = tmp.take(H);
-    auto* injection = tmp.take(4);
-    auto* block = tmp.take(H);
+    const int rows = static_cast<int>(t);
+    auto* x = tmp.take(t*D);
+    auto* y = tmp.take(t*D);
+    auto* mixed = tmp.take(t*H);
+    auto* injection = tmp.take(t*4);
+    auto* block = tmp.take(t*H);
     const auto embedding = step.weight(step.prefix+"embed_tokens.weight", Step::V*H);
-    for (int s = 0; s < 4; ++s)
-        ssm::launch_bf16_to_f32(embedding.data + token*H, x + s*H, H);
+    for (int i=0; i<rows; ++i) {
+        if (tokens[i] >= Step::V) throw std::out_of_range("Q4 token");
+        for (int s = 0; s < 4; ++s)
+            ssm::launch_bf16_to_f32(embedding.data + tokens[i]*H, x + i*D + s*H, H);
+    }
     check(cudaGetLastError());
 
     for (; step.layer < 40; ++step.layer) {
+        if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 layer");
         step.prefix = "model.language_model.layers." + std::to_string(step.layer) + ".";
-        step.emit("input", x, D);
+        step.emit("input", x, t*D);
         if (step.layer == 1) {
             if (wait_ple) wait_ple();
-            step.ple(d_ple_rows, ple_scale, x, y, tmp);
+            for (int i=0; i<rows; ++i) {
+                step.ple(d_ple_rows+i*H, ple_scale, x+i*D, y+i*D, tmp);
+                if (rows > 1) state.advance_ple();
+            }
             std::swap(x,y);
         }
-        step.read("attn_hyper_connection", x, mixed, injection, tmp);
-        step.emit("attn_input", mixed, H);
-        if (step.layer % 4 == 3) step.full(mixed, block, tmp);
-        else step.linear(mixed, block, tmp);
-        step.emit("attn", block, H);
-        step.join(x,block,injection,y);
-        step.emit("attn_join", y, D);
-        step.read("mlp_hyper_connection", y, mixed, injection, tmp);
-        step.emit("mlp_input", mixed, H);
-        step.ffn(mixed, block, experts, tmp);
-        step.join(y,block,injection,x);
-        step.emit("output", x, D);
+        step.read("attn_hyper_connection", x, mixed, injection, tmp, rows);
+        step.emit("attn_input", mixed, t*H);
+        // Keep causal updates ordered within each layer, including the
+        // indexer's four-row boundaries and the recurrent convolution.
+        for (int i=0; i<rows; ++i) {
+            step.position = p+i;
+            if (step.layer % 4 == 3) step.full(mixed+i*H, block+i*H, tmp);
+            else step.linear(mixed+i*H, block+i*H, tmp);
+        }
+        step.emit("attn", block, t*H);
+        step.join(x,block,injection,y,rows);
+        step.emit("attn_join", y, t*D);
+        step.read("mlp_hyper_connection", y, mixed, injection, tmp,rows);
+        step.emit("mlp_input", mixed, t*H);
+        step.ffn(mixed, block, experts, tmp,rows);
+        step.join(y,block,injection,x,rows);
+        step.emit("output", x, t*D);
     }
     step.prefix = "model.language_model.";
-    step.read("hyper_connection_mixer", x, mixed, nullptr, tmp);
-    step.emit("hidden", mixed, H);
+    step.read("hyper_connection_mixer", x, mixed, nullptr, tmp,rows);
     auto* logits = tmp.take(Step::V);
-    step.project("lm_head", mixed, logits, Step::V);
-    step.emit("logits", logits, Step::V);
-    check(cudaStreamSynchronize(nullptr));
+    for (int i=0; i<rows; ++i) {
+        step.emit("hidden", mixed+i*H, H);
+        step.project("lm_head", mixed+i*H, logits, Step::V);
+        step.emit("logits", logits, Step::V);
+    }
     return logits;
 }
 

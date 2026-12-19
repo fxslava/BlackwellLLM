@@ -1,6 +1,7 @@
 #pragma once
 #ifdef BLACKWELL_Q4_DRAFTS
 
+#include "operation_cancelled.h"
 #include "q4_cpu.h"
 #include "q4_schedule.h"
 #include "q4_transport.h"
@@ -19,6 +20,10 @@ struct HybridRow {
 };
 
 // One owner, one row at a time. Nothing below is a second residency map.
+struct HybridStats {
+    size_t teams = 0, peak_busy = 0, submitted = 0, completed = 0, failed_rows = 0;
+};
+
 class HybridRuntime {
     using Clock = std::chrono::steady_clock;
     static double elapsed(Clock::time_point start, Clock::time_point end = Clock::now()) {
@@ -29,6 +34,7 @@ class HybridRuntime {
     HybridTransport io_;
     std::vector<std::unique_ptr<cpu::Team>> teams_;
     HybridRow row_;
+    HybridStats stats_;
     bool running_ = false;
 
 public:
@@ -37,9 +43,11 @@ public:
         (void)schedule(config,ids,0,0,config.teams); // validate before thread allocation
         if (cpu::resolve(cpu::Isa::ordered) != cpu::Isa::ordered)
             throw std::runtime_error("Hybrid decoder requires AVX-512F/DQ");
+        stats_.teams = config.teams;
         for (size_t i = 0; i < config.teams; ++i)
             teams_.push_back(std::make_unique<cpu::Team>(config.threads));
     }
+    HybridStats stats() const { return stats_; }
     bool enabled() const { return config_.mode != HybridMode::gpu; }
     void set_mode(HybridMode mode) {
         if (running_) throw std::logic_error("Active Q4 hybrid row");
@@ -59,7 +67,7 @@ public:
         running_ = true;
         struct Guard { bool& active; ~Guard() { active = false; } } guard{running_};
         const auto check = [&] {
-            if (stop.stop_requested()) throw std::runtime_error("Cancelled hybrid row");
+            if (stop.stop_requested()) throw OperationCancelled("Cancelled hybrid row");
         };
         check();
         HybridRow row{};
@@ -106,6 +114,8 @@ public:
                     pending[i] = teams_[i]->submit_batch(std::span(records).subspan(first,length),
                         input,io_.output().subspan(first*width,length*width),
                         native ? cpu::Isa::native : cpu::Isa::ordered,stop,&times[i]);
+                    ++stats_.submitted;
+                    stats_.peak_busy = (std::max)(stats_.peak_busy, i+1);
                 }
                 row.dispatch_us = elapsed(start);
             }
@@ -127,7 +137,7 @@ public:
                 if (n && ready())
                     for (size_t i=0; i<lanes; ++i)
                         row.cpu_late |= pending[i].wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-                for (size_t i=0; i<lanes; ++i) pending[i].get();
+                for (size_t i=0; i<lanes; ++i) { pending[i].get(); ++stats_.completed; }
                 row.cpu_wait_us = elapsed(start);
                 row.gpu_late = n && !ready();
                 check();
@@ -154,11 +164,18 @@ public:
             row_ = row;
             return offsets;
         } catch (...) {
-            for (auto& f : pending) if (f.valid()) f.wait();
+            // Do not hide a sibling failure behind a cooperative stop.
+            auto error = std::current_exception();
+            for (auto& f : pending) if (f.valid()) {
+                try { f.get(); ++stats_.completed; }
+                catch (const OperationCancelled&) {}
+                catch (...) { error = std::current_exception(); }
+            }
+            ++stats_.failed_rows;
             const auto rc = cudaStreamSynchronize(stream);
             io_.drain();
             CUDA_CHECK_THROW(rc);
-            throw;
+            std::rethrow_exception(error);
         }
     }
 };

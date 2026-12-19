@@ -46,6 +46,7 @@ public:
     Team(const Team&) = delete;
     Team& operator=(const Team&) = delete;
     bool available() const;
+    static size_t workspace_bytes() noexcept;
     // Single diagnostic job owns a copy of the input.
     std::future<Result> submit(moe::HostLease record, std::span<const float> x,
                                Isa isa = Isa::automatic, std::stop_token stop = {});

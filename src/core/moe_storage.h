@@ -35,6 +35,7 @@ struct CacheStats {
     // Last committed batch, in demand order. Zero means no eviction.
     std::array<size_t,8> last_victim_plus_one{};
     size_t host_leases = 0; // admissions, independent of GPU LRU
+    size_t peak_device_experts = 0, grouped_savings = 0;
 };
 
 // Admission and migration are owner-only. Workers may only read and drop
@@ -144,14 +145,15 @@ public:
         bool frequency = true;
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
-    uint64_t begin_token(uint64_t sequence);
+    uint64_t begin_token(uint64_t sequence, size_t rows = 1);
     // Migration mode only. A validated route has 1..kBatch unique IDs.
     // The callback enqueues consumers on the supplied nonblocking stream.
     // Pointers cannot escape it. A batch joins DMA once before publishing
     // ownership. The caller still owns completion of its compute stream.
+    // Multirow batches carry a nonempty bitmask of actual rows for each ID.
     void migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                  const std::function<void(size_t, const uint8_t*)>& consume,
-                 std::stop_token stop = {});
+                 std::stop_token stop = {}, std::span<const uint8_t> row_masks = {});
     static constexpr size_t aligned_stride(size_t bytes) {
         if (!bytes || bytes > kBudgetBytes / 2)
             throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");

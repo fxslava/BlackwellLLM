@@ -1,6 +1,7 @@
 #pragma once
 #ifdef BLACKWELL_Q4_DRAFTS
 
+#include "operation_cancelled.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -24,6 +25,7 @@ struct NgramPart {
 enum class NgramMode { Ssd, Ram, Hybrid };
 struct NgramStats {
     uint64_t source_bytes{}, hits{}, misses{}, evictions{}, duplicates{}, resident_bytes{};
+    uint64_t slot_capacity{};
 };
 
 // One read-only handle. Serialize worker access, including reconfiguration.
@@ -35,15 +37,28 @@ class NgramReader {
         uint64_t tag = UINT64_MAX;
         std::array<uint8_t,width> bytes;
     };
+    struct Request { uint64_t row; size_t index; };
+    struct Workspace {
+        std::array<Request,64*16> order;
+        std::array<uint8_t,64*16*width> tile;
+    };
 public:
+    static constexpr size_t workspace_bytes = sizeof(Workspace);
+
+    // Payload budget excludes the one fixed batch workspace. Hybrid slots
+    // include their tags and only whole slots can be used.
+    static uint64_t resident_bytes(NgramMode mode, uint64_t table_bytes, uint64_t budget_bytes) {
+        if (!table_bytes || table_bytes % width) throw std::invalid_argument("Invalid n-gram table");
+        if (mode == NgramMode::Ssd) return 0;
+        if (mode == NgramMode::Ram && budget_bytes >= table_bytes) return table_bytes;
+        if (mode == NgramMode::Hybrid && budget_bytes >= sizeof(Slot))
+            return (std::min)(table_bytes / width, budget_bytes / sizeof(Slot)) * sizeof(Slot);
+        throw std::invalid_argument("Invalid n-gram residency or insufficient budget");
+    }
+
     // The exported parts are contiguous in numeric order. Flatten only after
-    // checking this layout. Budget covers persistent table storage including
-    // tags; a tile additionally needs <=128 KiB + 1024 sort descriptors.
-    // Retire the previous backing first, so reload never doubles RAM use.
-    void configure(std::span<const NgramPart> parts, NgramMode mode, uint64_t budget_bytes,
-                   std::stop_token stop = {}) {
-        std::lock_guard lock(mutex_);
-        cancel_if_requested(stop);
+    // checking this layout, including during checkpoint admission.
+    static NgramPart layout(std::span<const NgramPart> parts) {
         if (parts.empty() || parts.size() > 128 || parts.front().row_bytes != width)
             throw std::invalid_argument("Invalid n-gram parts");
         auto table = checked(parts, 0, 0);
@@ -56,12 +71,18 @@ public:
                 throw std::invalid_argument("Noncontiguous n-gram table");
         }
         table.bytes *= parts.size();
-        const auto count = (std::min)(table.bytes / width, budget_bytes / sizeof(Slot));
-        if ((mode == NgramMode::Ram && budget_bytes < table.bytes) ||
-            (mode == NgramMode::Hybrid && !count) ||
-            (mode != NgramMode::Ssd && mode != NgramMode::Hybrid && mode != NgramMode::Ram))
-            throw std::invalid_argument("Invalid n-gram residency or insufficient budget");
+        return table;
+    }
+
+    // Retire the previous backing first, so reload never doubles RAM use.
+    void configure(std::span<const NgramPart> parts, NgramMode mode, uint64_t budget_bytes,
+                   std::stop_token stop = {}) {
+        std::lock_guard lock(mutex_);
+        cancel_if_requested(stop);
+        auto table = layout(parts);
+        const auto bytes = resident_bytes(mode,table.bytes,budget_bytes);
         validate_file(table);
+        if (!workspace_) workspace_ = std::make_unique_for_overwrite<Workspace>();
         table_ = {};
         ram_.reset();
         slots_.reset();
@@ -76,11 +97,14 @@ public:
             }
             cancel_if_requested(stop);
             ram_ = std::move(data);
-            stats_.resident_bytes = stats_.source_bytes = table.bytes;
+            stats_.source_bytes = table.bytes;
+            stats_.slot_capacity = table.bytes / width;
         } else if (mode == NgramMode::Hybrid) {
+            const auto count = bytes / sizeof(Slot);
             slots_ = std::make_unique_for_overwrite<Slot[]>(count);
-            stats_.resident_bytes = count * sizeof(Slot);
+            stats_.slot_capacity = count;
         }
+        stats_.resident_bytes = bytes;
         table_ = std::move(table);
     }
 
@@ -97,30 +121,30 @@ public:
         cancel_if_requested(stop);
         if (!table_.bytes || hashes.empty() || hashes.size() > 64 || dst.size() != hashes.size()*16*width)
             throw std::invalid_argument("Invalid n-gram tile");
-        struct Request { uint64_t row; size_t index; };
-        std::vector<Request> order;
-        order.reserve(hashes.size()*16);
+        std::span<Request> order(workspace_->order.data(),hashes.size()*16);
+        size_t next = 0;
         for (const auto& heads : hashes) {
             for (auto row : heads) {
                 if (row >= table_.bytes / width) throw std::out_of_range("Unknown n-gram row");
-                order.push_back({row, order.size()});
+                order[next] = {row, next};
+                ++next;
             }
         }
         std::sort(order.begin(), order.end(), [](auto a, auto b) { return a.row < b.row; });
         if (!ram_) validate_file(table_);
-        auto tile = std::make_unique_for_overwrite<uint8_t[]>(dst.size());
+        auto* tile = workspace_->tile.data();
         for (size_t i = 0; i < order.size(); ) {
             cancel_if_requested(stop);
             const auto [row, index] = order[i++];
-            auto* out = tile.get() + index * width;
+            auto* out = tile + index * width;
             fetch(row, out);
             while (i < order.size() && order[i].row == row) {
-                std::copy_n(out, width, tile.get() + order[i++].index * width);
+                std::copy_n(out, width, tile + order[i++].index * width);
                 ++stats_.duplicates;
             }
         }
         cancel_if_requested(stop);
-        std::copy_n(tile.get(), dst.size(), dst.data());
+        std::copy_n(tile, dst.size(), dst.data());
     }
 
     std::vector<uint8_t> read(std::span<const NgramPart> parts, size_t part, uint64_t row) {
@@ -155,7 +179,7 @@ public:
 
 private:
     static void cancel_if_requested(std::stop_token stop) {
-        if (stop.stop_requested()) throw std::runtime_error("Cancelled n-gram read");
+        if (stop.stop_requested()) throw OperationCancelled("Cancelled n-gram read");
     }
 
     void fetch(uint64_t row, uint8_t* out) {
@@ -164,7 +188,7 @@ private:
             ++stats_.hits;
             return;
         }
-        Slot* slot = slots_ ? &slots_[row % (stats_.resident_bytes / sizeof(Slot))] : nullptr;
+        Slot* slot = slots_ ? &slots_[row % stats_.slot_capacity] : nullptr;
         if (slot && slot->tag == row) {
             std::copy_n(slot->bytes.data(), width, out);
             ++stats_.hits;
@@ -219,6 +243,7 @@ private:
     NgramPart table_{};
     std::unique_ptr<uint8_t[]> ram_;
     std::unique_ptr<Slot[]> slots_;
+    std::unique_ptr<Workspace> workspace_;
     NgramStats stats_;
     std::filesystem::path path_;
     std::ifstream file_;

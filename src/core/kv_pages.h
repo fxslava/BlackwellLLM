@@ -20,6 +20,8 @@ struct Budget {
 struct Traffic {
     size_t h2d = 0, d2h = 0, cow = 0, packed = 0;
     size_t peak_device = 0, peak_pinned = 0; // live page bytes, excluding fixed scratch
+    size_t live_device = 0, live_pinned = 0;
+    size_t available_device = 0, available_pinned = 0; // free payload, not releasable arenas
 };
 
 namespace pages {
@@ -175,13 +177,14 @@ class PageStore {
     Traffic stats_;
     int *status_ = nullptr, *result_ = nullptr;
     unsigned char* staging_ = nullptr;
-    size_t position_ = 0, end_ = 0;
+    size_t position_ = 0, end_ = 0, staged_layer_ = SIZE_MAX;
     bool active_ = false, sealed_ = false, healthy_ = true;
 
     pages::Work& work(size_t layer, size_t page) {
         return pending_[layer*p_.stride + (page-position_/g_.page_rows)];
     }
     void clear_pending() noexcept {
+        staged_layer_ = SIZE_MAX;
         for (auto& w : pending_) {
             pool_->release(w.active);
             pool_->release(w.target.original);
@@ -228,7 +231,17 @@ public:
         cudaEventDestroy(ready_);
     }
     size_t position() const noexcept { return position_; }
-    Traffic stats() const noexcept { return stats_; }
+    // Sample on the writer thread. Readers may concurrently drop leases.
+    Traffic stats() const {
+        std::lock_guard lock(pool_->mutex);
+        auto t = stats_;
+        t.live_device = pool_->device_live;
+        t.live_pinned = pool_->pinned_live;
+        const auto staging = g_.ram ? p_.pages*g_.page_rows*g_.row_bytes : 0;
+        t.available_device = p_.bytes.device - p_.status - staging - t.live_device;
+        t.available_pinned = p_.bytes.pinned - p_.status - t.live_pinned;
+        return t;
+    }
     Lease lease(size_t layer, size_t page, bool packed = false) const {
         std::lock_guard lock(pool_->mutex);
         if (layer >= g_.layers || page >= p_.pages) throw std::out_of_range("KV lease");
@@ -283,6 +296,10 @@ public:
     void describe(size_t layer, size_t end, bool allow_packed, PageView* table) {
         if (!active_ || sealed_ || layer >= g_.layers || end <= position_ || end > next_[layer] || !table)
             throw std::logic_error("KV coverage");
+        // Sealed history is immutable throughout this tile. Reuse a complete
+        // original prefix only on the same stream and layer. A failed or
+        // packed description may leave arbitrary holes in the staging area.
+        const bool reuse = std::exchange(staged_layer_,SIZE_MAX) == layer;
         for (size_t page = 0; page <= (end-1)/g_.page_rows; ++page) {
             const int rows = static_cast<int>((std::min)(g_.page_rows,end-page*g_.page_rows));
             if (page >= position_/g_.page_rows) {
@@ -298,20 +315,26 @@ public:
             if (b.original.slot->pinned) {
                 const auto bytes = g_.page_rows*g_.row_bytes;
                 auto* dst = staging_+page*bytes;
-                CUDA_CHECK_THROW(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyHostToDevice,stream_));
-                stats_.h2d += bytes;
+                if (!reuse) {
+                    CUDA_CHECK_THROW(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyHostToDevice,stream_));
+                    stats_.h2d += bytes;
+                }
                 src = dst;
             }
             table[page] = {src,rows,Format::bf16};
         }
+        if (g_.ram && !allow_packed) staged_layer_ = layer;
     }
 
     // The packer initializes its device status word. All source and target
     // versions stay pinned through the single tile-level completion event.
-    template<class Pack>
-    void seal(Pack&& pack) {
+    template<class Pack, class Prepare>
+    void seal(Pack&& pack, Prepare&& prepare) {
         if (!active_ || sealed_ || !std::all_of(next_.begin(),next_.end(),
                 [&](size_t n) { return n == end_; })) throw std::logic_error("Incomplete KV tile");
+        // Enqueue caller status inside the transaction so the completion
+        // event covers success and cancel drains a partial seal.
+        prepare(stream_);
         size_t packed_count = 0;
         for (size_t i = 0; i < pending_.size(); ++i) {
             const auto& w = pending_[i];
@@ -334,6 +357,10 @@ public:
         CUDA_CHECK_THROW(cudaEventRecord(ready_,stream_));
         sealed_ = true;
     }
+    template<class Pack>
+    void seal(Pack&& pack) {
+        seal(std::forward<Pack>(pack),[](cudaStream_t){});
+    }
     void seal() {
         if (g_.packed_row_bytes) throw std::logic_error("Missing KV packer");
         seal([](const void*,void*,int,int*,cudaStream_t){ return cudaErrorInvalidValue; });
@@ -341,9 +368,12 @@ public:
 
     // Verify every ticket before publishing any layer. The caller's tile
     // fence already covers this event. An early commit attempt cannot block.
-    void commit() {
+    // An optional pinned consumer status must be copied on this stream
+    // before the seal event. Check readiness before dereferencing on early calls.
+    void commit(const int* consumer_status = nullptr) {
         if (!sealed_) throw std::logic_error("Unsealed KV tile");
         CUDA_CHECK_THROW(cudaEventQuery(ready_));
+        if (consumer_status && *consumer_status) throw std::runtime_error("Invalid KV consumer status");
         std::lock_guard lock(pool_->mutex);
         size_t packed_count = 0;
         for (size_t i = 0; i < pending_.size(); ++i) {

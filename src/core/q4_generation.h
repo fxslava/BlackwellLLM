@@ -1,6 +1,7 @@
 #pragma once
 #ifdef BLACKWELL_Q4_DRAFTS
 
+#include "operation_cancelled.h"
 #include "q4_session.h"
 #include <algorithm>
 #include <array>
@@ -72,7 +73,7 @@ public:
         for (auto seq : {prompt, stop_sequence})
             for (auto id : seq) if (id >= vocab) throw std::out_of_range("Q4 token");
         auto check = [&] {
-            if (stop.stop_requested()) throw std::runtime_error("Cancelled Q4 request");
+            if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 request");
         };
         check();
         Result result;

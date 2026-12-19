@@ -168,6 +168,7 @@ TEST_F(MoeStorage, FailedReadPreservesResidentExpert) {
 #include "q4_transport.h"
 #include "kernels/moe_experts.cuh"
 #include "moe_policy.h"
+#include "operation_cancelled.h"
 
 namespace {
 using blackwell::qwen4::ExclusiveExperts;
@@ -292,6 +293,15 @@ TEST(Q4CpuOffload, ProtectionAgeFrequencyAndSequence) {
     ages.touch(0);
     ages.touch(1);
     EXPECT_TRUE(ages.prefer_victim(0,1));
+
+    ExpertPolicy grouped(3,2);
+    for (int i=0; i<3; ++i) grouped.begin_token(1);
+    grouped.touch(0,0,3);
+    grouped.touch(1,0,1);
+    grouped.touch(2,2,1);
+    EXPECT_TRUE(grouped.prefer_victim(1,0)); // frequency wins over recency
+    EXPECT_FALSE(grouped.protected_now(2));
+    EXPECT_TRUE(grouped.protected_now(0));
 }
 
 TEST(Q4CpuOffload, BoundedRequestsPromotionAndBackpressure) {
@@ -400,6 +410,41 @@ TEST_F(Q4CudaMigration, PhysicalLayerIdentityAndPersistentHits) {
     EXPECT_FALSE(cache.on_device(1,0));
 }
 
+TEST_F(Q4CudaMigration, GroupedDemandAccountsForEveryRowAndLastUse) {
+    ExpertCache cache(synthetic_bank(4),2,{2});
+    const std::array<int,2> ids{0,1};
+    const std::array<uint8_t,2> masks{7,4};
+    size_t calls = 0;
+    const auto consume = [&](size_t,const uint8_t*) { ++calls; };
+    EXPECT_EQ(cache.begin_token(1,3),3u);
+    EXPECT_THROW(cache.migrate(0,ids,stream,consume),std::invalid_argument);
+    for (uint8_t bad : std::array<uint8_t,2>{0,8}) {
+        const std::array<uint8_t,2> invalid{1,bad};
+        EXPECT_THROW(cache.migrate(0,ids,stream,consume,{},invalid),std::invalid_argument);
+    }
+    EXPECT_EQ(calls,0u);
+    cache.migrate(0,ids,stream,consume,{},masks);
+    EXPECT_EQ(calls,2u);
+    EXPECT_EQ(cache.stats().misses,2u);
+    EXPECT_EQ(cache.stats().peak_device_experts,2u);
+    EXPECT_EQ(cache.stats().grouped_savings,2u);
+    EXPECT_EQ(cache.begin_token(1),4u);
+    const std::array<int,1> next{2};
+    cache.migrate(0,next,stream,consume);
+    EXPECT_TRUE(cache.on_device(0,0)); // same last row as #1, three demands
+    EXPECT_FALSE(cache.on_device(0,1));
+    EXPECT_EQ(cache.stats().soft_evictions,1u);
+
+    cache.clear();
+    EXPECT_EQ(cache.begin_token(1,3),7u);
+    const std::array<uint8_t,2> earlier{4,1};
+    cache.migrate(0,ids,stream,consume,{},earlier);
+    cache.migrate(0,next,stream,consume,{},std::array<uint8_t,1>{4});
+    EXPECT_TRUE(cache.on_device(0,0)); // #1 demanded only in row zero
+    EXPECT_FALSE(cache.on_device(0,1));
+    EXPECT_EQ(cache.stats().soft_evictions,1u);
+}
+
 TEST_F(Q4CudaMigration, FailureAndCancellationRestoreEveryByte) {
     using Point = ExpertCache::FaultPoint;
     auto broken = synthetic_bank();
@@ -424,7 +469,7 @@ TEST_F(Q4CudaMigration, FailureAndCancellationRestoreEveryByte) {
         std::stop_source stop;
         EXPECT_THROW(cache.migrate(0,route,stream,[&](size_t,const uint8_t*) {
             stop.request_stop();
-        },stop.get_token()),std::runtime_error);
+        },stop.get_token()),blackwell::OperationCancelled);
         EXPECT_EQ(cache.stats().cancellations,2u);
         EXPECT_EQ(cache.stats().host_experts,4u);
         cache.begin_token(2);
@@ -531,7 +576,7 @@ TEST_F(Q4CudaOffload, WorkerTeamsDrainCancelFailAndRetry) {
     std::stop_source stop;
     stop.request_stop();
     auto cancelled = team.submit(cache.lease_host(0, 0), input, cpu::Isa::automatic, stop.get_token());
-    EXPECT_THROW((void)cancelled.get(), std::runtime_error);
+    EXPECT_THROW((void)cancelled.get(), blackwell::OperationCancelled);
     EXPECT_EQ(cache.host_completions(0, 0), 0u);
     std::future<cpu::Result> pending;
     {
@@ -639,16 +684,26 @@ TEST_F(Q4CudaOffload, HybridOneSlotOrderedJoinAbortAndReuse) {
             for (auto f : {Fault::Before,Fault::Download,Fault::Worker,Fault::Compute,Fault::Status}) {
                 if (f == Fault::Worker) {
                     EXPECT_THROW(run(f),std::invalid_argument);
-                } else {
+                } else if (f == Fault::Status) {
                     EXPECT_THROW(run(f),std::runtime_error);
+                } else {
+                    EXPECT_THROW(run(f),blackwell::OperationCancelled);
                 }
                 cache.cancel();
                 EXPECT_EQ(cache.stats().host_experts,8u);
             }
         }
         for (int iter=0; iter<4; ++iter) {
+            const auto prior = cache.worker_stats();
             const auto offsets = run(Fault::None);
             const auto plan = cache.last_row().plan;
+            const auto stats = cache.worker_stats();
+            const auto lanes = (std::min)(stats.teams,plan.cpu);
+            EXPECT_EQ(stats.submitted-prior.submitted,lanes);
+            EXPECT_EQ(stats.completed-prior.completed,lanes);
+            EXPECT_EQ(stats.failed_rows,prior.failed_rows);
+            EXPECT_GE(stats.peak_busy,lanes);
+            EXPECT_LE(stats.peak_busy,stats.teams);
             if (mode == HybridMode::fixed) EXPECT_EQ(plan.cpu,4u);
             if (mode == HybridMode::first) EXPECT_EQ(plan.cpu,8u);
             EXPECT_EQ(cache.stats().host_experts+cache.stats().device_experts,8u);

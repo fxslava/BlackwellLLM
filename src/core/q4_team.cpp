@@ -1,3 +1,4 @@
+#include "operation_cancelled.h"
 #include "q4_cpu_detail.h"
 
 #include <algorithm>
@@ -39,7 +40,7 @@ struct Team::Impl {
         void attempt(F&& f) noexcept {
             if (failed.load(std::memory_order_relaxed)) return;
             try {
-                if (stop.stop_requested()) throw std::runtime_error("CPU expert cancelled");
+                if (stop.stop_requested()) throw OperationCancelled("CPU expert cancelled");
                 f();
             } catch (...) {
                 if (!failed.exchange(true, std::memory_order_relaxed))
@@ -170,6 +171,8 @@ Team::Team(size_t workers) {
 }
 
 Team::~Team() = default;
+
+size_t Team::workspace_bytes() noexcept { return sizeof(Impl); }
 
 bool Team::available() const {
     std::lock_guard lock(impl_->mutex);

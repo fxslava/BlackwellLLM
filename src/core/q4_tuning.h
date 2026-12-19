@@ -2,8 +2,35 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 
 #include "q4_decoder.h"
+#include "q4_cache.h"
+#include "q4_ngram.h"
+#include "blackwell/inference_config.h"
 
 namespace blackwell::qwen4 {
+
+inline KvMode cache_mode(KvStorage value) {
+    switch (value) {
+    case KvStorage::gpu: return KvMode::gpu;
+    case KvStorage::ram: return KvMode::ram;
+    case KvStorage::gpu_int8: return KvMode::gpu_int8;
+    case KvStorage::ram_int8: return KvMode::ram_int8;
+    case KvStorage::legacy: return KvMode::legacy;
+    }
+    throw std::invalid_argument("Invalid Qwen4 KV mode");
+}
+
+inline NgramMode ple_mode(PleStorage value) {
+    switch (value) {
+    case PleStorage::ram: return NgramMode::Ram;
+    case PleStorage::ssd: return NgramMode::Ssd;
+    case PleStorage::hybrid: return NgramMode::Hybrid;
+    }
+    throw std::invalid_argument("Invalid Qwen4 PLE mode");
+}
+
+// Hardware-independent sizing. Caller supplies resolved placement and
+// budgets. A failed request never mutates the previous plan.
+void plan_chat_resources(Q4Plan& plan, size_t context, size_t requested_slots, bool adaptive);
 
 // Only size a CPU-capable hybrid owner. The scheduler is calibrated for
 // four one-thread teams and admits no more than six workers in total.

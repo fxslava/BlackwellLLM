@@ -17,6 +17,7 @@ struct Q4Overrides {
     std::optional<PleStorage> ple;
     std::optional<KvStorage> kv;
     std::optional<ArithmeticMode> arithmetic;
+    bool batched_prefill = false;
 };
 
 struct ChatOptions {
@@ -58,6 +59,9 @@ struct Q4Plan {
     ArithmeticMode arithmetic = ArithmeticMode::bf16;
     size_t ram_bytes = 0, vram_bytes = 0, pinned_bytes = 0; // planned allocations
     size_t ram_budget = 0, vram_budget = 0, pinned_budget = 0;
+    bool batched_prefill = false;
+    size_t device_workspace = 0, host_workspace = 0;
+    size_t host_allowance = 0, device_allowance = 0;
 };
 
 struct EffectiveConfig {

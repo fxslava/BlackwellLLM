@@ -79,6 +79,7 @@ TEST_F(EmbeddingValidation, Bf16TableLookup) {
 #include <future>
 #include "common/moe_fixture.h"
 #include "q4_ngram.h"
+#include "operation_cancelled.h"
 #include "kernels/q4_ple.cuh"
 
 namespace {
@@ -149,10 +150,10 @@ TEST(Q4CpuNgram, ResidencyBudgetRetryAndConcurrentTiles) {
     cancelled.request_stop();
     for (auto mode : {NgramMode::Ram,NgramMode::Hybrid,NgramMode::Ssd}) {
         const uint64_t budget = mode == NgramMode::Ram ? 512 : mode == NgramMode::Hybrid ? 136 : 0;
-        EXPECT_THROW(reader.configure(parts,mode,budget,cancelled.get_token()),std::runtime_error);
+        EXPECT_THROW(reader.configure(parts,mode,budget,cancelled.get_token()),blackwell::OperationCancelled);
         reader.configure(parts,mode,budget);
         std::vector<uint8_t> result(4096,42), second(4096);
-        EXPECT_THROW(reader.batch(hashes,result,cancelled.get_token()),std::runtime_error);
+        EXPECT_THROW(reader.batch(hashes,result,cancelled.get_token()),blackwell::OperationCancelled);
         auto invalid = hashes;
         invalid.back().back() = UINT64_MAX;
         EXPECT_THROW(reader.batch(invalid,result),std::out_of_range);
@@ -165,18 +166,28 @@ TEST(Q4CpuNgram, ResidencyBudgetRetryAndConcurrentTiles) {
         ASSERT_EQ(second,expected);
         const auto stats = reader.stats();
         EXPECT_EQ(stats.resident_bytes,budget);
+        EXPECT_EQ(stats.resident_bytes,NgramReader::resident_bytes(mode,512,budget));
+        EXPECT_EQ(stats.slot_capacity,mode == NgramMode::Ram ? 4u : mode == NgramMode::Hybrid ? 1u : 0u);
         EXPECT_EQ(stats.duplicates,56u);
         EXPECT_EQ(stats.hits,mode == NgramMode::Ram ? 8u : 0u);
         EXPECT_EQ(stats.evictions,mode == NgramMode::Hybrid ? 7u : 0u);
         EXPECT_EQ(stats.source_bytes,mode == NgramMode::Ram ? 512u : 1024u);
     }
-    reader.configure(parts,NgramMode::Hybrid,544);
+    EXPECT_EQ(NgramReader::resident_bytes(NgramMode::Hybrid,512,543),408u);
+    reader.configure(parts,NgramMode::Hybrid,545);
+    EXPECT_EQ(reader.stats().resident_bytes,544u);
+    EXPECT_EQ(reader.stats().slot_capacity,4u);
     std::vector<uint8_t> result(4096);
     reader.batch(hashes,result);
     reader.batch(hashes,result);
     EXPECT_EQ(reader.stats().hits,4u);
     std::filesystem::resize_file(fixture.path,512);
+    std::fill(result.begin(),result.end(),42);
     EXPECT_THROW(reader.batch(hashes,result),std::runtime_error);
+    EXPECT_EQ(result,std::vector<uint8_t>(4096,42));
+    std::ofstream(fixture.path,std::ios::binary).write(source.data(),source.size());
+    reader.batch(hashes,result);
+    EXPECT_EQ(result,expected);
 }
 
 using Q4CudaPle = test_utils::CudaStreamTest;

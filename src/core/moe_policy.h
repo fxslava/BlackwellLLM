@@ -40,22 +40,26 @@ public:
     }
 
     // Generation IDs are never reused, including after cancellation or reset.
-    uint64_t begin_token(uint64_t sequence) {
-        if (generation_ == UINT64_MAX) throw std::overflow_error("MoE: generation exhausted");
+    uint64_t begin_token(uint64_t sequence, size_t rows = 1) {
+        if (!rows) throw std::invalid_argument("MoE: empty generation");
+        if (rows > UINT64_MAX - generation_) throw std::overflow_error("MoE: generation exhausted");
         if (sequence_ != sequence) {
             reset();
             sequence_ = sequence;
         }
-        return ++generation_;
+        generation_ += rows;
+        return generation_;
     }
 
     // Count successful demands (hits and misses), never speculative loads.
-    void touch(size_t record) {
+    void touch(size_t record, unsigned age = 0, unsigned demands = 1) {
+        if (!demands || age >= generation_) throw std::invalid_argument("MoE: invalid demand");
         auto& use = uses_.at(record);
-        if (clock_ == UINT64_MAX) throw std::overflow_error("MoE: access clock exhausted");
-        use.generation = generation_;
-        ++use.frequency;
-        use.recency = ++clock_;
+        if (demands > UINT64_MAX - clock_) throw std::overflow_error("MoE: access clock exhausted");
+        use.generation = generation_ - age;
+        use.frequency += demands;
+        clock_ += demands;
+        use.recency = clock_;
     }
 
     bool protected_now(size_t record) const { return bucket(uses_.at(record)) != 0; }

@@ -20,6 +20,14 @@ Use the [sanitizer selectors](../handoffs/develop-verification.md) with Compute 
 
 Golden verification is opt-in. Follow paired `DEVELOP.md` and `CLI_RESULTS.md` for provenance, offline model selection, CrossShard CPU XML evidence, Indexer, `Q4Stage.Decoder` lifecycle and `scripts/q4_cli.py` arguments, inspect, verify, console and qwen35. Compare IDs, bytes, EOS and positions for continuation, overflow, cancellation, retry and reset. Verify replay after a compressed read separately. Never infer policy agreement from one schedule.
 
+### Grouped GPU prefill
+
+The additional Engine selectors are `Q4CpuDecoder.ChatAdmissionChecksAllBudgetsBeforePublication`, `Q4CudaMigration.GroupedDemandAccountsForEveryRowAndLastUse` and `Q4CudaPages.StagedHistoryTracksLayerAndTileAndConsumerFailure`. They cover deterministic admission, grouped demand and staging separately. Existing suites cover the other changed assertions.
+
+For connected verification in Golden, follow the `CLI_RESULTS.md` decoder environment with `BLACKWELL_Q4_HYBRID=gpu`, `BLACKWELL_Q4_BATCH_VERIFY=1` and `BLACKWELL_Q4_LIFECYCLE_ONLY` unset. Keep `QSA_KV=gpu` for the first comparison. Separately select `ram_int8` to exercise a sealed page at decode. Run only `Q4Stage.Decoder`. Require a completed test, the `batch_verify exact logits rows=21` marker, two full eight-row final layer outputs and positive grouped savings on the first tile. The same-model single-row path supplies the execution control. Check every logit byte through a failed second tile, ragged retry, explicit decode and three-row prompt continuation. Unset the batch selector before running unrelated fixtures.
+
+Run `python -B scripts/q4_cli.py batched --exe <draft-cli>` separately. It requests eight-row GPU prefill, checks effective settings and reuses the GPU token, byte, EOS, cancellation, continuation, overflow and reset checks. Compare independent native arithmetic separately.
+
 ## Performance
 
 Use the separate Engine `benchmark_tests` target or CTest label `^benchmark$` for synthetic performance. In Golden select `scripts/q4_qsa.py prefill`, `footprint` on matched captures, or `scripts/q4_semantics.py --mode IndexerPerf` with the paired executable. Use the same hardware, Release flags, context, model, input, output length, schedule, slots, precision, placement and warmup on each side. Serialize GPU jobs. Separate initialization from warm prefill and decode. Report raw samples, peak working set, sampled device use, pinned payload, traffic and slot counts. Keep planned bytes distinct from measurements and theoretical occupancy distinct from achieved occupancy.

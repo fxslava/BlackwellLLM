@@ -2,6 +2,19 @@
 
 ## Interactive applications
 
+The draft-only Qwen4 GPU path accepts explicit grouped prefill through the existing session API.
+
+```cpp
+blackwell::ChatOptions options;
+options.execution = blackwell::Execution::gpu;
+options.q4.batched_prefill = true;
+options.q4.chunk = 8;
+blackwell::InferenceSession session(options);
+const auto& plan = session.effective().q4.value();
+```
+
+The option requires paged KV, BF16 arithmetic, GPU expert scheduling and chunks of 2–8. Leave it disabled for the established token-wise path. A single tail row and decode remain scalar. The plan reports fixed workspace payloads and planning allowances separately. Keep the session alive while reading its plan. No global memory reservation or shared model owner is implied. See [development contracts](handoffs/develop-contracts.md).
+
 Use [`InferenceSession`](../include/blackwell/inference_session.h) for
 in-process, single-conversation text generation. [The chat guide](CHAT.md)
 covers the existing `blackwell_llm` target, Qwen3.5 selection, experimental
