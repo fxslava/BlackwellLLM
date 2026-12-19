@@ -1,5 +1,7 @@
 # Qwen4 development checkpoint
 
+For the subsequent local chat integration, see [CLI results and replay commands](CLI_RESULTS.md). The decoder fixture now requires the paired Engine text loader.
+
 The measured Engine revision is 9a567a6. Golden 9ce21bb fast-forwards
 through 776df6e and adds paired-checkout provenance and the missing
 opt-in CPU verification. The final development commits only add records

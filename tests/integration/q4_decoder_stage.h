@@ -2,15 +2,15 @@
 #include <iomanip>
 #include "q4_generation.h"
 #include "q4_chat.h"
+#include "q4_weights.h"
 
 namespace {
 namespace q4_stage {
 constexpr size_t mib = 1u << 20;
-constexpr size_t records = 40 * 256;
-constexpr size_t bank = records * Nvfp4Record::stride;
-constexpr size_t dense_limit = 5389 * mib;
-const std::string language = "model.language_model.";
-const std::string ngram = language + "layers.1.ple.ple_embedding.";
+using Weights = blackwell::qwen4::TextWeights;
+constexpr size_t records = Weights::records;
+constexpr size_t bank = Weights::bank;
+constexpr size_t dense_limit = Weights::dense_limit;
 
 // Separate diagnostic only. Cost of a real MLP row and result-sized batches,
 // with one explicit event completion per copy and no expert arithmetic.
@@ -69,81 +69,6 @@ size_t host_budget() {
     return available - (std::min<size_t>)(available, 8192*mib);
 }
 
-// Pinned export only. Independent check_q4_stage Integrity validates the index,
-// digests and complete tensor partition before invoking this opt-in stage.
-struct Weights {
-    SafetensorsLoader loader;
-    std::map<std::string,std::ifstream> files;
-    std::map<std::string,blackwell::DeviceBuffer<Bf16>> dense;
-    NgramHash hash{};
-    float scale{};
-    std::vector<NgramPart> parts;
-
-    std::ifstream& file(const TensorEntry& t) {
-        auto& f = files.try_emplace(t.file_path, t.file_path, std::ios::binary).first->second;
-        if (!f) throw std::runtime_error("Cannot read " + t.file_path);
-        return f;
-    }
-
-    template<class T>
-    void read(const std::string& key, const char* dtype, T& data) {
-        const auto& t = loader.get_tensor(ngram + key);
-        if (t.dtype != dtype || t.byte_size != sizeof(T) ||
-            !file(t).seekg(t.file_offset).read(reinterpret_cast<char*>(&data), sizeof(T)))
-            throw std::runtime_error("Q4 metadata " + key);
-    }
-
-    explicit Weights(const std::string& root) : loader(root + "/model.safetensors.index.json") {
-        read("layer_multipliers","I64",hash.multipliers);
-        read("ngram_heads_vocab_sizes","I64",hash.sizes);
-        read("ngram_heads_offsets","I64",hash.offsets);
-        read("ngram_embedding.weight_scale","F32",scale);
-        for (int i = 0; i < 128; ++i) {
-            const auto& t = loader.get_tensor(ngram+"ngram_embedding.shard_"+std::to_string(i)+".weight");
-            if (t.dtype != "F8_E4M3" || t.byte_size != 1250028*128) throw std::runtime_error(t.name);
-            parts.push_back({t.file_path,t.file_offset,t.byte_size,128});
-        }
-        PinnedHostPool chunk(16*mib);
-        size_t bytes = 0;
-        for (const auto& key : loader.list_tensors()) {
-            if ((!key.starts_with(language) && key != "lm_head.weight") ||
-                key.starts_with(ngram) || key.find(".experts.") != std::string::npos) continue;
-            const auto& t = loader.get_tensor(key);
-            if (t.dtype != "BF16" || t.byte_size % 2 || t.byte_size > dense_limit - bytes)
-                throw std::runtime_error("Invalid dense tensor " + key);
-            auto& dst = dense[key];
-            dst.allocate(t.byte_size/2);
-            auto& f = file(t);
-            f.seekg(t.file_offset);
-            for (size_t pos = 0; pos < t.byte_size; pos += chunk.capacity()) {
-                auto count = (std::min)(chunk.capacity(), t.byte_size-pos);
-                if (!f.read(static_cast<char*>(chunk.base()), count)) throw std::runtime_error(key);
-                CUDA_CHECK_THROW(cudaMemcpy(dst.get()+pos/2, chunk.base(), count, cudaMemcpyHostToDevice));
-            }
-            bytes += t.byte_size;
-        }
-        std::cout << "dense_bytes=" << bytes << std::endl;
-    }
-
-    void preload(size_t id, std::span<uint8_t> dst) {
-        const auto prefix = language + "layers." + std::to_string(id/256) + ".mlp.experts." +
-                            std::to_string(id%256) + ".";
-        Nvfp4Record::Source source{};
-        size_t p = 0;
-        for (auto name : {"down", "gate", "up"}) {
-            const auto proj = prefix + name + "_proj.";
-            auto& f = file(loader.get_tensor(proj+"weight"));
-            auto offset = [&](const char* field, size_t bytes) {
-                const auto& t = loader.get_tensor(proj+field);
-                if (&file(t) != &f || t.byte_size != bytes) throw std::runtime_error(t.name);
-                return t.file_offset;
-            };
-            source[p++] = {&f,offset("weight",524288),offset("weight_scale",65536),
-                           offset("input_scale",4),offset("weight_scale_2",4)};
-        }
-        Nvfp4Record::read(source, dst);
-    }
-};
 } // namespace q4_stage
 
 #include "q4_generation_stage.h"
