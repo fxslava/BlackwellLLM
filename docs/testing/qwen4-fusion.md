@@ -105,7 +105,11 @@ scale Q by 1/sqrt(128). Each pair of adjacent value heads shares Q,K.
 Per head and position decay S[128,128] by exp(-exp(A_log) × softplus(a+dt_bias)),
 then S += outer(k, sigmoid(b) × (v − kᵀS)). Emit qᵀS after update. Persist
 FP32 S across chunks. Apply RMS over 128 with **direct** trained multiplier
-(no unit offset), multiply by SiLU(Z), flatten and project [H,4096].
+(no unit offset), multiply by sigmoid(Z), flatten and project [H,4096].
+The pinned output_gate_type selects sigmoid in the linear gated RMSNorm.
+Use hidden_act=SiLU for the convolution only within this block. Earlier
+captures through 8452d97 used SiLU for both. Regenerate references before
+comparing any layer output, route, logit or timing from that implementation.
 Keep Z through gating, reuse QKV scratch after recurrence.
 
 ### Full attention and indexer

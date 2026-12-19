@@ -214,7 +214,7 @@ __global__ void recurrence(const float* qkv, const float* b, const float* z,
     __syncthreads();
     if (!j) denom = __fsqrt_rn(__fadd_rn(sum_products(out,out,128)/128.f,1.e-6f));
     __syncthreads();
-    output[pos] = (__fdiv_rn(value,denom)*gamma[j]) * (z[pos]*sig(z[pos]));
+    output[pos] = (__fdiv_rn(value,denom)*gamma[j]) * sig(z[pos]);
 }
 
 __global__ void rotate(float* data, int position) {

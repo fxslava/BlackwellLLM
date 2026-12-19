@@ -178,9 +178,14 @@ void launch_ssm_split_norm_broadcast_batched(
     int num_key_heads, int num_value_heads, int head_dim, int num_tokens,
     cudaStream_t stream = 0);
 
-// Per-head gated RMSNorm (Mamba2 RMSNormGated): out = rmsnorm(x * silu(z)) * gamma,
+// Per-head gated RMSNorm. out = rmsnorm(x) * gamma * silu(z),
 // normalized over each head's `dv` channels. x,z,out: [num_heads, dv]; gamma: [dv].
 void launch_gated_rmsnorm_per_head(
+    const float* d_x, const float* d_z, const float* d_gamma, float* d_out,
+    int num_heads, int dv, float eps, cudaStream_t stream = 0);
+
+// Qwen4 output_gate_type=sigmoid. Same layout and reduction.
+void launch_sigmoid_rmsnorm_per_head(
     const float* d_x, const float* d_z, const float* d_gamma, float* d_out,
     int num_heads, int dv, float eps, cudaStream_t stream = 0);
 

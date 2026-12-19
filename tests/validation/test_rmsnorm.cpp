@@ -96,11 +96,49 @@ TEST_F(RmsnormValidation, DirectNormPreservesInput) {
 #ifdef BLACKWELL_Q4_DRAFTS
 // (c5858c5, q4-synthetic-v1)
 #include "kernels/q4_mix.cuh"
+#include "kernels/ssm_kernels.cuh"
 
 namespace {
 using namespace blackwell::qwen4;
 using Q4CudaNorm = test_utils::CudaTest;
 using Q4CudaHc = test_utils::CudaStreamTest;
+
+TEST_F(Q4CudaHc, PerHeadSigmoidAndLegacySiluGateAfterNormalization) {
+    constexpr int heads = 2, width = 128, n = heads * width;
+    std::vector<float> input(n), gate(n), gamma(width);
+    for (int i = 0; i < n; ++i) {
+        input[i] = (i < width ? .25f : -1.f) * (1 + i % 4);
+        gate[i] = float(i % 5 - 2);
+    }
+    for (int j = 0; j < width; ++j) gamma[j] = .5f + .25f * (j % 3);
+    CudaVector<float> x(n), z(n), w(width), sigmoid(n), silu(n);
+    x.upload(input);
+    z.upload(gate);
+    w.upload(gamma);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    blackwell::ssm::launch_sigmoid_rmsnorm_per_head(
+        x.d_ptr, z.d_ptr, w.d_ptr, sigmoid.d_ptr, heads, width, kEps, stream);
+    blackwell::ssm::launch_gated_rmsnorm_per_head(
+        x.d_ptr, z.d_ptr, w.d_ptr, silu.d_ptr, heads, width, kEps, stream);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<float> current, legacy;
+    sigmoid.download(current);
+    silu.download(legacy);
+    for (int h = 0; h < heads; ++h) {
+        double sum = 0;
+        for (int j = 0; j < width; ++j) {
+            double v = input[h * width + j];
+            sum += v * v;
+        }
+        for (int j = 0; j < width; ++j) {
+            const int i = h * width + j;
+            const double norm = input[i] * gamma[j] / std::sqrt(sum / width + kEps);
+            const double expected = norm / (1 + std::exp(-double(gate[i])));
+            EXPECT_NEAR(current[i], expected, 2e-6) << i;
+            EXPECT_NEAR(legacy[i], expected * gate[i], 2e-6) << i;
+        }
+    }
+}
 
 TEST_F(Q4CudaHc, GroupNormalizationGatesJoinAndCollapse) {
     // Two rows, width three, rank one. Each stream has a distinct norm.

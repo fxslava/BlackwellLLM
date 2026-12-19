@@ -158,7 +158,7 @@ struct Step {
         auto* gated = tmp.take(4096);
         ssm::launch_selective_scan_update(q, k, v, nullptr, a, dt, log_a, b,
             state.recurrent(layer), out, 32, 128, 128, false);
-        ssm::launch_gated_rmsnorm_per_head(out, z, gamma, gated, 32, 128, 1.e-6f);
+        ssm::launch_sigmoid_rmsnorm_per_head(out, z, gamma, gated, 32, 128, 1.e-6f);
         check(cudaGetLastError());
         project(base+"out_proj", gated, result, H, 4096);
     }

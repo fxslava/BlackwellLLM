@@ -464,7 +464,8 @@ __global__ void split_norm_broadcast_kernel(const float* __restrict__ qkv,
     v_out[h * hd + t] = qkv[v_off + h * hd + t];
 }
 
-// Per-head gated RMSNorm: out = rmsnorm(x * silu(z)) * gamma over dv channels.
+// Normalize, scale by gamma, then apply the model-specific output gate.
+template<bool Sigmoid>
 __global__ void gated_rmsnorm_per_head_kernel(const float* __restrict__ x,
                                               const float* __restrict__ z,
                                               const float* __restrict__ gamma,
@@ -480,7 +481,8 @@ __global__ void gated_rmsnorm_per_head_kernel(const float* __restrict__ x,
     for (int s = blockDim.x >> 1; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; __syncthreads(); }
     const float inv = rsqrtf(red[0] / dv + eps);
     const float normed = xv * inv * gamma[t];
-    out[h * dv + t] = normed * silu(z[h * dv + t]);
+    const float gate = z[h * dv + t];
+    out[h * dv + t] = normed * (Sigmoid ? 1.f / (1.f + __expf(-gate)) : silu(gate));
 }
 
 void launch_bf16_to_f32(const void* d_in_bf16, float* d_out, int n, cudaStream_t stream) {
@@ -510,7 +512,13 @@ void launch_ssm_split_norm_broadcast_batched(const float* d_qkv, float* d_q_out,
 void launch_gated_rmsnorm_per_head(const float* d_x, const float* d_z, const float* d_gamma,
                                    float* d_out, int num_heads, int dv, float eps,
                                    cudaStream_t stream) {
-    gated_rmsnorm_per_head_kernel<<<num_heads, dv, 0, stream>>>(d_x, d_z, d_gamma, d_out, dv, eps);
+    gated_rmsnorm_per_head_kernel<false><<<num_heads, dv, 0, stream>>>(d_x, d_z, d_gamma, d_out, dv, eps);
+}
+
+void launch_sigmoid_rmsnorm_per_head(const float* d_x, const float* d_z, const float* d_gamma,
+                                   float* d_out, int num_heads, int dv, float eps,
+                                   cudaStream_t stream) {
+    gated_rmsnorm_per_head_kernel<true><<<num_heads, dv, 0, stream>>>(d_x, d_z, d_gamma, d_out, dv, eps);
 }
 
 }} // namespace blackwell::ssm
