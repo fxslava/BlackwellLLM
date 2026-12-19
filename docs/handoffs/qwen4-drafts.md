@@ -1,6 +1,59 @@
 # Session Q4 · private operator drafts
 
-## Current checkpoint · generational expert migration
+## Current checkpoint · connected heterogeneous experts
+
+Local implementation pair Engine 93a93ef / Golden 0a77427 on isolated
+codex/hybrid-experts branches. Based on 84564f0 / 6890ab6 with selected
+CPU backend and tests from 8fd24fc. No prefetch changes. Model revision
+00b1f612ea8c24739c2fc38d010d92ce54349e22 remained read-only. Independent
+architecture and test-owner reviews approved experimental integration.
+See [execution](../hybrid_architecture.md), [scheduler](../hybrid_scheduling.md),
+[validation](../hybrid_verification.md) and Golden HYBRID.md with
+artifacts/q4-hybrid-results.txt. Golden owns all real-weight runs.
+
+**Recommendation.** Keep hybrid internal, opt-in and drafts OFF. CPU-first
+is the simplest and fastest tested choice on this Ryzen 5 7500F / RTX 5070
+for short sequences starting with empty slots. The dynamic policy beats
+GPU-only and fixed-four but does not earn preference over CPU-first. No
+promotion by default, speculative prefetch, public generation or push.
+
+The equivalent warm four-position control reproduced 104.107 ms. Separately,
+three held-out prompts repeated three times yielded 135 measured decode
+steps per mode. Full decoder through logits, synthetic generation excluded.
+
+| Mode | P50 ms | P95 ms | Tokens/s |
+|---|---:|---:|---:|
+| Async GPU-only | 90.926 | 106.844 | 11.001 |
+| CPU-first | 46.551 | 49.385 | 21.291 |
+| Fixed RAM cap 4 | 58.418 | 72.670 | 17.022 |
+| Dynamic four workers | 49.892 | 51.850 | 19.999 |
+| Dynamic three workers | 52.716 | 56.768 | 18.884 |
+
+Dynamic saved 45.1% median and 51.5% P95 latency against held-out GPU.
+It spent 333.9 us per layer at median collecting CPU jobs after GPU
+demand. At seven CPU jobs an upload correlated with 605.3 us CPU span
+versus 522.6 us on a hit. CPU-first ran eight in 466.9 us. CPU completion
+and host staging now constrain the join. The calibration understates mixed
+load. Do not tune against these held-out sequences or infer gains on long
+contexts. CPU and GPU late counters are observed pre-return stalls. GPU
+peak is sampled and team occupancy measures wall time. No Windows TSan.
+
+| Acceptance gate | Decision for this internal experiment | Evidence or limit |
+|---|---|---|
+| CPU/GPU integration | GO | 5,400 mixed dynamic layers, 37,104 CPU and 6,096 GPU routed experts |
+| Activation transfer | GO | One input and contiguous return, 73,728 extra pinned bytes, traced ordering |
+| Dynamic assignment correctness | GO | Deterministic bounded search, disjoint rows, complete accounting. NO-GO for preferring it to CPU-first |
+| Lifetime and ownership | GO | Same-key exclusion, concurrent independent movement, one-slot rollback, atomic lease drop |
+| Connected numerical parity | GO | No differences across 24,380 tensors per experimental replay, 115 positions, independent expert and ordered checks |
+| Persistent state | GO | Split, reset, forced last position and abort/retry matched exact control |
+| End-to-end improvement | GO vs GPU | Repeated held-out gains in all three prompt groups |
+| Tail | GO vs GPU | P95 dropped to 51.850 ms, CPU-first reached 49.385 ms |
+| Bounded memory and concurrency | GO within tested envelope | Four persistent teams, eight jobs, ASan and CUDA sanitizers clean, 160 stress cases |
+| Maintainability and DSV2 | GO for private draft | Shared cache, legacy and GPU references retained, default weight-free regression suite passed |
+
+Public generation, CLI, COM and bridge remain **NO-GO**. Stop after Wave 3.
+
+## Previous checkpoint · generational expert migration
 
 Started at Engine 62ed0f7 / Golden 5c473a4 on codex/qwen-moe. Reviewed
 implementation pair 5d51a3ac5348fd19c19e4911343c80a170db6160 /
