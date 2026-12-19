@@ -108,15 +108,23 @@ TEST(Q4Stage, Decoder) {
     const auto directory = std::filesystem::current_path() / "out" / "q4-decoder";
     std::filesystem::create_directories(directory);
     constexpr int context = 64;
-    constexpr size_t cache_bytes = 64*mib;
-    const auto plan = plan_prefix({1,2048,records,16,Nvfp4Record::packed,
+    const auto policy = env_or("BLACKWELL_Q4_PLE", "hybrid");
+    ASSERT_TRUE(policy == "ssd" || policy == "ram" || policy == "hybrid");
+    const auto mode = policy == "ssd" ? NgramMode::Ssd :
+                      policy == "ram" ? NgramMode::Ram : NgramMode::Hybrid;
+    const size_t cache_bytes = mode == NgramMode::Ssd ? 0 :
+                               mode == NgramMode::Ram ? 128ull*1250028*128 : 64*mib;
+    const size_t slots = env_or("BLACKWELL_Q4_ONE_SLOT","") == "1" ? 1 : 16;
+    std::cout << "policy=" << policy << " requested_slots=" << slots << std::endl;
+    const auto plan = plan_prefix({1,2048,records,slots,Nvfp4Record::packed,
         Nvfp4Record::scales+Nvfp4Record::scalars,dense_limit,DecoderState::bytes(context),
         0,64*2048,1032*mib,2048*mib+96*mib+cache_bytes,host_budget(),free_device()});
     const auto start = std::chrono::steady_clock::now();
     Weights weights(root);
     ASSERT_GE(host_budget(), bank + cache_bytes + 96*mib);
     NgramReader reader;
-    reader.configure(weights.parts, NgramMode::Hybrid, cache_bytes);
+    reader.configure(weights.parts, mode, cache_bytes);
+    ASSERT_GE(host_budget(), bank + 96*mib);
     ExclusiveExperts experts({records,256,Nvfp4Record::raw,bank,
         [&](size_t i, std::span<uint8_t> dst) { weights.preload(i,dst); }},plan.slots);
     DecoderSession session(context);
@@ -134,8 +142,55 @@ TEST(Q4Stage, Decoder) {
     auto run = [&](std::span<const uint32_t> chunk, const Trace& trace) {
         return session.run(chunk,reader,weights.hash,weights.scale,experts,lookup,trace);
     };
+    if (env_or("BLACKWELL_Q4_BASELINE", "") == "1") {
+        // Keep trace I/O and numerical comparisons out of the measured ranges.
+        // Match every timed row against the existing verified capture afterward.
+        using Clock = std::chrono::steady_clock;
+        const Trace ranges = [](int layer, const char* op, const void*, size_t) {
+            const std::string_view name(op);
+            if (name == "input") {
+                nvtxRangePushA(("q4-L" + std::to_string(layer)).c_str());
+                if (layer == 1) nvtxRangePushA("q4-ple");
+            } else if (name == "scores") nvtxRangePushA("q4-ffn");
+            else if (name == "output" || name == "routed" || name == "ple") {
+                nvtxRangePop();
+                if (layer == 39 && name == "output") nvtxRangePushA("q4-head");
+            } else if (name == "logits") nvtxRangePop();
+        };
+        for (int repeat = 0; repeat < 4; ++repeat) {
+            session.reset();
+            for (size_t t = 0; t < ids.size(); ++t) {
+                const auto before = experts.stats();
+                const auto io = reader.stats();
+                const auto label = t == 0 ? "q4-prefill" : t == 3 ? "q4-decode" : "q4-context";
+                nvtxRangePushA(label);
+                const auto begin = Clock::now();
+                const float* result = run(tokens.subspan(t,1), ranges);
+                const double ms = std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+                nvtxRangePop();
+                const auto after = experts.stats();
+                const auto reads = reader.stats();
+                PROCESS_MEMORY_COUNTERS memory{};
+                ASSERT_TRUE(K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)));
+                std::cout << label << " repeat=" << repeat << " t=" << t << " ms=" << ms
+                          << " hits=" << after.hits-before.hits << " misses=" << after.misses-before.misses
+                          << " evictions=" << after.evictions-before.evictions
+                          << " ple_bytes=" << reads.source_bytes-io.source_bytes
+                          << " ple_hits=" << reads.hits-io.hits << " free_device=" << free_device()
+                          << " peak_ws=" << memory.PeakWorkingSetSize << std::endl;
+                std::vector<float> logits(248320), expected(248320);
+                const auto path = directory / (std::to_string(t)+"_40_logits.bin");
+                ASSERT_TRUE(std::ifstream(path,std::ios::binary).read(
+                    reinterpret_cast<char*>(expected.data()),expected.size()*sizeof(float)));
+                CUDA_CHECK_THROW(cudaMemcpy(logits.data(),result,logits.size()*sizeof(float),cudaMemcpyDeviceToHost));
+                ASSERT_EQ(0, std::memcmp(logits.data(),expected.data(),logits.size()*sizeof(float)));
+            }
+        }
+        return;
+    }
     int pos = 0;
-    bool replay = false;
+    // A replay-only pass requires all files from a previous successful run.
+    bool replay = env_or("BLACKWELL_Q4_REPLAY_ONLY","") == "1";
     const Trace capture = [&](int layer, const char* name, const void* ptr, size_t bytes) {
         const auto path = directory / (std::to_string(pos)+"_"+std::to_string(layer)+"_"+name+".bin");
         std::vector<char> data(bytes);
