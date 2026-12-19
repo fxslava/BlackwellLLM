@@ -229,7 +229,13 @@ TEST(Q4Stage, Decoder) {
                        : std::make_unique<ExclusiveExperts>(source,slots);
     auto& experts = *owner;
     ASSERT_EQ(experts.device_bytes(),slots*Nvfp4Record::stride);
-    DecoderSession session(context, native ? Arithmetic::bf16 : numpy ? Arithmetic::numpy : Arithmetic::ordered);
+    const auto kv_name=env_or("QSA_KV","legacy");
+    ASSERT_TRUE(kv_name=="legacy" || (generation && native &&
+        (kv_name=="gpu" || kv_name=="ram" || kv_name=="gpu_int8" || kv_name=="ram_int8")));
+    const auto kv_mode=kv_name=="gpu" ? KvMode::gpu : kv_name=="ram" ? KvMode::ram :
+        kv_name=="gpu_int8" ? KvMode::gpu_int8 : kv_name=="ram_int8" ? KvMode::ram_int8 : KvMode::legacy;
+    DecoderSession session(context, native ? Arithmetic::bf16 : numpy ? Arithmetic::numpy : Arithmetic::ordered,
+                           kv_mode);
     const WeightLookup lookup = [&](const std::string& key) {
         const auto& w = weights.dense.at(key);
         return MixView<const Bf16>{w.get(),w.count()};

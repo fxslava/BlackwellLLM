@@ -189,11 +189,18 @@ def ple_reference(file, origin, header, ids, x, math=None):
                y=y, next_history=padded[-9:])
 
 
-def rotate(x, positions):
+def bf16(x):
+    return x.astype(ml.bfloat16).astype("f")
+
+
+def rotate(x, positions, *, native=False):
     freq = 1 / np.float_power(1e7, np.arange(32) / 32).astype("f")
     angles = positions.astype("f")[:, None, None] * freq
     a, b = x[..., :32], x[..., 32:64]
     c, s = np.cos(angles), np.sin(angles)
+    if native:
+        c, s = bf16(c), bf16(s)
+        return np.concatenate([bf16(bf16(a*c) - bf16(b*s)), bf16(bf16(b*c) + bf16(a*s)), x[..., 64:]], axis=-1)
     return np.concatenate([a*c - b*s, b*c + a*s, x[..., 64:]], axis=-1)
 
 
@@ -227,7 +234,7 @@ def indexer(file, origin, header, rng):
     # Compare cached ragged chunks (tail carried over) against fresh prefixes.
     cached, tail = raw[:0], raw[:0]
     start = 0
-    probes = [3, 4, 5, *range(2047, 2056)]
+    probes = [1, 3, 4, 5, *range(2047, 2056)]
     expected = []
     for end in probes:
         window = np.concatenate((tail, raw[start:end]))
@@ -242,6 +249,16 @@ def indexer(file, origin, header, rng):
         start = end
     print(prefix, "T=2055 H=2048 FP32 ragged vs fresh exact keys, tails, selections at lengths", probes)
 
+
+    # Independent native indexer oracle at the projected-row boundary.
+    # Mean in FP32, round before normalization, then round the weighted norm,
+    # phases, both rotary products and the sum. Group scores stay FP32.
+    projected_b = bf16(projected)
+    query_b = rotate(bf16(norm(projected_b[:, :4], qw)), np.arange(len(x)), native=True)
+    raw_b = projected_b[:4*len(cached), 4].reshape(-1, 4, 128)
+    pooled_b = bf16(raw_b.mean(axis=1))
+    keys_b = rotate(bf16(norm(pooled_b, kw))[:, None], np.arange(0, 4*len(cached), 4), native=True)[:, 0]
+    expected_b = np.stack([select_groups(query_b, keys_b[:end//4], end) for end in probes])
 
     # Qwen4MoeTextAttention before the output gate. Compute only probe
     # queries against all physical KV rows, selecting the CPU causal mask.
@@ -263,12 +280,15 @@ def indexer(file, origin, header, rng):
             probs = np.exp(logits - logits.max())
             attended[t, h] = (probs / probs.sum()) @ va[rows, h//8]
     scores = np.maximum(q[positions] @ cached.T, 0).sum(axis=1) / np.float32(np.sqrt(128))
-    scores[np.arange(len(cached)) >= (positions[:, None] + 1)//4] = 0
+    scores_b = np.maximum(query_b[positions] @ keys_b.T, 0).sum(axis=1) / np.float32(np.sqrt(128))
+    hidden = np.arange(len(cached)) >= (positions[:, None] + 1)//4
+    scores[hidden] = 0
+    scores_b[hidden] = 0
     offsets = {n: origin + header[prefix + n + ".weight"]["data_offsets"][0]
                for n in ("q_layernorm", "k_layernorm")}
     yield dict(weights=file.name, offsets=offsets, projected=projected, queries=q, keys=cached,
                probes=probes, expected=np.stack(expected), scores=scores, qa=qa, ka=ka, va=va,
-               attended=attended)
+               attended=attended, projected_b=projected_b, expected_b=expected_b, scores_b=scores_b)
 
 
 def revision(root):
@@ -276,7 +296,7 @@ def revision(root):
                                    cwd=root, text=True).strip()
 
 
-MODES = {"Hyper": hyper, "Activation": activation, "Ngram": ngram, "Indexer": indexer}
+MODES = {"Hyper": hyper, "Activation": activation, "Ngram": ngram, "Indexer": indexer, "IndexerPerf": indexer}
 
 
 def main():
@@ -284,7 +304,7 @@ def main():
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument("--exe", type=Path, help="Omit only for CPU reference inspection")
     args = parser.parse_args()
-    print("engine", revision(GOLDEN.parent / "BlackwellLLM-MoE"), "golden", revision(GOLDEN),
+    print("engine", revision(GOLDEN.parent / "BlackwellLLM-QSA"), "golden", revision(GOLDEN),
           "model", REV, "seed", SEED, "mode", args.mode, "CPU FP32", "GPU parity" if args.exe else "oracle only",
           "exact codes/IDs/decoded values, selection sets and GPU stable order, relative L2 <1e-5, max <2e-5*peak+1e-6", flush=True)
     _, path, origin, header = checkpoint("Layer0", False)

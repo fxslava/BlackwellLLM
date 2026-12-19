@@ -427,6 +427,8 @@ INSTANTIATE_TEST_SUITE_P(Export, Q4RealWeights, ::testing::Values(0, 1, 2),
 #include "kernels/q4_mix.cuh"
 #include "kernels/q4_ple.cuh"
 #include "kernels/q4_indexer.cuh"
+#include "kernels/q4_paged_attention.cuh"
+#include "kernels/kv_int8.cuh"
 #include "kernels/moe_experts.cuh"
 
 namespace {
@@ -1081,20 +1083,24 @@ TEST(Q4Stage, Ngram) {
 }
 
 
-TEST(Q4Stage, Indexer) {
+#include "q4_paged_stage.h"
+
+void indexer_case(bool performance, bool native) {
+    SCOPED_TRACE(native ? "BF16 indexer" : "FP32 indexer");
+
     const auto plan = env_or("BLACKWELL_Q4_STAGE", "");
     if (plan.empty()) GTEST_SKIP() << "Use q4_semantics.py";
     const Probe data = Probe::parse(std::ifstream(plan));
     constexpr int C=2055, G=C/4;
     const auto probes = data.at("probes").get<std::vector<int>>();
-    ASSERT_EQ(probes.size(), 12u);
+    ASSERT_EQ(probes.size(), 13u);
     ASSERT_EQ(probes.back(), C);
-    const auto expected = engine_test::load_golden_i32(data.at("expected").get<std::string>());
+    const auto expected = engine_test::load_golden_i32(data.at(native ? "expected_b" : "expected").get<std::string>());
     ASSERT_EQ(expected.size(), probes.size()*2051);
     auto load = [&](const char* name, size_t count) {
         return engine_test::load_golden_bin(data.at(name).get<std::string>(), count);
     };
-    const auto host = load("projected", C*640);
+    const auto host = load(native ? "projected_b" : "projected", C*640);
     CudaVector<float> projected(C*640), queries(C*512), keys(G*128), tail(3*128), scores(C*G);
     CudaVector<int> ids(C*2051);
     CudaVector<Bf16> qnorm(128), knorm(128);
@@ -1105,7 +1111,31 @@ TEST(Q4Stage, Indexer) {
     qa.upload(load("qa", qa.num_elements));
     ka.upload(load("ka", ka.num_elements));
     va.upload(load("va", va.num_elements));
-    const auto cpu_scores = load("scores", probes.size()*G);
+    PagedProbe pages(load("ka", C*512), load("va", C*512));
+    const auto cpu_scores = load(native ? "scores_b" : "scores", probes.size()*G);
+    auto append = [&](int start, int end) {
+        const size_t n = end-start;
+        return Indexer{start,int(n),C,{projected.d_ptr+start*640,n*640},{qnorm,128},{knorm,128},
+            {queries.d_ptr+start*512,n*512},{keys,G*128},{tail,3*128},
+            {scores.d_ptr+start*G,n*G},{ids.d_ptr+start*2051,n*2051}};
+    };
+    std::vector<int> fresh_ids;
+    std::vector<float> fresh_queries, fresh_keys, fresh_tail, fresh_scores;
+    if (native) {
+        // Fresh full prefill gives a causal reference for every row of ragged replay.
+        ASSERT_EQ(launch_indexer(append(0,C),nullptr,true),cudaSuccess);
+        ids.download(fresh_ids);
+        queries.download(fresh_queries);
+        keys.download(fresh_keys);
+        tail.download(fresh_tail);
+        scores.download(fresh_scores);
+        // Poison the control buffers so omissions cannot reuse the reference.
+        ASSERT_EQ(cudaMemset(ids.d_ptr,0xff,C*2051*sizeof(int)),cudaSuccess);
+        ASSERT_EQ(cudaMemset(queries.d_ptr,0xff,C*512*sizeof(float)),cudaSuccess);
+        ASSERT_EQ(cudaMemset(keys.d_ptr,0xff,G*128*sizeof(float)),cudaSuccess);
+        ASSERT_EQ(cudaMemset(tail.d_ptr,0xff,3*128*sizeof(float)),cudaSuccess);
+        ASSERT_EQ(cudaMemset(scores.d_ptr,0xff,C*G*sizeof(float)),cudaSuccess);
+    }
     int matched = 0, compared = 0;
     std::vector<float> visible;
     int start = 0;
@@ -1114,15 +1144,20 @@ TEST(Q4Stage, Indexer) {
         SCOPED_TRACE(end);
         ASSERT_GT(end, start);
         ASSERT_LE(end, C);
-        const size_t n = end-start;
-        const Indexer op{start,int(n),C,{projected.d_ptr+start*640,n*640},{qnorm,128},{knorm,128},
-            {queries.d_ptr+start*512,n*512},{keys,G*128},{tail,3*128},
-            {scores.d_ptr+start*G,n*G},{ids.d_ptr+start*2051,n*2051}};
-        ASSERT_EQ(launch_indexer(op, nullptr), cudaSuccess);
+        const auto op = append(start,end);
+        ASSERT_EQ(launch_indexer(op, nullptr, native), cudaSuccess);
         const int pos = end-1;
         const SelectedAttention attn{pos,1,C,{qa.d_ptr+i*4096,4096},{ka,C*512},{va,C*512},
             {ids.d_ptr+pos*2051,2051},{output.d_ptr+i*4096,4096}};
-        ASSERT_EQ(launch_selected_attention(attn, nullptr), cudaSuccess);
+        if (performance) {
+            if (end == C) pages.benchmark(attn, op);
+            start = end;
+            continue;
+        }
+        ASSERT_NO_FATAL_FAILURE(pages.verify(attn));
+        if (!native) {
+            ASSERT_EQ(launch_selected_attention(attn, nullptr), cudaSuccess);
+        }
         std::vector<float> raw;
         tail.download(raw);
         for (int j = 0; j < end%4; ++j)
@@ -1170,13 +1205,34 @@ TEST(Q4Stage, Indexer) {
         ASSERT_TRUE(std::equal(reference.begin(), reference.end(), selected.begin()));
         start = end;
     }
+    if (performance) return;
     std::cout << "CPU/GPU group ranks equal=" << matched << "/" << compared << "\n";
     std::cout << "Exact selection sets, stable ordering and raw tails at " << probes.size() << " probes\n";
+    if (native) {
+        auto check_replay = [](const auto& device, const auto& fresh) {
+            auto replay = fresh;
+            device.download(replay);
+            ASSERT_EQ(replay.size(),fresh.size());
+            ASSERT_EQ(std::memcmp(replay.data(),fresh.data(),fresh.size()*sizeof(fresh[0])),0);
+        };
+        check_replay(ids,fresh_ids);
+        check_replay(queries,fresh_queries);
+        check_replay(keys,fresh_keys);
+        check_replay(tail,fresh_tail);
+        check_replay(scores,fresh_scores);
+        check_stage(visible,data,"scores_b");
+        return;
+    }
     check_device(queries, data, "queries");
     check_device(keys, data, "keys");
     check_stage(visible, data, "scores");
     check_device(output, data, "attended");
 }
+TEST(Q4Stage, Indexer) {
+    ASSERT_NO_FATAL_FAILURE(indexer_case(false,false));
+    indexer_case(false,true);
+}
+TEST(Q4Stage, IndexerPerf) { indexer_case(true,false); }
 
 } // namespace
 #endif

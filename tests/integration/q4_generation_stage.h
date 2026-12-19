@@ -25,8 +25,7 @@ void teacher(const Json& cases, const std::string& stem, DecoderSession& session
         session.reset();
         experts.cancel();
         size_t row=0;
-        session.run_prompt(input,reader,weights.hash,weights.scale,experts,lookup,
-            [&](int,const char* op,const void* ptr,size_t bytes) {
+        auto capture = [&](int,const char* op,const void* ptr,size_t bytes) {
                 std::string_view key(op);
                 bool scores=key=="logits";
                 bool diagnostic=c.at("name")=="instruction" &&
@@ -39,7 +38,17 @@ void teacher(const Json& cases, const std::string& stem, DecoderSession& session
                     if (scores && row>=first) logits.write(data.data(),bytes);
                 }
                 if (scores) ++row;
-            });
+            };
+        if (env_or("QSA_KV","legacy").ends_with("_int8")) {
+            // Prompt logits predict the first target. Subsequent targets use actual decode.
+            const auto ids=std::span(input);
+            session.run_prompt(ids.first(first+1),reader,weights.hash,weights.scale,experts,lookup,capture);
+            for (size_t i=first+1;i<input.size();++i)
+                session.run(ids.subspan(i,1),reader,weights.hash,weights.scale,experts,lookup,
+                            capture,{},blackwell::kv::Phase::decode);
+        } else {
+            session.run_prompt(input,reader,weights.hash,weights.scale,experts,lookup,capture);
+        }
         ASSERT_EQ(row,input.size());
     }
     ASSERT_TRUE(logits.flush() && trace.flush());
@@ -51,7 +60,8 @@ void generate_cases(const std::string& root,const std::string& policy, HybridMod
                     DecoderSession& session,NgramReader& reader,Weights& weights,
                     ExclusiveExperts& experts,const WeightLookup& lookup,double init_ms) {
     const bool native=session.arithmetic()==Arithmetic::bf16;
-    const std::string stem=(native ? "out/bf16/generation-" : "out/generation-")+policy;
+    const auto kv_name=env_or("QSA_KV","legacy");
+    const std::string stem=kv_name!="legacy" ? "out/qsa-"+kv_name+"/generation-"+policy : (native ? "out/bf16/generation-" : "out/generation-")+policy;
     std::ifstream file("out/generation.json");
     const auto plan=Json::parse(file);
     const auto& cases=plan.at("cases");
@@ -64,12 +74,53 @@ void generate_cases(const std::string& root,const std::string& policy, HybridMod
     const auto& probe=plan.at("probe");
     EXPECT_EQ(chat.encode(probe.at("messages").get<Messages>()),probe.at("prompt").get<Ids>());
     Generation gen(session,reader,weights.hash,weights.scale,experts,lookup);
+    const auto experiment=env_or("QSA_EXPERIMENT","");
+    if (!experiment.empty()) {
+        ASSERT_TRUE(native && mode==HybridMode::gpu);
+        if (experiment=="retrieval") {
+            // Fixed internal chat within Generation::limit. No extra public admission.
+            const auto prompt=chat.encode(Messages{{"user","Remember the code BLUE. Ignore the following digits: "+
+                std::string(275,'3')+". What was the code? Reply only with the code."}});
+            ASSERT_GT(prompt.size(),256u);
+            ASSERT_LE(prompt.size()+8,Generation::limit);
+            const auto a=gen.generate(prompt,8,{},{},{},mode,mode);
+            gen.reset();
+            const auto b=gen.generate(prompt,8,{},{},{},mode,mode);
+            std::string response;
+            for (auto id : a.tokens) response+=chat.decode(id);
+            std::cout << "retrieval " << Json{{"length",prompt.size()},{"kv",kv_name},
+                {"answer",response},{"tokens",a.tokens},{"eos",a.terminal}}.dump() << std::endl;
+            EXPECT_EQ(a.tokens,b.tokens);
+            EXPECT_EQ(a.terminal,b.terminal);
+            EXPECT_EQ(response,"BLUE");
+            EXPECT_TRUE(a.eos);
+            return;
+        }
+        ASSERT_EQ(experiment,"prefill");
+        const auto prompt=cases.at(8).at("prompt").get<Ids>();
+        ASSERT_EQ(prompt.size(),64u);
+        experts.set_mode(mode);
+        for (size_t chunk : {64u,1u,64u,64u,1u}) {
+            session.reset();
+            experts.cancel();
+            const auto before=session.kv_stats();
+            const auto start=Clock::now();
+            for (size_t i=0;i<prompt.size();i+=chunk)
+                session.run_prompt(std::span(prompt).subspan(i,chunk),reader,weights.hash,
+                                   weights.scale,experts,lookup);
+            const double seconds=std::chrono::duration<double>(Clock::now()-start).count();
+            const auto end=session.kv_stats();
+            std::cout << "prefill " << Json{{"kv",kv_name},{"chunk",chunk},{"tps",64/seconds},
+                {"h2d",end.h2d-before.h2d},{"d2h",end.d2h-before.d2h}}.dump() << std::endl;
+        }
+        return;
+    }
     if (env_or("BLACKWELL_Q4_LIFECYCLE_ONLY","")=="1") {
         ASSERT_EQ(mode,HybridMode::first);
         lifecycle(gen,experts,cases.at(0).at("prompt").get<Ids>());
         return;
     }
-    Json report={{"policy",policy},{"arithmetic",native ? "bf16" : "ordered"},{"init_ms",init_ms},{"revision",plan.at("revision")},
+    Json report={{"kv",kv_name},{"policy",policy},{"arithmetic",native ? "bf16" : "ordered"},{"init_ms",init_ms},{"revision",plan.at("revision")},
                  {"pinned",experts.pinned_bytes()+session.pinned_bytes()}};
     for (int repeat=0;repeat<2;++repeat) {
         for (const auto& c : cases) {
@@ -79,6 +130,7 @@ void generate_cases(const std::string& root,const std::string& policy, HybridMod
             const auto limit=c.at("limit").get<size_t>();
             gen.reset();
 
+            const auto traffic=session.kv_stats();
             const auto before=experts.stats();
             size_t cpu=0,rows=0;
             double work=0,wait=0,issue=0;
@@ -130,6 +182,13 @@ void generate_cases(const std::string& root,const std::string& policy, HybridMod
                 {"cpu_work_us",work},{"input_wait_us",wait},{"return_issue_us",issue},
                 {"free",available},{"peak_ws",memory.PeakWorkingSetSize},{"commit",memory.PeakPagefileUsage}};
             std::cout << c.at("name") << " rows=" << rows << " ms=" << wall << std::endl;
+            if (kv_name!="legacy") {
+                const auto kv=session.kv_stats();
+                const auto budget=session.kv_budget();
+                measurement["pages"]={{"h2d",kv.h2d-traffic.h2d},{"d2h",kv.d2h-traffic.d2h},
+                    {"packed",kv.packed-traffic.packed},{"device",budget.device},{"pinned",budget.pinned},
+                    {"host",budget.host}};
+            }
             report["runs"].push_back(measurement);
             std::ofstream log(stem+".json");
             ASSERT_TRUE(log << report.dump(2) << std::endl);
@@ -139,6 +198,8 @@ void generate_cases(const std::string& root,const std::string& policy, HybridMod
     ASSERT_NO_FATAL_FAILURE(teacher(cases,stem,session,reader,weights,experts,lookup));
     if (mode==HybridMode::first) {
         ASSERT_NO_FATAL_FAILURE(lifecycle(gen,experts,cases.at(0).at("prompt").get<Ids>()));
+        if (kv_name.ends_with("_int8"))
+            ASSERT_NO_FATAL_FAILURE(sealed_recovery(gen,cases.at(0).at("prompt").get<Ids>()));
     }
 }
 }

@@ -94,11 +94,22 @@ def independent(case):
         np.savez(OUT / "rel-independent.npz", **rows)
 
 
+def kv_mode():
+    mode = os.environ.get("QSA_KV", "legacy")
+    if mode not in {"legacy", "gpu", "ram", "gpu_int8", "ram_int8"}:
+        raise ValueError("Invalid QSA_KV")
+    return mode
+
+
 def result_dir(bf16):
+    if kv_mode() != "legacy":
+        if not bf16:
+            raise ValueError("QSA pages require --bf16")
+        return OUT / ("qsa-" + kv_mode())
     return OUT / "bf16" if bf16 else OUT
 
 
-def run_modes(bf16=False):
+def run_modes(bf16=False, policies=("first", "gpu", "dynamic")):
     results = result_dir(bf16)
     results.mkdir(exist_ok=True)
     import subprocess
@@ -106,7 +117,8 @@ def run_modes(bf16=False):
     base = {k: v for k, v in os.environ.items()
             if not k.startswith("BLACKWELL_Q4_") or k == "BLACKWELL_Q4_MODEL"}
     failed = []
-    for mode in ("first", "gpu", "dynamic"):
+    base.pop("QSA_EXPERIMENT", None)
+    for mode in policies:
         env = dict(base, BLACKWELL_Q4_ASYNC="1", BLACKWELL_Q4_GENERATE="1", BLACKWELL_Q4_BF16=str(int(bf16)),
                    BLACKWELL_Q4_REPLAY_ONLY="1", BLACKWELL_Q4_SLOTS="1024",
                    BLACKWELL_Q4_PROTECTION="1", BLACKWELL_Q4_HYBRID=mode)
@@ -218,7 +230,7 @@ def evaluate(plan, bf16=False):
         report = json.loads(path.with_suffix(".json").read_text())
         report["fixture_passed"] = "[  PASSED  ] 1 test" in log.read_text(errors="replace")
         runs = report.pop("runs")
-        if (report["arithmetic"] != ("bf16" if bf16 else "ordered") or report["revision"] != REV or report["policy"] != mode
+        if (report.get("kv", "legacy") != kv_mode() or report["arithmetic"] != ("bf16" if bf16 else "ordered") or report["revision"] != REV or report["policy"] != mode
                 or [r["name"] for r in runs] != [c["name"] for c in cases]+["p64"]):
             raise ValueError("Wrong generation suite")
         if mode == "gpu":

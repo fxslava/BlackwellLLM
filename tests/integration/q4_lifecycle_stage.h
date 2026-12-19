@@ -120,3 +120,42 @@ void lifecycle(Generation& gen, ExclusiveExperts& experts, const Ids& prompt) {
     EXPECT_EQ(gen.generate(prefix,1).tokens,start.tokens);
     gen.reset();
 }
+
+// An INT8 replay must restore the actual decode trajectory, including its
+// phase boundaries. An all-prompt replay would read different values.
+void sealed_recovery(Generation& gen, const Ids& prompt) {
+    ASSERT_GE(prompt.size(),16u);
+    const auto suffix=std::span(prompt).last(2);
+    gen.reset();
+    const auto first=gen.generate(prompt,1);
+    const size_t committed=gen.position();
+    ASSERT_EQ(committed,prompt.size()+1);
+    bool injected=false;
+    const Trace fail=[&](int,const char* op,const void*,size_t) {
+        if (std::string_view(op)=="logits") {
+            injected=true;
+            throw std::bad_alloc();
+        }
+    };
+    EXPECT_THROW(gen.generate(suffix,1,{},{},fail),std::bad_alloc);
+    ASSERT_TRUE(injected);
+    ASSERT_EQ(gen.position(),committed);
+    auto resume=[&](std::vector<float>& logits) {
+        return gen.generate(suffix,1,{},{},[&](int,const char* op,const void* ptr,size_t bytes) {
+            if (std::string_view(op)!="logits") return;
+            size_t offset=logits.size();
+            logits.resize(offset+bytes/sizeof(float));
+            CUDA_CHECK_THROW(cudaMemcpy(logits.data()+offset,ptr,bytes,cudaMemcpyDeviceToHost));
+        });
+    };
+    std::vector<float> retry,clean;
+    const auto a=resume(retry);
+    gen.reset();
+    ASSERT_EQ(gen.generate(prompt,1).tokens,first.tokens);
+    const auto b=resume(clean);
+    ASSERT_EQ(retry.size(),3*Generation::vocab);
+    ASSERT_EQ(retry,clean);
+    ASSERT_EQ(a.tokens,b.tokens);
+    ASSERT_EQ(a.terminal,b.terminal);
+    gen.reset();
+}

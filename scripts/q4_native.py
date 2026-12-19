@@ -17,7 +17,7 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import (
 
 from check_q4_stage import complete, quantize, read_expert
 from q4_layout import REV, require
-from q4_generation import MODES, OUT, TASKS, read_trace, result_dir, row_error, scores
+from q4_generation import kv_mode, MODES, OUT, TASKS, read_trace, result_dir, row_error, scores
 
 CAPTURE = OUT / "q4-native.npz"
 TEXT = "model.language_model."
@@ -257,7 +257,7 @@ def compare(cases, bf16=False):
         require(all(path.with_suffix(s).stat().st_mtime_ns >= cutoff for s in (".trace", ".f32", ".json")),
                 "Stale engine capture")
         run = json.loads(path.with_suffix(".json").read_text())
-        require(run["arithmetic"] == ("bf16" if bf16 else "ordered") and
+        require(run.get("kv", "legacy") == kv_mode() and run["arithmetic"] == ("bf16" if bf16 else "ordered") and
                 run["revision"] == REV and run["policy"] == mode and
                 [r["name"] for r in run["runs"]] == expected, "Wrong engine run")
         log = results / f"rel-sig-{mode}.log"

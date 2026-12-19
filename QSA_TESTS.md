@@ -117,3 +117,207 @@ matched, quality 5/7 and NumPy router failed at t0/L0. Native failed 21/21 rows
 with the same top-1, top-eight, KL, max and NLL as above. Captures archived
 under ignored out/pre-bf16. Engine control passed 101/101 with
 `validation_tests.exe --gtest_filter=Attention*.*:FullAttentionChunkValidation.*:GatedDeltaChunkValidation.*:KvEvictValidation.*:TurboQuantKv.*:Q4*.*`.
+
+## Wave 3 execution and coverage audit
+
+### Verification registration
+
+Use the PowerShell environment in the reproduction section. Build the isolated
+Release targets before running. The linked Golden source is opt-in. The new
+Engine cases in tests/validation/test_q4_pages.cpp require BLACKWELL_Q4_DRAFTS
+and use no model files. Keep the existing Q4CudaIndexer, offload and decoder
+controls. Run the separate GQA checks in Engine docs/testing/qsa-gqa.md.
+Only run one GPU workload at a time.
+
+~~~powershell
+cmake --build "$engine\out\qsa" --config Release --target validation_tests golden_tests --parallel 4
+if ($LASTEXITCODE) { throw 'Release build failed' }
+$v = "$engine\out\qsa\tests\Release\validation_tests.exe"
+& $v '--gtest_filter=Q4CpuPages.*:Q4CudaPages.*'
+if ($LASTEXITCODE) { throw 'Page verification failed' }
+& $v '--gtest_filter=Attention*.*:FullAttentionChunkValidation.*:GatedDeltaChunkValidation.*:KvEvictValidation.*:TurboQuantKv.*:Q4*.*'
+if ($LASTEXITCODE) { throw 'Combined controls failed' }
+python -u scripts/q4_semantics.py --mode Indexer --exe $env:Q4_EXE
+if ($LASTEXITCODE) { throw 'Trained sparse verification failed' }
+~~~
+
+The combined filter covers the 101 baseline controls and eight page cases.
+The decoder case exercises all four page modes over all ten full layers, with a
+15-row prompt, cancellation at the page crossing, one-row retry, decode, resumed
+prompt and uninterrupted replay. It uses synthetic vectors, one selected ID and
+sentinel elements of mutable state. Trained recurrence is covered separately by
+the full-model fixture.
+
+Engine replay_pages retains seeded random bitwise comparisons and adds an
+independent FP64 oracle for the gated output in the same two tests. The
+four-token fixture reverses physical pages, excludes position 1, counts
+position 0 once despite a duplicate and admits position 3 only when causal.
+Both heads receive distinct nonuniform scores. The host independently
+reconstructs INT8 inputs at scale 1, computes one softmax over positions
+0 and 2 plus visible 3, and rounds the dot, probabilities, accumulator,
+sigmoid and output product at the native BF16 boundaries. Each 256-element
+head row must satisfy both frozen error limits. The controlled values avoid
+halfway cases and isolate the gate from reduction-order effects. This
+covers two-row BF16 prefill, BF16 decode, either page compressed and both
+pages compressed. Rebuild and rerun the eight-test filter after this
+extension. Earlier results from the same test names cannot attest the oracle.
+
+Golden Q4Stage.Indexer uses seed 417 and trained layer 3 weights on deterministic
+synthetic hidden rows. Both FP32 and native BF16 indexer paths probe lengths
+1, 3, 4, 5 and 2047 through 2055 inclusive. The native oracle starts at the
+BF16-rounded projection boundary. Require exact selected sets, stable device
+order, raw tails and bytewise fresh-vs-ragged native replay. Manually check
+both rank counters for 4609/4609 and both score maxima against 2e-6. The
+inherited stage comparator uses aggregate error and allows overlapping score
+intervals. A successful exit alone cannot demonstrate these stricter criteria.
+
+PagedProbe uses a constant gate and an existing native kernel as the bitwise
+control. At length 2055 the mixed oracle independently quantizes 2048 sealed
+rows and retains seven BF16 rows. The separate NumPy trained attention oracle
+uses FP32 pre-gate math. The independent gated FP64 check is synthetic.
+The sparse sequence covers the first excluded group plus three tail tokens.
+It cannot establish behavior over many evictions or full-model long-context recall.
+
+### Independent performance selection
+
+~~~powershell
+python -u scripts/q4_semantics.py --mode IndexerPerf --exe $env:Q4_EXE
+if ($LASTEXITCODE) { throw 'Sparse timing failed' }
+~~~
+
+IndexerPerf selects its own Q4Stage case with ten warmups, 100 launches for batch and host timing, then 100 individually event-timed launches for nearest-rank p50 and p95. The indexer timing uses the FP32 input path. It times the final one-row operation at
+length 2055 and a separate 16-row pack. Inspect the active kernel phase, timing
+loop and sample statistics in tests/integration/q4_paged_stage.h for the measured
+revision. CUDA occupancy predictions describe resident blocks, not sampled active
+warps. Stream averages alone do not provide latency percentiles, transfer overlap,
+or peak memory. Sparse performance results require passing verification on the
+same source. Measure RAM migration and end-to-end effects separately.
+
+### Full-model quality and parity by representation
+
+Use fresh independent captures and the same plan as the control. Regenerate
+the native capture if its adapter changed. Repeat this block for each selected
+QSA_KV value from gpu, ram, gpu_int8 and ram_int8. The KV mode is orthogonal to
+the three expert placement policies. Each invocation replaces files only for
+its selected mode. A partial set of policies cannot pass the full evaluator.
+
+~~~powershell
+$env:QSA_KV = 'gpu'
+python -u scripts/q4_generation.py run --bf16
+if ($LASTEXITCODE) { throw 'Incomplete paged captures' }
+python scripts/q4_generation.py evaluate --bf16
+$qualityAndReplay = $LASTEXITCODE
+python scripts/q4_native.py compare --bf16
+$native = $LASTEXITCODE
+python scripts/q4_qsa.py compare
+$matched = $LASTEXITCODE
+$dir = "out/qsa-$env:QSA_KV"
+Get-FileHash "$dir/generation-*.trace","$dir/generation-*.f32"
+Remove-Item Env:QSA_KV
+if ($qualityAndReplay -or $native -or $matched) { throw "Replay/quality $qualityAndReplay, native $native, matched $matched" }
+~~~
+
+The matched comparator requires the archived pre-change files under out/pre-bf16.
+For a fresh reproduction archive the unmodified BF16 run there before changing
+the executable. Preserve existing archives. Compare captures from the same
+verified manifest and model revision. The script checks mode, revision, policy,
+fixture pass markers, case names, lengths and repeats. It does not authenticate
+the binary or tokenized manifest. Keep the executable revision and manifest
+hash with each run. Inspect generation-summary.json, native-summary.json and
+matched.json under the selected directory. The matched gate requires unchanged
+BF16 tokens, EOS, trace and all teacher logits. INT8 reports changed runs,
+greedy sequences, NLL, target hits, ranking, maximum delta and KL(control ∥ test).
+A zero exit for INT8 only indicates that the comparison completed.
+
+For either INT8 mode the CPU-first policy in the normal generation capture
+runs sealed_recovery after lifecycle. This case commits a prompt spanning a
+sealed page and one decode, injects a failure at logits during continuation,
+checks the committed cursor, retries two prompt tokens plus one decode, and
+compares three complete logit rows, emitted tokens and terminal ID with a
+fresh replay of the same phases. The lifecycle-only shortcut skips this case.
+Require the corresponding first-policy fixture to pass on the revised source.
+
+### Independent full-model experiments
+
+Run each command independently with the prepared manifest, model and executable
+from the reproduction section. Select legacy, gpu, ram, gpu_int8 or ram_int8.
+The wrapper sets QSA_EXPERIMENT only inside Q4Stage.Decoder, fixes GPU expert
+placement and requires exactly one passed fixture with the expected record count.
+The standard capture removes QSA_EXPERIMENT from its child environment.
+
+~~~powershell
+$env:QSA_KV = 'ram_int8'
+python -u scripts/q4_qsa.py prefill
+$perf = $LASTEXITCODE
+python -u scripts/q4_qsa.py retrieval
+$quality = $LASTEXITCODE
+Remove-Item Env:QSA_KV
+if ($perf -or $quality) { throw "Prefill $perf, retrieval $quality" }
+~~~
+
+- Performance uses the fixed p64 input in five trials with chunk sizes 64,
+  1, 64, 64 and 1. Inspect out/prefill-MODE.log for wall-clock throughput and
+  KV H2D/D2H deltas. Preserve per-trial order to expose cold-start effects.
+  These counters describe instrumented KV traffic, excluding other model traffic.
+- Quality uses a fixed BLUE retrieval prompt with 275 distractor digits. Require
+  more than 256 prompt tokens, room for eight generated tokens within 384,
+  the exact answer, EOS and identical tokens and terminal ID after reset.
+  Inspect out/retrieval-MODE.log. This checks one location in the existing
+  short-context envelope. The multi-location sparse retrieval protocol remains open.
+- Standard seven-task generation retains a combined evaluator with separate
+  quality and replay checks. Inspect those checks independently. The selector
+  above isolates retrieval and prefill from the generation capture.
+
+### Test-owner approval by subsystem
+
+GO is scoped to the listed verification responsibility. A GO for a fixture
+does not approve unmeasured configurations, performance or public release.
+Use the run record for actual model results and confirm the exact revision.
+
+| Subsystem | Test-owner decision | Scope and remaining limits |
+| --- | --- | --- |
+| Shared storage | GO | Geometry, tier budgets, exhaustion and retry on deterministic synthetic pages |
+| Page lifecycle | GO | Lease retention, COW, concurrent reader, reset, invalid publication and rollback. Exhaustive fault injection remains open |
+| Residency and migration | GO | Device and pinned RAM round trips, observed traffic and cancellation. Overlap and saturation remain unverified |
+| GQA attention | GO | Existing Qwen3.5 and standalone paged controls only. No claim for GQA through the new storage |
+| QSA indexer | GO | Trained layer 3 projection, two arithmetic paths and 13 probes with the manual rank and score checks above |
+| QSA attention | GO for kernel replay | Native bitwise replay, synthetic gated FP64 and trained pre-gate checks. No independent gated FP64 claim on trained weights |
+| BF16 precision | GO for original storage | Exact append bytes, negative lossy-read cases and original continuation. Independent full-model parity remains blocked |
+| INT8 codec | GO | Scalar payload, saturation, ties, zeros, nonfinite, exact scale and code checks, reconstruction through attention |
+| Mixed attention | GO for decode replay | Synthetic gated FP64 comparisons across format mixtures and trained sparse replay at 2055 against independently reconstructed input |
+| Chunked prefill | GO for private transaction tests | Ragged splits, page crossing, prompt resumption and retry. Record trained evidence per mode |
+| Recurrent state | GO for rollback tests | Mutable markers, cursor and n-gram history. Full state-element equivalence remains unproved |
+| Full-model inference | NO-GO for release | Existing native and quality failures remain binding. Matched BF16 and INT8 diagnostics are separate gates |
+
+Test maintenance is approved for private iteration. The default tests remain
+weight-free, the new sparse probes reuse the existing trained fixture, and the
+expensive measurement and retrieval selectors are explicit. Performance and
+quality acceptance remain separate from this organizational approval. Keep
+generation guarded.
+
+### Additional residency, memory and profiling controls
+
+After both complete suites pass their capture checks (even with failed native
+and quality evaluations), run the GPU expert policy in the two opposite
+residencies. The supplemental selector checks each against the matching
+representation with the same placement. Retain the paired files together.
+It does not satisfy the three-policy gate.
+
+~~~powershell
+foreach ($mode in 'ram','gpu_int8') {
+    $env:QSA_KV=$mode
+    python scripts/q4_qsa.py residency
+    if ($LASTEXITCODE) { throw 'Residency check failed' }
+}
+foreach ($mode in 'legacy','gpu','ram','gpu_int8','ram_int8') {
+    $env:QSA_KV=$mode
+    python scripts/q4_qsa.py footprint
+    if ($LASTEXITCODE) { throw 'Missing footprint controls' }
+}
+Remove-Item Env:QSA_KV
+~~~
+
+Footprint reports the p256 prompt rate at the inherited last-logit callback
+and observed inter-token decode throughput. It reads legacy data from
+out/pre-bf16 and assumes the frozen plan and complete fixture logs. Keep
+the standalone prefill measurements separate. See [measured results](QSA_RESULTS.md).
