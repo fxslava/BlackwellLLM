@@ -319,3 +319,61 @@ output stem. Run python scripts/q4_cpm.py --decoder <trace.sqlite>.
 Verify four samples per mode. Correlate nested ranges by API submission,
 keep overlap separate from the additive observed critical path, and retain
 the original unprofiled measurements.
+
+## Session Q4 expert residency replay
+
+Use the existing draft Release Q4Stage.Decoder executable from this
+directory. Start with a clean set of BLACKWELL_Q4_* overrides and
+the model path and executable from the full decoder instructions above.
+Keep NumPy and timing off during routing collection. Run Integrity and
+the independent ordered four-row comparison first. The route capture
+below replaces local out/q4-routes.csv and out/q4-routes.bin. Retain the
+control pair together. The binary contains the three sequences in fixture
+order, per layer optional index IDs, ranked IDs, scores, stream output,
+then per step hidden and logits. Every comparison uses the full extent.
+
+```powershell
+$env:BLACKWELL_Q4_ROUTES = '1'
+& $exe '--gtest_filter=Q4Stage.Decoder'
+if ($LASTEXITCODE) { throw 'synchronous capture' }
+python scripts/q4_routes.py out/q4-routes.csv
+if ($LASTEXITCODE) { throw 'trace replay' }
+$env:BLACKWELL_Q4_ASYNC = '1'
+$env:BLACKWELL_Q4_REPLAY_ONLY = '1'
+$env:BLACKWELL_Q4_SLOTS = '1024'
+$env:BLACKWELL_Q4_PROTECTION = '1'
+& $exe '--gtest_filter=Q4Stage.Decoder'
+if ($LASTEXITCODE) { throw 'migrating replay' }
+python scripts/q4_routes.py out/q4-routes.csv --verify out/q4-routes-replay.csv --policy g1_frequency --slots 1024
+if ($LASTEXITCODE) { throw 'residency mismatch' }
+Remove-Item Env:BLACKWELL_Q4_ROUTES
+& $exe '--gtest_filter=Q4Stage.Decoder'
+if ($LASTEXITCODE) { throw 'four-row split and retry' }
+```
+
+A replay CSV adds victim_plus_one, zero for no eviction, otherwise
+1 + 256*layer + id of the displaced expert. The simulator checks every
+route, score, hit and victim. Keep each replay CSV before the next trial.
+Summary and per-access files are written alongside the captures. CSV
+generation is the sequence-local zero-based row. The cache's monotonic
+generation also spans earlier sequences, cancelled attempts and payload
+probes. Traffic deltas exclude probes and drain. Use depth 0 with
+persistent, 1 with g1_frequency, 2 with g2_frequency. The two
+generation-only LRU controls and future-aware optimum are simulated.
+1, 16, 320, 640 and 1024 are supported analysis capacities. Smaller
+hardware budgets must select a fitting capacity explicitly.
+
+With ROUTES unset, time the same verified four-row fixture using BASELINE
+as above. For the exported trace use
+`python scripts/q4_cpm.py --decoder --samples 4 out/q4-gen-profile.sqlite`.
+Correlate CUPTI event sync IDs and keep transfer overlap separate from
+the additive path. Unset the new env overrides before synchronous,
+portable or capture use. All dumps, traces and diagnostics stay in out.
+
+Verified migration implementation 5d51a3a / 544c0b0 on the same pinned
+export. Depth-one frequency, depth-two frequency and persistent LRU
+at 1024 slots matched all 21440 hit and victim decisions, with 7991,
+7927 and 7094 hits respectively. One-slot depth-one stress matched too.
+The full 67-step capture compares to synchronous ordered execution.
+The independently verified arithmetic gate covers four rows. Compare
+only within a policy. Never use future-aware eviction for live inference.
