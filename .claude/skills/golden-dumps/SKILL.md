@@ -143,3 +143,21 @@ GPU-only fixture. Keep timing selectors separate. Use fresh independent
 and native references. Compare same-mode captures against their own prior
 files before labeling a known failure. No performance or public approval
 follows from development admission.
+
+## Local chat evidence on develop
+
+Use the paired Golden checkout for [interactive chat](../../../docs/CHAT.md)
+verification. Keep its `CLI_RESULTS.md` synchronized with the run. Record
+the Engine and Golden revisions, build flags, model
+identity, CLI arguments and complete effective configuration. Check Q4
+without a model override and Qwen3.5 with an explicit directory. Capture a
+completed reply, continuation, mid-stream cancellation, retry, reset and
+context overflow. Compare token IDs and committed positions under the same
+template and sampling settings. Treat streamed bytes from a cancelled turn
+as provisional. Require a completed turn for runtime acceptance.
+
+Preserve three separate records. Verification covers deterministic behavior
+and rollback. Performance covers timings with the same warmup, prompt,
+output length and placement. Quality uses the existing Golden evaluators,
+including failures. Do not treat successful interaction as native parity or
+a quality pass. Keep large logs and all checkpoint artifacts out of Engine.

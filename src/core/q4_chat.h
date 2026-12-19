@@ -19,6 +19,8 @@ public:
     std::vector<uint32_t> encode(const TextTurns& messages) const {
         return encode_chat(ranks_, messages);
     }
+    // Incremental template suffix after a committed assistant turn.
+    std::vector<uint32_t> continuation(const std::string& user, bool closed) const;
     // Token bytes may end in a partial UTF-8 code point.
     std::string decode(uint32_t id) const;
 };

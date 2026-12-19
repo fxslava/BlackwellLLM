@@ -1,18 +1,23 @@
-// Interactive chat CLI -- the first true COM-side consumer of
-// blackwell_core.dll: includes ONLY the public boundary header, creates the
-// engine/tokenizer through the C factories, and speaks HRESULT. No C++
-// exception ever crosses the DLL edge; the try/catch below handles only
-// this file's own failures (check() throwing on a FAILED hr).
+// Interactive applications use the C++ session API. The existing --serve
+// protocol stays on the narrow COM boundary used by dense evaluation clients.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <initializer_list>
 #include <iostream>
-#include <sstream>
+#include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -20,142 +25,167 @@
 #include <windows.h>
 
 #include "blackwell/iblackwell_engine.h"
+#include "blackwell/inference_session.h"
 
 namespace {
 
-// ---- command line -----------------------------------------------------------
-
 struct Options {
-    // Defaults preserve the historical behaviour of a bare `blackwell_llm.exe`.
-    std::string model_dir      = "F:/AI/llama-3.1-8B-Instruct-AWQ-INT4";
-    std::string system_prompt  = "You are a helpful, smart, and concise AI assistant.";
-    uint32_t    max_context    = 16384;
-    uint32_t    num_gpu_layers = BLACKWELL_ALL_LAYERS_RESIDENT;
-    bool        serve          = false;   // --serve: batch protocol instead of chat
-    bool        paged_kv       = false;   // --kv-mode paged
-    // --prefill loop restores the per-token Forward() sweep. Kept because it is
-    // the reference the chunked path is checked against: same prompt, same greedy
-    // token, or the fast path is wrong.
-    bool        prefill_loop   = false;
+    blackwell::ChatOptions chat;
+    bool serve = false;
+    bool inspect = false;
+    bool trace_tokens = false;
+    bool prefill_loop = false;
+};
+
+struct ServeOptions {
+    std::string system_prompt;
+    uint32_t max_context;
+    bool paged_kv;
+    bool prefill_loop;
 };
 
 void print_usage(const char* exe) {
-    std::cout <<
-        "Usage: " << exe << " [--model <dir>] [options]\n"
-        "\n"
-        "  -m, --model <dir>      checkpoint directory (weights + config + tokenizer).\n"
-        "                         Also accepted as the first positional argument.\n"
-        "      --system <text>    system prompt for the conversation prelude\n"
-        "      --ctx <n>          max context length in tokens (default 16384)\n"
-        "      --gpu-layers <n>   layers kept resident in VRAM; the rest stream from\n"
-        "                         pinned host RAM. Default: all resident. A model whose\n"
-        "                         weights exceed VRAM needs this -- GLM-4-9B bf16 is\n"
-        "                         17.7 GiB, so on a 12 GB card use 17.\n"
-        "      --chat             interactive chat (the only mode; accepted for clarity)\n"
-        "  -h, --help             this message\n"
-        "\n"
-        "Any supported checkpoint runs through the same path: the directory fully\n"
-        "describes the model, so Llama-3, Qwen2.5/ChatML and GLM-4 differ only by what\n"
-        "is in it.\n";
+    std::cout << "Usage: " << exe << " [--model <dir> | <dir>] [options]\n"
+        "  -m, --model <dir>      chat default: " << blackwell::ChatOptions{}.model_dir << "\n"
+        "  --chat                 interactive text chat (default)\n"
+        "  --inspect              validate settings and print the plan without loading weights\n"
+        "  --system <text>        custom system prompt\n"
+        "  --ctx N                total context positions, including generated tokens\n"
+        "  --max-new-tokens N     per-turn generation budget\n"
+        "  --temperature F  --top-p F  --top-k N  --seed N\n"
+        "  --autotune auto|manual  --preference balanced|performance|quality\n"
+        "  --trace-tokens         show visible token IDs after each response\n"
+        "\nLocal Qwen4 chat (requires a draft-enabled build)\n"
+        "  --execution first|gpu|dynamic  --schedule first|gpu|dynamic (override)\n"
+        "  --teams N  --threads N  --slots N  --protection 0|1|2  --chunk N\n"
+        "  --ple hybrid|ram|ssd  --kv gpu|ram|gpu_int8|ram_int8|legacy\n"
+        "  --arithmetic bf16|ordered  --ram-mib N  --vram-mib N  --pinned-mib N\n"
+        "\nDense models\n"
+        "  --gpu-layers N  --kv-mode continuous|paged\n"
+        "  --split-k N  --gemm-threshold N  (chat only)\n"
+        "  --serve [--prefill fast|loop]  legacy batch protocol\n"
+        "\nChat commands: /reset, /cancel-after N (next turn), exit, quit.\n"
+        "Press Ctrl+C or Ctrl+Break during generation to cancel the turn.\n"
+        "  -h, --help             show this help\n";
 }
 
 [[noreturn]] void bad_usage(const std::string& msg) {
-    throw std::runtime_error(msg + "\n       (run with --help for usage)");
+    throw std::invalid_argument(msg + "\n       (run with --help for usage)");
 }
 
-// Reads the value of a flag written either as "--flag value" or "--flag=value".
-// `eq` is the position of '=' within argv[i], or npos when the value is the
-// next argv token. Advances `i` past the value it consumed.
-std::string take_value(int argc, char** argv, int& i, size_t eq, const char* flag) {
-    const std::string_view arg(argv[i]);
-    if (eq != std::string_view::npos) {
-        const std::string_view v = arg.substr(eq + 1);
-        if (v.empty()) bad_usage(std::string(flag) + " was given an empty value");
-        return std::string(v);
+template<class T>
+T number(std::string_view text, std::string_view flag, bool allow_zero = false) {
+    T value{};
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end || text.starts_with('-') ||
+        (!allow_zero && value == T{}) || !std::isfinite(static_cast<double>(value)))
+        bad_usage(std::string(flag) + " expects a valid " + (allow_zero ? "nonnegative" : "positive") +
+                  (std::numeric_limits<T>::is_integer ? " integer" : " number"));
+    return value;
+}
+
+template<class T>
+T choice(std::string_view name, std::string_view value,
+         std::initializer_list<std::pair<std::string_view,T>> choices) {
+    std::string allowed;
+    for (const auto& [label, result] : choices) {
+        if (value == label) return result;
+        if (!allowed.empty()) allowed += '|';
+        allowed += label;
     }
-    if (i + 1 >= argc)
-        bad_usage(std::string(flag) + " requires a value (e.g. " + flag + " F:/AI/my-model)");
-    return argv[++i];
+    bad_usage(std::string(name) + " expects " + allowed);
 }
 
-uint32_t parse_u32(const std::string& text, const char* flag) {
-    char* end = nullptr;
-    const unsigned long long v = std::strtoull(text.c_str(), &end, 10);
-    if (end == text.c_str() || *end != '\0' || v == 0 || v > 0xFFFFFFFEu)
-        bad_usage(std::string(flag) + " expects a positive integer, got \"" + text + "\"");
-    return static_cast<uint32_t>(v);
-}
-
-// Returns false when the caller should exit successfully without running (--help).
 bool parse_args(int argc, char** argv, Options& opt) {
-    bool model_set = false;
-
+    using namespace blackwell;
+    using KV = BlackwellEngine::KVCacheMode;
+    auto& chat = opt.chat;
+    auto& q = chat.q4;
+    bool model_set = false, explicit_chat = false, prefill_set = false;
+    std::string chat_only;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
-        // Split "--flag=value" at the FIRST '=', so the flag match below sees
-        // only the name and a value may itself contain '=' (a path like
-        // "--model=F:/ckpt=v2" must not be mistaken for an unknown option).
-        const size_t eq = arg.find('=');
-        const std::string_view name =
-            (arg.size() > 1 && arg[0] == '-' && eq != std::string_view::npos)
-                ? arg.substr(0, eq) : arg;
-
-        if (name == "-h" || name == "--help") {
-            print_usage(argv[0]);
-            return false;
-        }
-        if (name == "--chat") {
-            continue;   // the default mode; accepted so the documented invocation works
-        }
-        if (name == "--serve") {
-            opt.serve = true;
-            continue;
-        }
-        if (name == "--kv-mode") {
-            const std::string mode = take_value(argc, argv, i, eq, "--kv-mode");
-            if (mode == "paged")           opt.paged_kv = true;
-            else if (mode == "continuous") opt.paged_kv = false;
-            else bad_usage("--kv-mode expects \"continuous\" or \"paged\", got \"" + mode + "\"");
-            continue;
-        }
-        if (name == "--prefill") {
-            const std::string mode = take_value(argc, argv, i, eq, "--prefill");
-            if (mode == "loop")      opt.prefill_loop = true;
-            else if (mode == "fast") opt.prefill_loop = false;
-            else bad_usage("--prefill expects \"fast\" or \"loop\", got \"" + mode + "\"");
-            continue;
-        }
-        if (name == "-m" || name == "--model") {
-            opt.model_dir = take_value(argc, argv, i, eq, "--model");
+        if (!arg.starts_with('-')) {
+            if (arg.empty() || model_set) bad_usage("unexpected argument \"" + std::string(arg) + "\"");
+            chat.model_dir = arg;
             model_set = true;
             continue;
         }
-        if (name == "--system") {
-            opt.system_prompt = take_value(argc, argv, i, eq, "--system");
+        const auto eq = arg.find('=');
+        const auto name = arg.substr(0, eq);
+        if (name == "-h" || name == "--help" || name == "--chat" || name == "--serve" ||
+            name == "--inspect" || name == "--trace-tokens") {
+            if (eq != arg.npos) bad_usage(std::string(name) + " takes no value");
+            if (name == "--serve") opt.serve = true;
+            else if (name == "--chat") explicit_chat = true;
+            else if (name == "--inspect") opt.inspect = true;
+            else if (name == "--trace-tokens") opt.trace_tokens = true;
+            else { print_usage(argv[0]); return false; }
             continue;
         }
-        if (name == "--ctx") {
-            opt.max_context = parse_u32(take_value(argc, argv, i, eq, "--ctx"), "--ctx");
-            continue;
+        auto value = [&]() -> std::string_view {
+            if (eq != arg.npos && eq + 1 < arg.size()) return arg.substr(eq + 1);
+            if (eq == arg.npos && i + 1 < argc && argv[i + 1][0] != '\0' &&
+                !std::string_view(argv[i + 1]).starts_with("--")) return argv[++i];
+            bad_usage(std::string(name) + " requires a value");
+        };
+        auto count = [&]() { return number<uint32_t>(value(), name); };
+        if (name == "-m" || name == "--model") {
+            if (model_set) bad_usage("specify only one model directory");
+            chat.model_dir = value();
+            model_set = true;
+        } else if (name == "--system") chat.system_prompt = std::string(value());
+        else if (name == "--ctx") chat.request.max_context_length = number<int>(value(), name);
+        else if (name == "--gpu-layers") chat.overrides.num_gpu_layers = number<int>(value(), name);
+        else if (name == "--kv-mode")
+            chat.overrides.kv_mode = choice<KV>(name, value(), {{"paged",KV::Paged},{"continuous",KV::Continuous}});
+        else if (name == "--prefill") {
+            prefill_set = true;
+            opt.prefill_loop = choice<bool>(name, value(), {{"loop",true},{"fast",false}});
+        } else {
+            chat_only = name;
+            if (name == "--max-new-tokens") chat.max_new_tokens = count();
+            else if (name == "--temperature") chat.request.temperature = number<float>(value(),name,true);
+            else if (name == "--top-p") chat.request.top_p = number<float>(value(), name);
+            else if (name == "--top-k") chat.top_k = count();
+            else if (name == "--seed") chat.seed = number<uint32_t>(value(),name,true);
+            else if (name == "--teams") q.teams = count();
+            else if (name == "--threads") q.threads = count();
+            else if (name == "--slots") q.slots = count();
+            else if (name == "--chunk") q.chunk = count();
+            else if (name == "--protection") q.protection = number<unsigned>(value(),name,true);
+            else if (name == "--gemm-threshold") chat.overrides.batched_gemm_threshold = number<int>(value(),name);
+            else if (name == "--split-k") chat.overrides.attention_split_k_max = number<int>(value(),name,true);
+            else if (name == "--ram-mib") chat.ram_bytes = size_t(count()) << 20;
+            else if (name == "--vram-mib") chat.vram_bytes = size_t(count()) << 20;
+            else if (name == "--pinned-mib") chat.pinned_bytes = size_t(count()) << 20;
+            else if (name == "--execution" || name == "--schedule") {
+                const auto mode = choice<Execution>(name, value(), {{"first",Execution::cpu_first},
+                    {"gpu",Execution::gpu},{"dynamic",Execution::dynamic}});
+                if (name == "--execution") chat.execution = mode;
+                else q.schedule = mode;
+            } else if (name == "--preference")
+                chat.preference = choice<Preference>(name, value(), {{"balanced",Preference::balanced},
+                    {"performance",Preference::performance},{"quality",Preference::quality}});
+            else if (name == "--autotune")
+                chat.autotune = choice<bool>(name, value(), {{"auto",true},{"manual",false}});
+            else if (name == "--ple")
+                q.ple = choice<PleStorage>(name, value(), {{"hybrid",PleStorage::hybrid},
+                    {"ram",PleStorage::ram},{"ssd",PleStorage::ssd}});
+            else if (name == "--kv")
+                q.kv = choice<KvStorage>(name, value(), {{"gpu",KvStorage::gpu},{"ram",KvStorage::ram},
+                    {"gpu_int8",KvStorage::gpu_int8},{"ram_int8",KvStorage::ram_int8},{"legacy",KvStorage::legacy}});
+            else if (name == "--arithmetic")
+                q.arithmetic = choice<ArithmeticMode>(name, value(), {{"bf16",ArithmeticMode::bf16},
+                    {"ordered",ArithmeticMode::ordered}});
+            else bad_usage("unknown option \"" + std::string(name) + "\"");
         }
-        if (name == "--gpu-layers") {
-            opt.num_gpu_layers =
-                parse_u32(take_value(argc, argv, i, eq, "--gpu-layers"), "--gpu-layers");
-            continue;
-        }
-
-        // An unknown dash-led token is a typo, not a path: reporting it beats
-        // silently using "--modle" as the checkpoint directory, which is exactly
-        // how a missing parser used to fail (it reached the tokenizer factory as
-        // "--model/tokenizer.json not found").
-        if (!arg.empty() && arg[0] == '-')
-            bad_usage("unknown option \"" + std::string(arg) + "\"");
-
-        if (model_set)
-            bad_usage("unexpected extra argument \"" + std::string(arg) + "\"");
-        opt.model_dir = std::string(arg);   // bare positional path, as before
-        model_set = true;
     }
+    if (opt.serve && (explicit_chat || opt.inspect || opt.trace_tokens || !chat_only.empty()))
+        bad_usage("--serve cannot be combined with chat-only options " + chat_only);
+    if (!opt.serve && prefill_set) bad_usage("--prefill requires --serve. Use --chunk for Qwen4 chat.");
+    if (opt.serve && !model_set) chat.model_dir = "F:/AI/llama-3.1-8B-Instruct-AWQ-INT4";
     return true;
 }
 
@@ -217,7 +247,6 @@ bool read_user_line(std::string& out) {
 
     wchar_t wbuf[4096];
     DWORD read_chars = 0;
-    FlushConsoleInputBuffer(hStdin);
     if (!ReadConsoleW(hStdin, wbuf, 4096, &read_chars, nullptr)) return false;
     if (read_chars == 0) return false;   // Ctrl+Z
     while (read_chars > 0 && (wbuf[read_chars - 1] == L'\n' || wbuf[read_chars - 1] == L'\r'))
@@ -250,11 +279,8 @@ std::string decode_token(IBlackwellTokenizer* tok, int32_t token_id) {
 // ---- batch ("serve") mode ---------------------------------------------------
 //
 // A persistent, non-interactive request/response loop. It exists because an
-// evaluation harness cannot drive the interactive path at all: read_user_line()
-// is line-oriented, so a LongBench prompt -- a multi-thousand-token document
-// full of newlines -- would arrive as hundreds of separate user turns; and the
-// chat loop has no generation cap, so one degenerate repetition runs to the
-// context limit instead of stopping at the task's max_gen.
+// evaluation harness sends multi-line prompts with independent generation
+// budgets. A line-oriented chat would split a document into separate turns.
 //
 // Framing is length-prefixed and never delimiter-scanned, because the engine DLL
 // writes its own progress lines ("[VRAM Arena] ...") to this same stdout: the
@@ -329,7 +355,7 @@ std::string decode_ids(IBlackwellTokenizer* tok, const std::vector<int32_t>& ids
 // round-trip the official script performs); the caller's `hard_cap` retry then
 // catches the case where the template's own overhead pushes the total back over
 // the budget.
-std::vector<int32_t> build_prompt_ids(IBlackwellTokenizer* tok, const Options& opt,
+std::vector<int32_t> build_prompt_ids(IBlackwellTokenizer* tok, const ServeOptions& opt,
                                       const std::string& prompt, bool chat,
                                       size_t doc_budget, bool& truncated) {
     std::vector<int32_t> doc = query_ids(
@@ -369,7 +395,7 @@ std::vector<int32_t> build_prompt_ids(IBlackwellTokenizer* tok, const Options& o
     return out;
 }
 
-void run_one_request(IBlackwellEngine* engine, IBlackwellTokenizer* tok, const Options& opt,
+void run_one_request(IBlackwellEngine* engine, IBlackwellTokenizer* tok, const ServeOptions& opt,
                      const ServeRequest& req, const std::string& prompt) {
     using clock = std::chrono::steady_clock;
     const auto elapsed_ms = [](clock::time_point a, clock::time_point b) {
@@ -448,7 +474,7 @@ void run_one_request(IBlackwellEngine* engine, IBlackwellTokenizer* tok, const O
     std::fflush(stdout);
 }
 
-int run_serve(IBlackwellEngine* engine, IBlackwellTokenizer* tok, const Options& opt) {
+int run_serve(IBlackwellEngine* engine, IBlackwellTokenizer* tok, const ServeOptions& opt) {
     // Byte-exact framing needs binary stdin: in text mode the CRT would eat the
     // \r of any CRLF and every byte_len would come up short.
     _setmode(_fileno(stdin), _O_BINARY);
@@ -501,131 +527,165 @@ int run_serve(IBlackwellEngine* engine, IBlackwellTokenizer* tok, const Options&
     return 0;
 }
 
+// Windows runs the console callback on another thread. It may request
+// cancellation, but only the owner thread can access the session.
+std::atomic<std::shared_ptr<std::stop_source>> current_request;
+
+BOOL WINAPI cancel_request(DWORD event) {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    auto stop = current_request.load();
+    if (!stop) return FALSE;
+    stop->request_stop();
+    return TRUE;
+}
+
+struct RequestScope {
+    std::shared_ptr<std::stop_source> stop = std::make_shared<std::stop_source>();
+    RequestScope() { current_request.store(stop); }
+    ~RequestScope() { current_request.store(nullptr); }
+};
+
+// Hold an incomplete UTF-8 suffix across token boundaries. Flush any
+// remaining bytes when the turn ends, even at a length stop.
+class ResponseWriter {
+    std::string pending;
+public:
+    void write(std::string_view bytes) {
+        pending.append(bytes);
+        size_t end = pending.size();
+        if (end) {
+            size_t lead = end - 1;
+            while (lead && (pending[lead] & 0xc0) == 0x80) --lead;
+            const auto c = static_cast<unsigned char>(pending[lead]);
+            const size_t width = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+            if (end - lead < width) end = lead;
+        }
+        if (end) {
+            std::cout << std::string_view(pending).substr(0, end) << std::flush;
+            pending.erase(0, end);
+        }
+    }
+    void finish() { std::cout << pending << '\n'; }
+};
+
+void generate_turn(blackwell::InferenceSession& session, const std::string& user,
+                   bool trace, size_t cancel_after) {
+    std::cout << "Assistant > " << std::flush;
+    ResponseWriter writer;
+    std::vector<uint32_t> ids;
+    size_t visible = 0;
+    RequestScope request;
+    auto result = session.generate(user, [&](uint32_t token, std::string_view bytes) {
+        writer.write(bytes);
+        if (trace) ids.push_back(token);
+        if (++visible == cancel_after) request.stop->request_stop();
+    }, request.stop->get_token());
+    writer.finish();
+    if (result.cancelled) {
+        std::cout << "[cancelled] position=" << session.position() << '\n';
+        return;
+    }
+    if (trace) {
+        std::cout << "[tokens]";
+        for (auto id : ids) std::cout << ' ' << id;
+        std::cout << '\n';
+    }
+    const auto rate = [](size_t count, double ms) {
+        return ms > 0.0 ? 1000.0 * static_cast<double>(count) / ms : 0.0;
+    };
+    std::printf("[stats] prompt_tokens=%zu generated_tokens=%zu eos=%d position=%zu "
+                "prefill_ms=%.3f decode_ms=%.3f prefill_tps=%.2f decode_tps=%.2f\n",
+                result.prompt_tokens, result.generated_tokens, static_cast<int>(result.eos),
+                session.position(), result.prefill_ms, result.decode_ms,
+                rate(result.prompt_tokens, result.prefill_ms),
+                rate(result.generated_tokens, result.decode_ms));
+}
+
+int run_chat(const Options& opt) {
+    if (opt.inspect) {
+        std::cout << blackwell::describe(blackwell::resolve_chat(opt.chat)) << '\n';
+        return 0;
+    }
+    std::cout << "[System] Model: " << opt.chat.model_dir << '\n' << std::flush;
+    blackwell::InferenceSession session(opt.chat);
+    std::cout << blackwell::describe(session.effective()) << '\n'
+              << "Interactive chat. Ctrl+C cancels a turn, /reset clears history, exit quits.\n";
+    if (!SetConsoleCtrlHandler(cancel_request, TRUE))
+        throw std::runtime_error("Cannot register the console cancellation handler");
+    struct Handler {
+        ~Handler() { SetConsoleCtrlHandler(cancel_request, FALSE); }
+    } handler;
+
+    size_t cancel_after = 0;
+    for (;;) {
+        std::cout << "\nUser > " << std::flush;
+        std::string line;
+        if (!read_user_line(line) || line == "exit" || line == "quit") break;
+        if (line.empty()) continue;
+        if (line == "/reset") {
+            session.reset();
+            cancel_after = 0;
+            std::cout << "[reset] position=" << session.position() << '\n';
+            continue;
+        }
+        try {
+            if (line.starts_with("/cancel-after ")) {
+                cancel_after = number<uint32_t>(std::string_view(line).substr(14), "/cancel-after");
+                std::cout << "[System] Cancelling next turn after " << cancel_after << " visible tokens.\n";
+                continue;
+            }
+            generate_turn(session, line, opt.trace_tokens, std::exchange(cancel_after, size_t{0}));
+        } catch (const std::exception& e) {
+            std::cerr << "\n[error] " << e.what() << '\n';
+        }
+    }
+    return 0;
+}
+
+int serve_dense(const Options& options) {
+    const auto& chat = options.chat;
+    if (blackwell::inspect_model(chat.model_dir).qwen4)
+        throw std::invalid_argument("Qwen4 is available only in experimental local chat, not --serve");
+    const auto& overrides = chat.overrides;
+    const ServeOptions opt{
+        chat.system_prompt.value_or("You are a helpful, smart, and concise AI assistant."),
+        chat.request.max_context_length ? static_cast<uint32_t>(chat.request.max_context_length) : 16384u,
+        overrides.kv_mode == BlackwellEngine::KVCacheMode::Paged,
+        options.prefill_loop
+    };
+    IBlackwellTokenizer* tok_raw = nullptr;
+    check(CreateBlackwellTokenizer(chat.model_dir.c_str(), &tok_raw), "CreateBlackwellTokenizer");
+    com_ptr<IBlackwellTokenizer> tokenizer(tok_raw);
+
+    const std::string index_path = chat.model_dir + "/model.safetensors.index.json";
+    BLACKWELL_ENGINE_DESC desc{};
+    desc.index_path = index_path.c_str();
+    desc.max_context_length = opt.max_context;
+    desc.num_gpu_layers = static_cast<uint32_t>(overrides.num_gpu_layers.value_or(BLACKWELL_ALL_LAYERS_RESIDENT));
+    desc.kv_mode = opt.paged_kv ? BLACKWELL_KV_MODE_PAGED : BLACKWELL_KV_MODE_CONTINUOUS;
+
+    IBlackwellEngine* eng_raw = nullptr;
+    check(CreateBlackwellEngine(&desc, &eng_raw), "CreateBlackwellEngine");
+    com_ptr<IBlackwellEngine> engine(eng_raw);
+    return run_serve(engine.get(), tokenizer.get(), opt);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
-
     Options opt;
     try {
         if (!parse_args(argc, argv, opt)) return 0;
     } catch (const std::exception& e) {
-        std::cerr << "[usage] " << e.what() << "\n";
+        std::cerr << "[usage] " << e.what() << '\n';
         return 2;
     }
-
-    if (!opt.serve) {
-        std::cout << "==================================================\n";
-        std::cout << " Blackwell LLM: Interactive Chat Mode\n";
-        std::cout << " (Type 'exit' or 'quit' to close)\n";
-        std::cout << "==================================================\n\n";
-    }
-
     try {
-        // The checkpoint directory fully describes the model: weights, config
-        // and tokenizer all come from it, so any supported model (Llama-3,
-        // Qwen2.5/ChatML, GLM-4/tiktoken, ...) runs through the same code path.
-        const std::string& model_dir = opt.model_dir;
-        const std::string index_path = model_dir + "/model.safetensors.index.json";
-        const uint32_t max_context = opt.max_context;
-
-        if (!opt.serve) std::cout << "[System] Model: " << model_dir << "\n";
-
-        IBlackwellTokenizer* tok_raw = nullptr;
-        check(CreateBlackwellTokenizer(model_dir.c_str(), &tok_raw), "CreateBlackwellTokenizer");
-        com_ptr<IBlackwellTokenizer> tokenizer(tok_raw);
-
-        BLACKWELL_ENGINE_DESC desc{};
-        desc.index_path         = index_path.c_str();
-        desc.max_context_length = max_context;
-        desc.num_gpu_layers     = opt.num_gpu_layers;
-        desc.kv_mode            = opt.paged_kv ? BLACKWELL_KV_MODE_PAGED
-                                               : BLACKWELL_KV_MODE_CONTINUOUS;
-
-        IBlackwellEngine* eng_raw = nullptr;
-        check(CreateBlackwellEngine(&desc, &eng_raw), "CreateBlackwellEngine");
-        com_ptr<IBlackwellEngine> engine(eng_raw);
-
-        if (opt.serve) return run_serve(engine.get(), tokenizer.get(), opt);
-
-        int32_t current_pos = 0;
-
-        // Conversation prefix (BOS + system block) rendered by the model's own
-        // chat template; no token id appears anywhere in this file.
-        const std::vector<int32_t> prelude = query_ids(
-            [&](int32_t* ids, uint32_t cap, uint32_t* n) {
-                return tokenizer->EncodeChatPrelude(opt.system_prompt.c_str(), ids, cap, n);
-            },
-            "EncodeChatPrelude");
-
-        std::cout << "[System] Initializing context...\n";
-        int32_t next_token = -1;
-        for (const int32_t token : prelude) {
-            check(engine->Forward(token, current_pos, 0.0f, 1.0f, 0, &next_token), "Forward");
-            current_pos++;
-        }
-
-        while (true) {
-            std::cout << "\n\nUser > " << std::flush;
-            std::string user_prompt;
-            if (!read_user_line(user_prompt)) break;   // end of input
-
-            if (user_prompt == "exit" || user_prompt == "quit") break;
-            if (user_prompt.empty()) continue;
-
-            // User turn + assistant cue, framed by the chat template.
-            std::vector<int32_t> turn_tokens = query_ids(
-                [&](int32_t* ids, uint32_t cap, uint32_t* n) {
-                    return tokenizer->EncodeChatMessage("user", user_prompt.c_str(), ids,
-                                                        cap, n);
-                },
-                "EncodeChatMessage");
-            const std::vector<int32_t> gen_prompt = query_ids(
-                [&](int32_t* ids, uint32_t cap, uint32_t* n) {
-                    return tokenizer->EncodeGenerationPrompt(ids, cap, n);
-                },
-                "EncodeGenerationPrompt");
-            turn_tokens.insert(turn_tokens.end(), gen_prompt.begin(), gen_prompt.end());
-
-            if (current_pos + turn_tokens.size() >= max_context) {
-                std::cout << "\n[System Warning] Context limit reached!\n";
-                break;
-            }
-
-            for (const int32_t token : turn_tokens) {
-                check(engine->Forward(token, current_pos, 0.0f, 1.0f, 0, &next_token),
-                      "Forward");
-                current_pos++;
-            }
-
-            std::cout << "Assistant > ";
-
-            while (current_pos < static_cast<int32_t>(max_context)) {
-                BOOL is_stop = FALSE;
-                check(tokenizer->IsStop(next_token, &is_stop), "IsStop");
-                if (is_stop) {
-                    // Feed the stop token into the cache so the model knows the
-                    // assistant turn is closed.
-                    int32_t ignored = -1;
-                    check(engine->Forward(next_token, current_pos, 0.0f, 1.0f, 0, &ignored),
-                          "Forward");
-                    current_pos++;
-                    break;
-                }
-
-                std::cout << decode_token(tokenizer.get(), next_token) << std::flush;
-
-                check(engine->Forward(next_token, current_pos, 0.1f, 0.9f, 0, &next_token),
-                      "Forward");
-                current_pos++;
-            }
-        }
-
+        return opt.serve ? serve_dense(opt) : run_chat(opt);
     } catch (const std::exception& e) {
-        std::cerr << "\n[CRITICAL ERROR]: " << e.what() << "\n";
+        std::cerr << "[error] " << e.what() << '\n';
         return 1;
     }
-
-    return 0;
 }

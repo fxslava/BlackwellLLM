@@ -72,7 +72,8 @@ std::string Chat::decode(uint32_t id) const {
     return ranks_.decode(static_cast<int>(id), true);
 }
 
-std::vector<uint32_t> encode_chat(const TiktokenTokenizer& ranks, const TextTurns& messages) {
+static std::vector<uint32_t> format_turns(const TiktokenTokenizer& ranks,
+        const TextTurns& messages, bool initial, bool closed) {
     if (messages.empty() || messages.back().first != "user")
         throw std::invalid_argument("Q4 chat requires a final user message");
 
@@ -109,7 +110,12 @@ std::vector<uint32_t> encode_chat(const TiktokenTokenizer& ranks, const TextTurn
         ids.push_back(end);
         literal("\n");
     };
-    turn("system", "Reasoning effort is set to off.");
+    if (initial) {
+        turn("system", "Reasoning effort is set to off.");
+    } else {
+        if (!closed) ids.push_back(end);
+        literal("\n");
+    }
     for (const auto& [name, content] : messages) {
         if (name != "system" && name != "user" && name != "assistant")
             throw std::invalid_argument("Unsupported Q4 role");
@@ -117,6 +123,14 @@ std::vector<uint32_t> encode_chat(const TiktokenTokenizer& ranks, const TextTurn
     }
     role("assistant");
     return {ids.begin(), ids.end()};
+}
+
+std::vector<uint32_t> encode_chat(const TiktokenTokenizer& ranks, const TextTurns& messages) {
+    return format_turns(ranks, messages, true, false);
+}
+
+std::vector<uint32_t> Chat::continuation(const std::string& user, bool closed) const {
+    return format_turns(ranks_, {{"user",user}}, false, closed);
 }
 
 } // namespace blackwell::qwen4

@@ -37,8 +37,8 @@ class DecoderState {
     bool valid_ = false, active_ = false;
 
 public:
-    static size_t bytes(int capacity) {
-        return (10 * plane(capacity) + 2 * mutable_size) * sizeof(float);
+    static size_t bytes(int capacity, bool paged = false) {
+        return (10 * plane(capacity, paged) + 2 * mutable_size) * sizeof(float);
     }
 
     explicit DecoderState(int capacity, KvMode mode = KvMode::legacy)

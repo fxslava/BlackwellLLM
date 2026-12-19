@@ -1,5 +1,22 @@
 # BlackwellLLM Inference API
 
+## Interactive applications
+
+Use [`InferenceSession`](../include/blackwell/inference_session.h) for
+in-process, single-conversation text generation. [The chat guide](CHAT.md)
+covers the existing `blackwell_llm` target, Qwen3.5 selection, experimental
+local Qwen4, configuration precedence, admission limits and a C++ example.
+
+[`ChatOptions`](../include/blackwell/inference_config.h) wraps the existing
+`InferenceConfig` and `RuntimeOverrides`. `inspect_model` reads metadata.
+`resolve_chat` validates the request and selects one plan. Session construction
+performs model-dependent validation and owns the backend, tokenizer and
+history. The dense path uses the pipeline below. The private Qwen4 path
+requires a draft-enabled build and has its own execution plan. The public
+DLL and dense engine still reject Qwen4 creation and generation.
+
+## Lower-level dense engine
+
 A C++ inference engine tuned for **batch = 1, latency-critical** workloads — the
 profile of a background desktop app that wakes up on a hotkey, runs a short
 translation, and goes back to sleep. Two things make that profile cheap:

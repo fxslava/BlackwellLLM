@@ -46,13 +46,22 @@ public:
           table_(1+(capacity-1)/page_rows),
           host_(table_.size_bytes()*layers*tile + sizeof(int)) {}
 
-    kv::Budget budget() const {
-        auto b = kv::PageStore::estimate(geometry_);
-        b.device += table_.size_bytes()+invalid_.size_bytes();
-        b.pinned += host_.capacity();
-        b.host += sizeof(*this)-sizeof(store_);
+    static kv::Budget estimate(int capacity, KvMode mode) {
+        return estimate(geometry(capacity, mode));
+    }
+    kv::Budget budget() const { return estimate(geometry_); }
+
+private:
+    static kv::Budget estimate(const kv::Geometry& g) {
+        auto b = kv::PageStore::estimate(g);
+        const size_t descriptors = (1+(g.capacity-1)/page_rows)*sizeof(kv::PageView);
+        b.device += descriptors + sizeof(int);
+        b.pinned += descriptors*layers*tile + sizeof(int);
+        b.host += sizeof(QsaCache)-sizeof(kv::PageStore);
         return b;
     }
+
+public:
     kv::Traffic stats() const {
         auto t = store_.stats();
         t.h2d += descriptors_;

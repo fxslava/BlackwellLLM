@@ -65,9 +65,16 @@ exceptions when you touch them (never extend them).
   must reach every final link); nlohmann_json is `PRIVATE`.
 - `blackwell_core` (SHARED DLL) — single own TU `engine_com.cpp`, sole exports = the C
   factories (`BLACKWELL_CORE_EXPORTS` → `__declspec(dllexport)`). No
-  `WINDOWS_EXPORT_ALL_SYMBOLS`, ever — narrowness is the point. Linked by: `src/apps/`
-  only, which get the DLL via `blackwell_copy_runtime_dlls(<exe> blackwell_core)`
+  `WINDOWS_EXPORT_ALL_SYMBOLS`, ever — narrowness is the point. The benchmark
+  receives the DLL via `blackwell_copy_runtime_dlls(<exe> blackwell_core)`
   (`cmake/BlackwellHelpers.cmake`).
+
+For [interactive chat](../../../docs/CHAT.md), `blackwell_llm` links
+`blackwell_core_obj` only. Keep the existing dense `--serve` factories
+local to this executable by compiling `engine_com.cpp` with the target's
+private `BLACKWELL_CORE_LOCAL` definition. Never propagate the definition
+to the DLL or to public consumers. Preserve the DirectStorage copy helper
+and verify the CLI has no dependency on `blackwell_core.dll`.
 
 Rules when touching this: a target either links the DLL (COM consumer: boundary header
 only) or the OBJECT lib (white-box: internal headers allowed) — NEVER both (two copies of

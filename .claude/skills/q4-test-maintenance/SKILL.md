@@ -5,7 +5,7 @@ description: Maintain private Qwen4 synthetic MoE validation cases and audit orc
 
 # Q4 synthetic checks
 
-Baseline pair `(a8be937, q4-synthetic-v1)`. See [the launch and review record](../../../docs/handoffs/qwen4-drafts.md). Record the actual `(engine_ref, golden_ref_or_suite)` for every run, including local changes. Keep public creation, templates, CLI, COM, bridge and UI untouched. Abstain from network access, model reads, dump generation, benchmarks, tuning loops and hand PTX.
+Baseline pair `(a8be937, q4-synthetic-v1)`. See [the launch and review record](../../../docs/handoffs/qwen4-drafts.md). Record the actual `(engine_ref, golden_ref_or_suite)` for every run, including local changes. Keep public creation, public templates, COM, bridge and UI guarded. The develop-only local chat exception is described below. Abstain from network access, model reads, dump generation, benchmarks, tuning loops and hand PTX.
 
 ## Extend first
 
@@ -152,3 +152,24 @@ tree. Two historical Q4-named shared safety tests run with drafts off.
 Check public refusal before shards, not just test name counts. The draft
 build adds CPU expert, migration, page publication and recurrent controls.
 Keep single-owner telemetry explicit and preserve all numeric gates.
+
+## Interactive chat on develop
+
+Follow [the chat contract](../../../docs/CHAT.md). Test metadata, default
+resolution, precedence, invalid combinations, memory bounds and CLI argument
+handling with synthetic fixtures. Cover both draft configurations. Keep
+the default build weight-free and verify that Q4 refuses session creation
+when disabled. In both builds check dense MoE rejection and the `--serve`
+guard. Exercise Q4 team and slot sizing with explicit limits and unpinned
+defaults. Auto sizing may reduce only unpinned values. Verify that manual
+requests fail when infeasible and that changing a preference cannot relax
+precision or context constraints.
+
+Extend `tests/validation/test_inference_session.cpp` for interface checks.
+Select `InferenceChat.*` in both builds and add
+`Q4CpuDecoder.AutomaticResourceTuningPreservesExplicitLimits` with drafts on.
+Check the CLI, headers and guide together when changing a flag or default.
+Route real model, cancellation, continuation, reset and streaming replay to
+the paired Golden worktree. Record pre-turn and committed positions, token
+IDs, context errors and follow-up results. Keep performance measurements
+and quality scores separate from lifecycle verification.

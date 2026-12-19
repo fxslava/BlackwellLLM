@@ -1,10 +1,10 @@
-# User-facing executables -- the first true consumers of the COM-style DLL
-# boundary: they include ONLY blackwell/iblackwell_engine.h, link the
-# blackwell_core import library, and receive blackwell_core.dll (plus the
-# DirectStorage runtime it loads) next to the exe.
-add_executable(blackwell_llm main.cpp)
-target_link_libraries(blackwell_llm PRIVATE blackwell_core)
-blackwell_copy_runtime_dlls(blackwell_llm blackwell_core)
+# Single engine instance. Interactive sessions use the C++ facade. The
+# existing dense --serve protocol uses the same factory implementation as
+# the DLL, linked locally without importing or exporting any entry points.
+add_executable(blackwell_llm main.cpp ../core/engine_com.cpp)
+target_compile_definitions(blackwell_llm PRIVATE BLACKWELL_CORE_LOCAL)
+target_include_directories(blackwell_llm PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(blackwell_llm PRIVATE blackwell_core_obj)
 blackwell_copy_dstorage_dlls(blackwell_llm)
 
 add_executable(blackwell_bench benchmark.cpp)

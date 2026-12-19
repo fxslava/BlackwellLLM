@@ -11,8 +11,10 @@
 #       собственный TU engine_com.cpp экспортирует C-фабрики
 #       CreateBlackwellEngine/CreateBlackwellTokenizer (COM-стиль, HRESULT).
 #       Никакого WINDOWS_EXPORT_ALL_SYMBOLS: смысл границы -- узость.
-#       Внешние потребители (src/apps/) линкуют только импорт-библиотеку и
+#       Внешние потребители (blackwell_bench) линкуют только импорт-библиотеку и
 #       включают только blackwell/iblackwell_engine.h.
+
+# blackwell_llm uses the in-process tier for chat and the local --serve adapter.
 
 # Явный список источников (не GLOB) -- см. правило в src/kernels/CMakeLists.txt.
 set(CORE_SOURCES
@@ -20,6 +22,8 @@ set(CORE_SOURCES
     engine_prefill_coordinator.cpp
     hybrid_snapshot_ring.cpp
     runtime_config.cpp
+    inference_config.cpp
+    inference_session.cpp
     ops_dispatcher.cpp
     safetensors.cpp
     memory_pool.cpp
@@ -45,8 +49,8 @@ endif()
 
 add_library(blackwell_core_obj OBJECT ${CORE_SOURCES})
 if(BLACKWELL_Q4_DRAFTS)
-    target_sources(blackwell_core_obj PRIVATE q4_cpu.cpp q4_gemv.cpp q4_team.cpp q4_chat.cpp)
-    set_source_files_properties(q4_chat.cpp PROPERTIES COMPILE_DEFINITIONS BLACKWELL_Q4_DRAFTS)
+    target_sources(blackwell_core_obj PRIVATE q4_cpu.cpp q4_gemv.cpp q4_team.cpp q4_chat.cpp q4_inference.cpp q4_weights.cpp)
+    set_source_files_properties(q4_chat.cpp q4_inference.cpp q4_weights.cpp inference_config.cpp inference_session.cpp PROPERTIES COMPILE_DEFINITIONS BLACKWELL_Q4_DRAFTS)
     # Windows SDK ICU for the checkpoint's Unicode pre-token pattern.
     target_link_libraries(blackwell_core_obj PUBLIC icu)
     set_source_files_properties(q4_cpu.cpp q4_gemv.cpp q4_team.cpp PROPERTIES

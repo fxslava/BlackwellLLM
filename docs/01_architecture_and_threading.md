@@ -36,6 +36,15 @@ The in-tree tools (poc_overlay, playground) and all tests link the OBJECT librar
 `EnginePrefillCoordinator`, the paging headers) directly. The COM interface does not yet
 cover the prefill-coordinator surface; those consumers stay white-box until it does.
 
+### Local interactive sessions
+
+The [interactive application](CHAT.md) uses `InferenceSession` from
+`blackwell_core_obj`. The C++ session owns the tokenizer, backend and
+conversation. CLI input, text output and cancellation requests remain
+in `src/apps/main.cpp`. A console handler requests cancellation through a
+stop source. Only the owning thread enters the session and its callbacks.
+The private draft-enabled Qwen4 backend has no public COM entry point.
+
 ## The single-threaded control-plane doctrine
 
 > **The engine control plane is single-threaded. Exactly one thread may touch a

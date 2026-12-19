@@ -26,7 +26,9 @@
 #include <windows.h>
 #include <cstdint>
 
-#if defined(BLACKWELL_CORE_EXPORTS)
+#if defined(BLACKWELL_CORE_LOCAL)  // In-process --serve adapter in blackwell_llm only
+#define BLACKWELL_API
+#elif defined(BLACKWELL_CORE_EXPORTS)
 #define BLACKWELL_API __declspec(dllexport)
 #else
 #define BLACKWELL_API __declspec(dllimport)

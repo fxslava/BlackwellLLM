@@ -1,0 +1,83 @@
+#pragma once
+#include "blackwell/runtime_config.h"
+
+namespace blackwell {
+
+// Additive source-level API. The public COM descriptors and dense defaults are unchanged.
+enum class Execution { cpu_first, gpu, dynamic };
+enum class Preference { balanced, quality, performance };
+enum class ArithmeticMode { bf16, ordered };
+enum class KvStorage { gpu, ram, gpu_int8, ram_int8, legacy };
+enum class PleStorage { hybrid, ram, ssd };
+
+struct Q4Overrides {
+    std::optional<Execution> schedule;
+    std::optional<size_t> teams, threads, slots, chunk;
+    std::optional<unsigned> protection;
+    std::optional<PleStorage> ple;
+    std::optional<KvStorage> kv;
+    std::optional<ArithmeticMode> arithmetic;
+};
+
+struct ChatOptions {
+    std::string model_dir = "F:/AI/models/Qwen4-35B-A3B-NVFP4";
+    std::optional<std::string> system_prompt;
+    InferenceConfig request = [] {
+        InferenceConfig r;
+        r.max_context_length = 0; // Auto for chat only.
+        r.temperature = 0.f;
+        r.top_p = 1.f;
+        return r;
+    }();
+    RuntimeOverrides overrides;
+    size_t max_new_tokens = 64;
+    std::optional<size_t> top_k;
+    std::optional<uint32_t> seed;
+    std::optional<Execution> execution;
+    Preference preference = Preference::balanced;
+    bool autotune = true;
+    std::optional<size_t> ram_bytes, vram_bytes, pinned_bytes;
+    Q4Overrides q4;
+};
+
+struct ModelInfo {
+    std::string architecture;
+    bool qwen4 = false;
+    bool available = true;
+    size_t context_limit = 0;
+    ModelCapabilities capabilities;
+};
+
+struct Q4Plan {
+    Execution schedule = Execution::cpu_first;
+    size_t teams = 4, threads = 1, slots = 1024, chunk = 64;
+    unsigned protection = 1;
+    PleStorage ple = PleStorage::hybrid;
+    size_t ple_bytes = 0;
+    KvStorage kv = KvStorage::gpu;
+    ArithmeticMode arithmetic = ArithmeticMode::bf16;
+    size_t ram_bytes = 0, vram_bytes = 0, pinned_bytes = 0; // planned allocations
+    size_t ram_budget = 0, vram_budget = 0, pinned_budget = 0;
+};
+
+struct EffectiveConfig {
+    std::string model_dir;
+    ModelInfo model;
+    std::optional<std::string> system_prompt;
+    InferenceConfig request;
+    RuntimeOverrides overrides;
+    size_t max_context_length = 0, max_new_tokens = 0;
+    float temperature = 0.f, top_p = 1.f;
+    size_t top_k = 0;
+    uint32_t seed = 0;
+    bool autotune = false;
+    Preference preference = Preference::balanced;
+    std::optional<RuntimeConfig> dense;
+    std::optional<Q4Plan> q4;
+};
+
+ModelInfo inspect_model(const std::string& model_dir);
+EffectiveConfig resolve_chat(const ChatOptions& options);
+std::string describe(const EffectiveConfig& config);
+
+} // namespace blackwell

@@ -34,7 +34,7 @@ Useful target names:
 | Target | Notes |
 |---|---|
 | `blackwell_kernels` | CUDA kernel static lib (`src/kernels/`) |
-| `blackwell_core` | engine static lib (`src/core/`; pulls kernels) |
+| `blackwell_core` | COM DLL built over the `blackwell_core_obj` engine objects |
 | `blackwell_llm` / `blackwell_bench` | chat CLI / perplexity benchmark (`src/apps/`) |
 | `poc_overlay` | overlay translator; ~1–2 min, POST_BUILD deploys `web/` + DS DLLs next to the exe |
 | `agent_playground` | HTTP playground GUI (links core + orchestrator) |
@@ -158,3 +158,15 @@ the isolated Golden worktree. Only the latter builds golden_tests. Use
 Release, VCToolsVersion 14.43.34808 and CUDA 13.2. The CPU SIMD files
 use runtime dispatch and precise FP. Do not set global /arch:AVX512.
 See [hybrid verification](../../../docs/hybrid_verification.md).
+
+## Local chat on develop
+
+Follow [the chat guide](../../../docs/CHAT.md) for the existing
+`blackwell_llm` target. Use [the develop build procedure](../../../docs/handoffs/develop-verification.md)
+with separate `out/default` and `out/draft` trees. Explicitly build
+`blackwell_llm` in both configurations and run `--help`. Exercise the parser
+and rejection paths with synthetic inputs in Engine. Keep the public
+creation and dense `--serve` guards in both builds. Q4 chat uses the C++
+objects in the draft build. Do not export it from the DLL. Select Golden
+explicitly for real-checkpoint tests and capture the executable path,
+revision, options, effective settings and actual generated tokens.

@@ -17,7 +17,7 @@ binary boundary; internally it is single-threaded, error-tiered by phase, and RA
 |---|---|---|---|
 | `src/kernels/` | `blackwell_kernels` (STATIC) | CUDA | The compute primitives — one `.cu`+`.cuh` per kernel (attention, paged-flash, AWQ/FP8/INT4/BF16 GEMV, RoPE, SSM, sampling). No engine state; pure launchers over raw device pointers. |
 | `src/core/` | `blackwell_core_obj` (OBJECT) + `blackwell_core` (SHARED DLL) | C++ (+ CUDA headers) | The engine: `engine.cpp` (facade + `Impl`), `memory_pool` (VRAMArena + offloading + hibernation), `kv_cache/` (Continuous vs Paged strategies), `paging/` (header-only tiered KV + prefix cache + radix tree), `ssm/`, `tokenizer/`, `safetensors`, `weight_loader`, `config`, and `engine_com.cpp` (the COM boundary). |
-| `src/apps/` | `blackwell_llm`, `blackwell_bench` | C++ | User-facing executables. The **first true COM consumers** — they include *only* `blackwell/iblackwell_engine.h`, link the import lib, and speak `HRESULT`. |
+| `src/apps/` | `blackwell_llm`, `blackwell_bench` | C++ | Interactive [chat](CHAT.md) uses the C++ session API. The legacy dense `--serve` path uses the COM interfaces. The benchmark is a DLL consumer. |
 
 Plus: `src/agent*/` (CUDA-free tree-sitter + ReAct stack), `src/tools/` (poc_overlay,
 playground — white-box consumers), `src/experiments/`, `include/blackwell/` (public API),
@@ -25,7 +25,7 @@ playground — white-box consumers), `src/experiments/`, `include/blackwell/` (p
 
 ## The two-tier core: OBJECT lib vs SHARED DLL
 
-The most important structural fact. `blackwell_core` is built twice:
+The two targets share the compiled engine objects.
 
 - **`blackwell_core_obj`** (OBJECT library) — every engine source, the *full white-box
   surface*. Linked by the test suites and the in-tree tools (poc_overlay, playground),
@@ -33,10 +33,14 @@ The most important structural fact. `blackwell_core` is built twice:
   not yet cover.
 - **`blackwell_core`** (SHARED DLL) — one own TU, `engine_com.cpp`, whose *only* exports
   are the C factories. No `WINDOWS_EXPORT_ALL_SYMBOLS`; the narrow surface is the point.
-  Linked by `src/apps/`.
+  Linked by `blackwell_bench`.
 
-**Rule:** a target links exactly one tier — the DLL (COM consumer, boundary header only)
-or the OBJECT lib (white-box, internal headers allowed) — never both.
+Each target links exactly one tier. `blackwell_llm` links the OBJECT library
+and calls [`InferenceSession`](CHAT.md) for interactive text. For the dense
+`--serve` protocol the same executable compiles `engine_com.cpp` with
+`BLACKWELL_CORE_LOCAL`. This preserves the factory implementation and keeps
+a single copy of the engine, with no imported or exported COM functions
+in the executable. The DLL remains a separate target with unchanged exports.
 
 ## The Atlas
 
@@ -51,6 +55,7 @@ or the OBJECT lib (white-box, internal headers allowed) — never both.
 These predate the Atlas and cover specific subsystems in depth — read before touching the
 matching code:
 
+- [CHAT.md](CHAT.md) — in-process chat sessions, CLI usage, backend controls and tuning.
 - [INFERENCE_API.md](INFERENCE_API.md) — the engine's public API philosophy, DirectStorage cold start.
 - [KV_PREFIX_CACHE.md](KV_PREFIX_CACHE.md) — Phase 1: radix tree, prefix sharing, `.bkv` serialization.
 - [TIERED_KV_AND_AOT.md](TIERED_KV_AND_AOT.md) — Phase 2: VRAM⇄RAM⇄NVMe paging, AOT context compiler.

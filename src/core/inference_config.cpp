@@ -1,0 +1,323 @@
+#include "blackwell/inference_config.h"
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <nlohmann/json.hpp>
+
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "q4_generation.h"
+#include "q4_tuning.h"
+#include <windows.h>
+#endif
+
+namespace blackwell {
+namespace {
+using Json = nlohmann::json;
+constexpr size_t MiB = 1u << 20;
+constexpr size_t chat_limit = 384;
+
+void require(bool ok, const std::string& reason) {
+    if (!ok) throw std::invalid_argument(reason);
+}
+
+void check_q4_metadata(const Json& root) {
+    require(root.at("architectures") == Json::array({"Qwen4MoeForConditionalGeneration"}),
+            "Unsupported Qwen4 architecture. Expected Qwen4MoeForConditionalGeneration");
+    const auto& text = root.at("text_config");
+    const Json facts = {
+        {"model_type","qwen4_moe_text"}, {"dtype","bfloat16"}, {"hidden_size",2048},
+        {"num_hidden_layers",40}, {"vocab_size",248320}, {"hidden_act","silu"},
+        {"num_attention_heads",16}, {"num_key_value_heads",2}, {"head_dim",256},
+        {"full_attention_interval",4}, {"attention_bias",false}, {"tie_word_embeddings",false},
+        {"indexer_n_heads",4}, {"indexer_kv_heads",1}, {"indexer_head_dim",128},
+        {"indexer_budget",2048}, {"indexer_compress_ratio",4}, {"output_gate_type","sigmoid"},
+        {"linear_num_key_heads",16}, {"linear_num_value_heads",32},
+        {"linear_key_head_dim",128}, {"linear_value_head_dim",128}, {"linear_conv_kernel_dim",4},
+        {"num_experts",256}, {"num_experts_per_tok",8}, {"moe_intermediate_size",512},
+        {"shared_expert_intermediate_size",512}, {"hc_count",4}, {"hc_lowrank",256},
+        {"heads_per_ngram",8}, {"ngram_size",3}, {"split_ngram_parts",128},
+        {"ngram_vocab_size_base",10000000}, {"ple_embed_dim",2048}, {"ple_conv_kernel_size",4},
+        {"ple_layer_ids",Json::array({2})}, {"partial_rotary_factor",0.25}, {"rms_norm_eps",1e-6}
+    };
+    for (const auto& [key,value] : facts.items())
+        require(text.at(key) == value, "Qwen4 requires text_config." + key + "=" + value.dump());
+    const auto& rope = text.at("rope_parameters");
+    require(rope.at("rope_theta")==10000000 && rope.at("partial_rotary_factor")==0.25 &&
+            rope.at("rope_type")=="default" && text.at("max_position_embeddings").is_number_unsigned() &&
+            text.at("max_position_embeddings").get<size_t>() >= chat_limit,
+            "Unsupported Qwen4 rotary geometry or positional range");
+    const auto& q = root.at("quantization_config");
+    require(q.at("quant_method")=="modelopt" && q.at("quant_algo")=="MIXED_PRECISION",
+            "Qwen4 requires the ModelOpt NVFP4 export");
+    const auto& quant = q.at("quantized_layers");
+    const auto& layers = text.at("layer_types");
+    require(layers.is_array() && layers.size()==40, "Qwen4 requires 40 layer types");
+    require(quant.at("model.language_model.layers.1.ple.ple_embedding.ngram_embedding").at("quant_algo")=="FP8",
+            "Qwen4 requires FP8 PLE n-gram embeddings");
+    for (size_t i=0; i<40; ++i) {
+        require(layers.at(i)==(i%4==3 ? "full_attention" : "linear_attention"),
+                "Qwen4 attention type mismatch at layer " + std::to_string(i));
+        const auto& experts=quant.at("model.language_model.layers."+std::to_string(i)+".mlp.experts");
+        require(experts.at("quant_algo")=="NVFP4" && experts.at("group_size")==16,
+                "Qwen4 requires NVFP4 expert groups of 16 at layer " + std::to_string(i));
+    }
+}
+
+ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
+    require(!dir.empty(), "Provide a nonempty model directory");
+    const auto path = dir + "/config.json";
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open model metadata " + path);
+    ModelInfo info;
+    try {
+        const auto root=Json::parse(input);
+        info.architecture=root.value("model_type",std::string{});
+        if (info.architecture=="qwen4_moe") {
+            check_q4_metadata(root);
+            info.qwen4=true;
+#ifndef BLACKWELL_Q4_DRAFTS
+            info.available=false;
+#endif
+            info.context_limit=chat_limit;
+            info.capabilities.is_hybrid=true;
+            info.capabilities.requires_ssm_subsystem=true;
+            info.capabilities.num_full_attention_layers=10;
+            info.capabilities.num_linear_attention_layers=30;
+            return info;
+        }
+        if (root.contains("text_config") && root.at("text_config").is_object())
+            info.architecture=root.at("text_config").value("model_type",info.architecture);
+        require(info.architecture=="qwen3_5_text" || info.architecture=="qwen2" || info.architecture=="qwen3" ||
+                info.architecture=="llama" || info.architecture=="glm" || info.architecture=="glm4" ||
+                info.architecture=="chatglm" || info.architecture=="qwen3_5_moe_text",
+                "Unsupported chat architecture '" + info.architecture + "' in " + path);
+        dense=ConfigLoader::load_from_json(path);
+        info.capabilities=derive_capabilities(dense);
+        info.available=!dense.moe.enabled();
+        info.context_limit=dense.max_position_embeddings;
+        return info;
+    } catch (const Json::exception& e) {
+        throw std::invalid_argument("Invalid checkpoint metadata in " + path + ": " + e.what());
+    }
+}
+
+bool has_q4_options(const Q4Overrides& o) {
+    return o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
+           o.ple || o.kv || o.arithmetic;
+}
+
+void validate_text_request(const ChatOptions& o) {
+    const auto& r=o.request;
+    const auto& a=o.overrides;
+    require(r.max_batch_size==1 && !r.require_branching, "Interactive chat supports one non-branching sequence");
+    require(!r.audio_streaming.enable && !a.audio_streaming_mode && !a.audio_window_size_ms &&
+            !a.audio_hop_size_ms && !a.audio_overlap_reconciliation && !a.audio_reconciliation_threshold &&
+            !a.audio_max_reconciliation_rewind_tokens && !a.audio_left_edge_ms && !a.audio_right_edge_ms,
+            "Audio streaming controls are unavailable in text chat");
+    require(std::isfinite(r.temperature) && r.temperature>=0.f, "temperature must be finite and >= 0");
+    require(r.top_p>0 && r.top_p<=1, "top_p must be in (0, 1]");
+    require(o.preference>=Preference::balanced && o.preference<=Preference::performance,
+            "Invalid chat preference");
+    require(!o.execution || (*o.execution>=Execution::cpu_first && *o.execution<=Execution::dynamic),
+            "Invalid execution preference");
+}
+
+#ifdef BLACKWELL_Q4_DRAFTS
+static_assert(chat_limit == qwen4::Generation::limit);
+
+Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
+    using namespace qwen4;
+    const auto& a=o.overrides;
+    const auto& r=o.request;
+    require(!a.kv_mode && !a.num_gpu_layers && !a.paged_branch_factor &&
+            !a.batched_gemm_threshold && !a.attention_split_k_max && !a.compress_kv &&
+            !a.tq_key_bits && !a.tq_value_bits && !a.tq_sink_tokens && !a.tq_recent_tokens &&
+            !a.tq_sign_seed && !a.kv_vram_cache_pages && !a.kv_ram_slots && !a.kv_disk_slots &&
+            !a.kv_spill_path && !a.load_progress && !r.compress_kv && r.attention_split_k_max==0 &&
+            r.batched_gemm_threshold==InferenceConfig{}.batched_gemm_threshold,
+            "Dense layer, split-K, TurboQuant and KV manager overrides are unavailable for Qwen4");
+    const auto& p=o.q4;
+    Q4Plan plan;
+    plan.schedule=p.schedule.value_or(o.execution.value_or(
+        o.preference==Preference::performance ? Execution::dynamic : Execution::cpu_first));
+    plan.arithmetic=p.arithmetic.value_or(ArithmeticMode::bf16);
+    plan.kv=p.kv.value_or(plan.arithmetic==ArithmeticMode::ordered ? KvStorage::legacy : KvStorage::gpu);
+    plan.ple=p.ple.value_or(PleStorage::hybrid);
+    plan.chunk=p.chunk.value_or(QsaCache::tile);
+    plan.protection=p.protection.value_or(1);
+    require(plan.schedule>=Execution::cpu_first && plan.schedule<=Execution::dynamic,
+            "Invalid Qwen4 scheduling policy");
+    require(plan.arithmetic==ArithmeticMode::bf16 || plan.arithmetic==ArithmeticMode::ordered,
+            "Qwen4 arithmetic must be bf16 or ordered");
+    require(plan.kv>=KvStorage::gpu && plan.kv<=KvStorage::legacy, "Invalid Qwen4 KV representation");
+    require(plan.arithmetic!=ArithmeticMode::ordered || plan.kv==KvStorage::legacy,
+            "Ordered Qwen4 requires legacy KV. Select bf16 for paged KV");
+    require(o.preference!=Preference::quality || (plan.arithmetic==ArithmeticMode::bf16 &&
+            plan.kv!=KvStorage::ram_int8 && plan.kv!=KvStorage::gpu_int8),
+            "Quality preference requires original BF16 with no INT8 decode");
+    require(plan.chunk>0 && plan.chunk<=QsaCache::tile, "Qwen4 prefill chunk must be in [1,64]");
+    require(plan.protection<=2, "Expert protection depth must be 0, 1 or 2");
+    require(!p.slots || (*p.slots && *p.slots<=moe::ExpertCache::kMaxMigrationSlots),
+            "Qwen4 expert slots must be in [1,1024]");
+    require(plan.ple>=PleStorage::hybrid && plan.ple<=PleStorage::ssd, "Invalid Qwen4 PLE placement");
+    plan.ple_bytes=plan.ple==PleStorage::ram ? 128ull*1250028*128 :
+                   plan.ple==PleStorage::hybrid ? 64*MiB : 0;
+    const bool hybrid=plan.schedule!=Execution::gpu;
+    if (hybrid) {
+        plan.threads=p.threads.value_or(1);
+        plan.teams=tune_teams(p.teams.value_or(4),plan.threads,
+                              std::thread::hardware_concurrency(),o.autotune,p.teams.has_value());
+        require(cpu::resolve(cpu::Isa::ordered)==cpu::Isa::ordered,
+                "Qwen4 hybrid execution requires AVX-512F/DQ. Select GPU execution");
+    } else {
+        require(!p.teams && !p.threads, "GPU-only execution has no CPU expert teams or threads");
+        plan.teams=plan.threads=0;
+    }
+
+    kv::Budget pages{0,0,0};
+    if (plan.kv!=KvStorage::legacy) {
+        const auto mode=plan.kv==KvStorage::ram ? KvMode::ram :
+                        plan.kv==KvStorage::gpu_int8 ? KvMode::gpu_int8 :
+                        plan.kv==KvStorage::ram_int8 ? KvMode::ram_int8 : KvMode::gpu;
+        pages=QsaCache::estimate(static_cast<int>(context),mode);
+    }
+    // One session staging tile, the expert status words and optional hybrid
+    // input/output rows live alongside the cache's upload and recovery bank.
+    constexpr auto batch=moe::ExpertCache::kBatch;
+    constexpr size_t staging=QsaCache::tile*2048;
+    const size_t extra_pin=staging + ExclusiveExperts::batch_flags*sizeof(int) +
+                           (hybrid ? (1+batch)*2048*sizeof(float) : 0) + pages.pinned;
+    plan.pinned_budget=o.pinned_bytes.value_or(moe::ExpertCache::kBudgetBytes);
+    plan.pinned_bytes=extra_pin + 2*batch*Nvfp4Record::stride;
+    require(plan.pinned_budget>=plan.pinned_bytes, "Qwen4 needs at least " +
+            std::to_string(plan.pinned_bytes) + " bytes of pinned staging");
+    MEMORYSTATUSEX host{};
+    host.dwLength=sizeof(host);
+    if (!GlobalMemoryStatusEx(&host)) throw std::runtime_error("Cannot query available host memory");
+    const size_t available=(std::min)(host.ullAvailPhys,host.ullAvailPageFile);
+    plan.ram_budget=(std::min)({available-(std::min)(available,8192*MiB),
+                                o.ram_bytes.value_or(SIZE_MAX),65536*MiB});
+    size_t free=0,total=0;
+    CUDA_CHECK_THROW(cudaMemGetInfo(&free,&total));
+    constexpr size_t margin=1536*MiB;
+    plan.vram_budget=(std::min)({free-(std::min)(free,margin),o.vram_bytes.value_or(SIZE_MAX),9216*MiB});
+    // plan_prefix deducts its own 1536 MiB reserve. Explicit budgets describe
+    // usable model memory. Account for the complete KV and recurrent geometry.
+    const auto state=DecoderState::bytes(static_cast<int>(context),plan.kv!=KvStorage::legacy);
+    const auto prefix=tune_prefix({1,2048,40*256,p.slots.value_or(moe::ExpertCache::kMaxMigrationSlots),
+        Nvfp4Record::packed,Nvfp4Record::scales+Nvfp4Record::scalars,5389*MiB,
+        state+pages.device,0,staging,1032*MiB,2048*MiB+96*MiB+plan.ple_bytes+extra_pin+pages.host,
+        plan.ram_budget,plan.vram_budget+margin},o.autotune,p.slots.has_value());
+    plan.slots=prefix.slots;
+    plan.ram_bytes=prefix.peak_host_bytes;
+    plan.vram_bytes=prefix.device_bytes;
+    return plan;
+}
+#endif
+
+} // namespace
+
+ModelInfo inspect_model(const std::string& model_dir) {
+    ModelConfig dense{};
+    return inspect(model_dir,dense);
+}
+
+EffectiveConfig resolve_chat(const ChatOptions& o) {
+    validate_text_request(o);
+    EffectiveConfig cfg;
+    ModelConfig dense{};
+    cfg.model_dir=o.model_dir;
+    cfg.model=inspect(o.model_dir,dense);
+    require(!cfg.model.qwen4 || cfg.model.available, "Qwen4 local experimental support requires BLACKWELL_Q4_DRAFTS=ON");
+    cfg.system_prompt=o.system_prompt;
+    cfg.request=o.request;
+    cfg.overrides=o.overrides;
+    cfg.preference=o.preference;
+    cfg.autotune=o.autotune;
+    const auto limit=cfg.model.context_limit;
+    cfg.max_context_length=o.request.max_context_length ? o.request.max_context_length :
+        (limit ? (std::min)(size_t{16384},limit) : size_t{16384});
+    require(cfg.max_context_length<=size_t{INT32_MAX} && (!limit || cfg.max_context_length<=limit),
+            "Requested context exceeds " + cfg.model.architecture + " limit of " +
+            std::to_string(limit ? limit : INT32_MAX) + " total positions");
+    require(!cfg.model.qwen4 || cfg.max_context_length>=4, "Qwen4 requires at least 4 total positions");
+    cfg.request.max_context_length=cfg.max_context_length;
+    cfg.max_new_tokens=o.max_new_tokens;
+    require(cfg.max_new_tokens && cfg.max_new_tokens<cfg.max_context_length,
+            "max_new_tokens must be positive and smaller than the total context");
+    cfg.temperature=o.request.temperature;
+    cfg.top_p=o.request.top_p;
+    if (cfg.model.qwen4) {
+#ifdef BLACKWELL_Q4_DRAFTS
+        cfg.top_k=o.top_k.value_or(20);
+        cfg.seed=o.seed.value_or(0);
+        require(cfg.top_k && cfg.top_k<=qwen4::Generation::vocab,
+                "Qwen4 top_k must be in [1,248320]");
+        cfg.q4=resolve_q4(o,cfg.max_context_length);
+#endif
+    } else {
+        require(!has_q4_options(o.q4) && !o.top_k && !o.seed && !o.ram_bytes &&
+                !o.vram_bytes && !o.pinned_bytes && (!o.execution || *o.execution==Execution::gpu),
+                "Expert scheduling, Q4 budgets, top_k, seed and PLE/KV representation require Qwen4");
+        require(o.preference==Preference::balanced,
+                "This chat preference is supported only on Qwen4");
+        require(o.autotune, "Manual resource tuning requires Qwen4. Use dense split-K or GEMM overrides");
+        if (!cfg.system_prompt)
+            cfg.system_prompt="You are a helpful, smart, and concise AI assistant.";
+        cfg.dense=build_and_validate_runtime(dense,cfg.model.capabilities,cfg.request,cfg.overrides);
+        auto& layers=cfg.dense->num_gpu_layers;
+        if (layers!=RuntimeConfig::kAllLayersResident)
+            layers=(std::min)(layers,dense.num_layers); // Match the dense arena's effective split.
+    }
+    return cfg;
+}
+
+std::string describe(const EffectiveConfig& c) {
+    std::ostringstream s;
+    s << "model=" << c.model_dir << " architecture=" << c.model.architecture
+      << " context_limit=" << c.model.context_limit
+      << " full_layers=" << c.model.capabilities.num_full_attention_layers
+      << " recurrent_layers=" << c.model.capabilities.num_linear_attention_layers
+      << " single_session=1 streaming=1"
+      << " context=" << c.max_context_length << " max_new_tokens=" << c.max_new_tokens
+      << " temperature=" << c.temperature << " top_p=" << c.top_p
+      << " tuning=" << (c.autotune ? "auto" : "manual")
+      << " preference=" << (c.preference==Preference::quality ? "quality" :
+                              c.preference==Preference::performance ? "performance" : "balanced");
+    if (c.q4) {
+        const auto& q=*c.q4;
+        const auto kv=q.kv==KvStorage::gpu ? "gpu" : q.kv==KvStorage::ram ? "ram" :
+                      q.kv==KvStorage::gpu_int8 ? "gpu_int8" : q.kv==KvStorage::ram_int8 ? "ram_int8" : "legacy";
+        s << " available_kv=gpu,ram,gpu_int8,ram_int8,legacy"
+          << " available_schedules="
+#ifdef BLACKWELL_Q4_DRAFTS
+          << (qwen4::cpu::resolve(qwen4::cpu::Isa::ordered)==qwen4::cpu::Isa::ordered ?
+              "first,gpu,dynamic" : "gpu")
+#else
+          << "none"
+#endif
+          << " top_k=" << c.top_k << " seed=" << c.seed << " experimental=1"
+          << " arithmetic=" << (q.arithmetic==ArithmeticMode::bf16 ? "bf16" : "ordered")
+          << " schedule=" << (q.schedule==Execution::gpu ? "gpu" : q.schedule==Execution::dynamic ? "dynamic" : "first")
+          << " teams=" << q.teams << " threads=" << q.threads << " slots=" << q.slots
+          << " protection=" << q.protection << " chunk=" << q.chunk << " kv=" << kv
+          << " ple=" << (q.ple==PleStorage::ram ? "ram" : q.ple==PleStorage::ssd ? "ssd" : "hybrid")
+          << " ple_bytes=" << q.ple_bytes << " ram_bytes=" << q.ram_bytes << "/" << q.ram_budget
+          << " vram_bytes=" << q.vram_bytes << "/" << q.vram_budget
+          << " pinned_bytes=" << q.pinned_bytes << "/" << q.pinned_budget;
+    } else if (c.dense) {
+        const auto& d=*c.dense;
+        s << " kv=" << (d.kv_mode==BlackwellEngine::KVCacheMode::Paged ? "paged" : "continuous")
+          << " gpu_layers=" << (d.num_gpu_layers==RuntimeConfig::kAllLayersResident ?
+                                  "all" : std::to_string(d.num_gpu_layers)) << " compressed=" << d.compressed_kv
+          << " gemm_threshold=" << d.batched_gemm_threshold << " split_k=" << d.attention_split_k_max;
+    }
+    return s.str();
+}
+
+} // namespace blackwell

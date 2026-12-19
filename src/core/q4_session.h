@@ -19,6 +19,7 @@ class DecoderSession {
     }
     uint64_t sequence_ = next_sequence();
     const Arithmetic arithmetic_;
+    const size_t prompt_chunk_;
     DecoderState state_;
     PinnedHostPool staging_{tile * row};
     DeviceBuffer<uint8_t> rows_{tile * row};
@@ -30,8 +31,10 @@ class DecoderSession {
 
 public:
     explicit DecoderSession(int capacity, Arithmetic arithmetic = Arithmetic::ordered,
-                            KvMode mode = KvMode::legacy)
-        : arithmetic_(arithmetic), state_(capacity,mode) {
+                            KvMode mode = KvMode::legacy, size_t prompt_chunk = tile)
+        : arithmetic_(arithmetic), prompt_chunk_(prompt_chunk), state_(capacity,mode) {
+        if (!prompt_chunk_ || prompt_chunk_ > tile)
+            throw std::invalid_argument("Q4 prompt chunk must be in [1,64]");
         if (mode != KvMode::legacy && arithmetic != Arithmetic::bf16)
             throw std::invalid_argument("Paged QSA requires BF16");
         if (arithmetic != Arithmetic::ordered && arithmetic != Arithmetic::numpy && arithmetic != Arithmetic::bf16)
@@ -82,7 +85,7 @@ public:
             if (id >= decoder_detail::Step::V) throw std::out_of_range("Q4 token");
         const float* logits = nullptr;
         while (!ids.empty()) {
-            const auto part = ids.first((std::min)(tile, ids.size()));
+            const auto part = ids.first((std::min)(prompt_chunk_, ids.size()));
             logits = run(part,reader,hash,scale,experts,weights,trace,stop);
             ids = ids.subspan(part.size());
         }
