@@ -538,38 +538,14 @@ void launch_sigmoid_rmsnorm_per_head(const float* d_x, const float* d_z, const f
 }
 
 #ifdef BLACKWELL_Q4_DRAFTS
-// One lane owns one column for all tokens. Every step observes the
-// previous FP32 state, in the same i order as selective_scan_update_kernel.
-__global__ void recurrent_columns(const float* q, const float* k, const float* v,
-                                  const float* dt, const float* bias, const float* log_a,
-                                  const float* beta, float* state, float* out, int rows) {
-    const int h = blockIdx.x, d = blockIdx.y*32 + threadIdx.x;
-    float s[128];
-    state += h*128*128+d;
-    #pragma unroll
-    for (int i=0; i<128; ++i) s[i] = state[i*128];
-    for (int row=0; row<rows; ++row) {
-        const int head = row*32+h, base = head*128;
-        const float a = __expf(softplus_stable(dt[head]+bias[h]) * (-__expf(log_a[h])));
-        float dot = 0.f;
-        #pragma unroll
-        for (int i=0; i<128; ++i) dot += (a*s[i])*k[base+i];
-        const float corr = beta[head]*(v[base+d]-dot);
-        float acc = 0.f;
-        #pragma unroll
-        for (int i=0; i<128; ++i) {
-            s[i] = a*s[i]+corr*k[base+i];
-            acc += q[base+i]*s[i];
-        }
-        out[base+d] = acc;
-    }
-    #pragma unroll
-    for (int i=0; i<128; ++i) state[i*128] = s[i];
-}
+// Keep the exact original generated recurrence. A register-resident
+// reformulation changed both state and output bytes on SM120.
 void launch_q4_columns(const float* q, const float* k, const float* v,
                        const float* dt, const float* bias, const float* log_a,
                        const float* beta, float* state, float* out, int rows) {
-    recurrent_columns<<<dim3(32,4),32>>>(q,k,v,dt,bias,log_a,beta,state,out,rows);
+    for (int i=0; i<rows; ++i)
+        launch_selective_scan_update(q+i*4096,k+i*4096,v+i*4096,nullptr,
+            dt+i*32,bias,log_a,beta+i*32,state,out+i*4096,32,128,128,false);
 }
 
 void launch_q4_gdn_inputs(const float* raw, float* history, const float* conv,

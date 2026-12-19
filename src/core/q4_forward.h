@@ -165,13 +165,7 @@ struct Step {
         if (!native) ssm::launch_sigmoid_inplace(b, 32);
         auto* out = tmp.take(rows*4096);
         auto* gated = tmp.take(rows*4096);
-#ifdef BLACKWELL_QSA_RESEARCH
-        if (rows>8) ssm::launch_q4_columns(q,k,v,a,dt,log_a,b,state.recurrent(layer),out,rows);
-        else
-#endif
-        for (int i=0; i<rows; ++i)
-            ssm::launch_selective_scan_update(q+i*4096,k+i*4096,v+i*4096,nullptr,
-                a+i*32,dt,log_a,b+i*32,state.recurrent(layer),out+i*4096,32,128,128,false);
+        ssm::launch_q4_columns(q,k,v,a,dt,log_a,b,state.recurrent(layer),out,rows);
         if (native) ssm::launch_q4_gdn_norm(out, z, gamma, gated, nullptr,rows);
         else ssm::launch_sigmoid_rmsnorm_per_head(out, z, gamma, gated, 32, 128, 1.e-6f);
         check(cudaGetLastError());
