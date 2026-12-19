@@ -1,5 +1,13 @@
 # BlackwellLLM Golden verification
 
+## Qwen4 generation · private only
+
+[Reproduction](GENERATION.md) and [measured acceptance results](GENERATION_RESULTS.md)
+cover Engine fb8c54c and Golden 2b09e53, with diagnostics 13c793d.
+Older results in this README and HYBRID.md predate the linear sigmoid
+gate correction. Do not mix captures. Public generation remains NO-GO.
+
+
 Wave A extracts the existing `Hybrid/QwenMoePrefix` tests and their CPU oracle from BlackwellLLM-MoE at `88f1291`. The C++ consumer uses the engine checkout with the Wave A CMake changes. Keep this directory separate. Only source and instructions belong in Git. Dumps are local and regenerable. Never store model shards here.
 
 ## Inspect without a checkpoint
