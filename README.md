@@ -1,5 +1,10 @@
 # BlackwellLLM Golden verification
 
+The latest [Q4 precision rerun](PRECISION_RESULTS.md) pairs Engine
+c95685e with Golden bbba50d. Use [the current reproduction procedure](GENERATION.md).
+Private scheduling parity passed. Generation quality and native parity
+failed. Earlier checkpoints below are historical.
+
 ## Qwen4 generation · private only
 
 [Reproduction](GENERATION.md) and [measured acceptance results](GENERATION_RESULTS.md)

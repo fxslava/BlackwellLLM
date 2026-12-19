@@ -1,5 +1,65 @@
 # Qwen4 short-context reproduction
 
+## Precision rerun
+
+Use the [precision checkpoint pair](PRECISION_RESULTS.md) on codex/qwen-moe.
+All earlier capture directories, generation reports and connected controls
+must be regenerated for this arithmetic. The existing commands below still
+apply. Use `D:\Projects\BlackwellLLM-MoE\src\core` for the adapter build.
+After the synchronous capture also run
+`python -u scripts/q4_hybrid_reference.py --gate-crossing` with one BLAS thread.
+For held-out parity use the connected section of HYBRID.md with the primary
+executable, 1024 slots, protection one, async and replay-only. Run GPU first
+to write the current control, then first and dynamic. Archived decoder
+profiles require the explicit q4_cpm.py option `--legacy-fp32`.
+
+### Additional cached BF16 comparison
+
+Use the same Golden directory, prepared plan, complete independent first
+chat and all three successful decoder fixture logs. Keep each nonzero
+evaluation exit visible. The aggregate NumPy evaluation and this diagnostic
+are separate gates. Requires a torch build exposing functional.scaled_mm,
+BF16 output, packed E2M1 and the NVFP4 scale recipes on SM120. Measured
+with Python 3.11 and torch 2.13.0.dev20260516+cu130.
+
+~~~powershell
+# Isolated optional dependencies in ignored Golden output.
+python -m pip --isolated install --only-binary=:all: --target out/hf527 --no-deps transformers==5.27.0 huggingface-hub==2.4.0 tokenizers==0.23.1 safetensors==0.8.0
+uv pip install --target out/hf527 --only-binary :all: httpx2==2.18.1
+# Retain model, offline and bytecode settings from the base run below.
+$env:PYTHONPATH="$pwd\out\hf527"
+$env:HF_HOME="$pwd\out\hf-home"
+$env:USE_TF='0'
+$env:OPENBLAS_NUM_THREADS='1'
+python -u scripts/q4_native.py run
+if ($LASTEXITCODE) { throw 'Incomplete native capture' }
+python scripts/q4_native.py compare
+if ($LASTEXITCODE) { throw 'Native parity blocked' }
+~~~
+
+The layout check uses known nibbles, distinct 16-value block scales and
+tensor scales. The check precedes shard validation and model construction.
+The harness imports the installed Transformers text model with eager
+attention and its own DynamicCache. It loads dense BF16 parameters by
+name, fetches only requested PLE rows and reads routed records on demand.
+The selected experts use Golden's activation packer with the checkpoint
+scales, native CUDA scaled matrix multiplies and BF16 SiLU, product and
+weighted joins. No checkpoint Python is run. The two adapters and reference
+PyTorch recurrent kernels distinguish this probe from a production serving
+stack. See the [export description](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4)
+and [upstream text model](https://github.com/huggingface/transformers/blob/v5.27.0/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py).
+
+For each fixed task, prefill once and feed the reference answer one token
+at a time through the cache, recording the next prediction through EOS.
+The counting trials are Engine-only. Require finite states, 40 complete
+layers, eight distinct routes each and ten causal indexers. Check cache
+length after every call. Capture all 21 target rows and the first task's
+complete trace in out/q4-native.npz. Compare every teacher row with
+`q4_generation.row_error`, require exact ordered top-eight and check the
+full first-chat trace with `read_trace`. Inspect out/native-summary.json
+even if all target IDs agree. Rebuild captures after any code, config or
+input change. Timestamps alone cannot attest binary provenance.
+
 Use the paired refs in README.md, one process at a time on the tested host.
 The model is read-only. This is diagnostic, outside default builds.
 The earlier HYBRID.md figures and ordered captures used a different
