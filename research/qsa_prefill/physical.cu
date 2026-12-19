@@ -89,3 +89,5 @@ __global__ void physical_reference(PagedAttention op, float* scratch) {
 void physical(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t stream) {
     blackwell::qwen4::physical_reference<<<dim3(16,op.tokens),256,0,stream>>>(op, scratch);
 }
+
+#include "compact.cuh"
