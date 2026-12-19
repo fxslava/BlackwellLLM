@@ -181,6 +181,14 @@ public:
     }
 
 #ifdef BLACKWELL_QSA_RESEARCH
+    // A separate pool for the singleton ablation. CPU work reads immutable
+    // leases and returns provisional down rows. Only the owner scatters.
+    void enable_singletons() {
+        if (tile_active_ || hybrid() || !batch_) throw std::logic_error("Invalid CPU queue");
+        for (auto& team : singleton_) team = std::make_unique<cpu::Team>(1);
+    }
+    auto& singleton_teams() { return singleton_; }
+    void touch_singleton(size_t layer, int id) { cache_.touch_host(layer,id); }
     void prepare_layer(size_t layer, std::stop_token stop) { cache_.prepare_layer(layer,stop); }
     template<class Consume>
     void dispatch_wide(size_t layer, std::span<const int> ids, std::span<const Cache::RowUse> usage,
@@ -218,6 +226,9 @@ private:
     }
 
     friend class DecoderSession;
+#ifdef BLACKWELL_QSA_RESEARCH
+    std::array<std::unique_ptr<cpu::Team>,4> singleton_;
+#endif
     bool tile_active_ = false;
     size_t experts_;
     std::unique_ptr<Batch> batch_;

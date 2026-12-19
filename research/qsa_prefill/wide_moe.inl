@@ -34,17 +34,49 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
         auto cursor = offset;
         for (int i=start; i<end; ++i) order[cursor[selected[i]]++]=i;
         check(cudaMemcpy(permutation,order.data(),(end-start)*sizeof(int),cudaMemcpyHostToDevice));
+        // Reserve late singleton misses first so earlier GPU groups can run
+        // during CPU execution. A failed layer drains every outstanding lease.
+        struct Jobs {
+            std::array<std::future<cpu::Result>,4> pending;
+            std::array<int,4> ids{-1,-1,-1,-1};
+            ~Jobs() { for (auto& f:pending) if (f.valid()) f.wait(); }
+        } jobs;
+        auto& teams = experts.singleton_teams();
+        size_t active = 0;
+        if (group && teams[0]) {
+            QSA_RANGE("QSA.singleton_submit");
+            std::array<float,H> host;
+            for (int id=255; id>=0 && active<teams.size(); --id) {
+                if (offset[id+1]-offset[id]!=1 || experts.on_device(layer,id)) continue;
+                check(cudaMemcpy(host.data(),x+(order[offset[id]]/8)*H,sizeof(host),cudaMemcpyDeviceToHost));
+                jobs.ids[active] = id;
+                jobs.pending[active] = teams[active]->submit(experts.lease_host(layer,id),host,
+                                                             cpu::Isa::native,stop);
+                ++active;
+            }
+        }
         for (int id=0; id<256;) {
+            if (active && jobs.ids[active-1]==id) {
+                QSA_RANGE("QSA.singleton_join");
+                auto result = jobs.pending[--active].get();
+                experts.touch_singleton(layer,id);
+                check(cudaMemcpy(down,result.down.data(),H*sizeof(float),cudaMemcpyHostToDevice));
+                portable::scatter_rows(down,routed,scores,permutation+offset[id],1,nullptr);
+                check(cudaGetLastError());
+                ++id;
+                continue;
+            }
             std::array<int,batch> demand{};
             std::array<Cache::RowUse,batch> usage{};
             size_t count = 0;
             for (; id<256 && count<batch; ++id) {
+                if (active && jobs.ids[active-1]==id) break;
                 const auto n = offset[id+1]-offset[id];
                 if (!n) continue;
                 demand[count] = id;
                 usage[count++] = {unsigned(n),unsigned(order[offset[id+1]-1]/8)};
             }
-            if (!count) break;
+            if (!count) continue;
             check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
             experts.dispatch_wide(layer,{demand.data(),count},{usage.data(),count},
                 [&](size_t j,const uint8_t* record) {
