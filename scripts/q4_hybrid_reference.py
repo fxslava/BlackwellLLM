@@ -72,8 +72,12 @@ def main():
         observed = quant(key, "product", product, scales[0])
         reference = quant(key, "reference_product", p, scales[0])
         if not np.array_equal(observed, reference):
-            print(key, "product rounding crossed boundary at block",
-                  np.argwhere(observed != reference)[0][0])
+            block, field = map(int, np.argwhere(observed != reference)[0])
+            region = slice(block*16, (block+1)*16)
+            print(key, "product rounding crossed boundary at block", block,
+                  "scale/code byte", field, "CPU", observed[block, field],
+                  "FP64", reference[block, field], "CPU inputs", product[region].tolist(),
+                  "FP64 inputs", p[region].tolist())
         return down, d
 
     def capture(t, layer, name, n, dtype="<f4"):

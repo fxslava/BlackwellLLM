@@ -81,7 +81,8 @@ def linear_attention(x, weight, math=None):
         normalized = output * math.rsqrt(math.tree(output * output) / 128 + 1e-6)[..., None]
     else:
         normalized = output / np.sqrt((output * output).mean(axis=-1, keepdims=True) + 1e-6)
-    y = normalized * weight("norm.weight") * activate(z)
+    # output_gate_type controls the GDN output, hidden_act controls the convolution.
+    y = normalized * weight("norm.weight") * (math.sig(z) if math else sigmoid(z))
     return dot(y.reshape(len(x), -1), weight("out_proj.weight"))
 
 
