@@ -291,3 +291,91 @@ host synchronization per row or per page is needed.
 Independent reviewer and architect approved the single-sequence private design.
 The lead accepted A1–A5 after the fresh three-policy BF16 baseline and 101/101
 weight-free controls. See Golden QSA_TESTS.md for the separate failed gates.
+
+## A6. Page service and initial implementation review
+
+Approved the shared storage owner's internal PageStore API in
+src/core/kv_pages.h. Geometry carries layers, capacity, page_rows,
+row_bytes, packed_row_bytes, tile_rows and RAM backing. Construct with
+checked Budget and one stream. One writer encloses begin(start, rows),
+append(layer, absolute_position), describe(layer, end_exclusive,
+allow_packed, host_table), seal(pack), stream completion and commit in
+one exception boundary. On any failure, including a partial begin, call
+cancel and check drain status. Reset invalidates bindings. External readers
+lease immutable committed extents until their last consumer completes.
+The storage permission allow_packed comes from the caller's phase.
+Reusing one layer of GPU staging serializes H2D with that stream's compute.
+A RAM history may be staged again on each visit. Profile these costs.
+
+Independent source review approved the initial PageStore, paged BF16
+kernel and INT8 packing design for tests. Keep codec scale arithmetic
+gradual even when the scale is subnormal and reconstruction is normal.
+Keep native attention fast-math settings for parity, isolating the
+reader's RN scale multiplication from flushing. Device tests, integration,
+mixed reading and performance remain separate gates.
+
+## A7. Combined review and measured performance change
+
+Approved private DecoderSession KvMode selection, explicit phase tagging
+in Generation replay, 16-row QsaCache adapter and transactional state
+integration. Session owns the storage lifetime through DecoderState.
+The shared store handles page identity, bytes, transfers and publication.
+The adapter supplies QSA layout, admission and phase. The decoder keeps
+its index and recurrent planes. The payload replaces the two dense float
+planes. One tile admits up to 64 rows. Full-model work within a tile still
+runs one decoder row at a time. This is not a batched full-model speedup.
+Legacy GQA and indexer code remain independent controls. GQA compatibility
+is limited to its existing managers and layouts.
+
+Approved separate BF16 and mixed reader paths within specialized selected
+attention, including the codec-local scale multiply with gradual underflow.
+Prefill rejects reconstructed and packed views. Both paths use the same
+mask, reduction order and probability casts. Original pages outlive their
+derived representations for continuation. The Golden harness isolates
+mode-specific captures and preserves native failures. Its FP32 projection
+probe checks real selected IDs. Timings alone cannot validate a mixed
+sparse run. A four-row prefix cannot exercise restore after a compressed
+read. Certification requires separate tests for those cases.
+
+The lead reported roughly 689 us paged versus 145 us contiguous at 2055.
+Approved moving V descriptor and format dispatch outside the inner token
+loop to reduce repeat work without changing absolute token order or
+allocating scratch. Approved the private qwen4 function
+paged_active_blocks(kv::Phase, int*) returning cudaError_t, noexcept, for
+Golden's explicit performance probe. Use the actual specialization's
+256-thread block and zero dynamic shared bytes. Reject invalid phase or
+null destination. This query gives theoretical active blocks per SM, not
+achieved occupancy. Require renewed parity, failure cases and timings
+before any claim of improvement. Keep profiler and traffic reports
+separate. Count packed-page status D2H along with payload and attention
+status transfers.
+
+## A8. Final independent Wave 3 architecture review
+
+Source review covers the combined private changes against Engine 7af909c
+and Golden fa72da4, including the A7 follow-up. The lead reported 109/109
+Engine checks and both Golden indexer modes passing 13 probes with mixed
+verification at 2055. These decisions address implementation boundaries
+and test design. Runtime results and release decisions remain separate.
+
+| Subsystem | Architecture decision | Evidence and scope |
+|---|---|---|
+| Common contract and dispatch | APPROVE | Borrowed descriptors, explicit phase and host admission. Specialized launches remain separate. No per-page virtual calls |
+| Storage and lifecycle | APPROVE | Single page owner, checked arenas, versioned physical slots, lease retention, tail COW, transactional publication and cancellation |
+| Residency and telemetry | APPROVE | Pinned sealed originals, bounded staging and same-stream ordering. Status D2H now includes one int per packed page. The lifecycle test counts successful and failed tickets |
+| GQA compatibility | APPROVE | Unchanged paged flash and gated full-attention kernels and managers. Their existing layouts and limits remain explicit. No claim of GQA consuming QSA descriptors |
+| Indexer | APPROVE | Independent raw tail and completed keys. Golden compares both projection modes at 1, 3, 4, 5 and 2047 through 2055, with fresh versus ragged native replay |
+| Dedicated QSA and BF16 | APPROVE | Unique causal membership, grouped head mapping, one FP32 denominator, native BF16 casts and original-only prefill |
+| INT8 codec | APPROVE | Separate completed-page output, independent scales, RN reconstruction, checked publication and original retention |
+| Mixed decode | APPROVE | Page-major V loop advances by visible rows, skips zero weights and keeps absolute order and one accumulator. Golden independently reconstructs 2048 sealed rows and retains seven original rows at 2055 |
+| Chunked prefill, recurrence and generation replay | APPROVE | Single tile commit and explicit decode phase. Engine checks original continuation after mixed reads in four modes. Golden sealed_recovery injects failure after committed decode and compares retry with a clean phase-matched trajectory |
+| Performance instrumentation | APPROVE | Phase-specific occupancy query, null and unknown-phase checks, correct 256-thread launch geometry and no invocation in the hot path |
+| Golden separation | APPROVE | Isolated mode captures, distinct timing and correctness probes, preserved controls and matched replay comparison |
+
+No remaining architectural blocker for the private checkpoint. The page
+service still stages RAM on the compute stream and allocates an alternate
+device payload in INT8 modes. It does not establish overlap or net memory
+savings. The decoder still executes rows serially within a tile. The
+occupancy query gives a theoretical bound. Performance, native numerical
+parity, quality and public rollout require their own gates. Keep public
+generation guarded.

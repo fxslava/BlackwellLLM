@@ -173,10 +173,11 @@ struct Step {
         auto* qg = tmp.take(D);
         auto* q = tmp.take(4096);
         auto* gate = tmp.take(4096);
-        // Append directly in token-major order. KV slots beyond the committed
-        // prefix are invisible until the caller commits this step.
-        auto* k = state.k(layer) + position*512;
-        auto* v = state.v(layer) + position*512;
+        // Paged storage only needs temporary FP32 projection outputs.
+        auto* cache = state.cache();
+        if (cache && !native) throw std::logic_error("Paged QSA requires BF16");
+        auto* k = cache ? tmp.take(512) : state.k(layer) + position*512;
+        auto* v = cache ? tmp.take(512) : state.v(layer) + position*512;
         project(base+"q_proj", x, qg, D);
         project(base+"k_proj", x, k, 512);
         project(base+"v_proj", x, v, 512);
@@ -210,13 +211,17 @@ struct Step {
             {tmp.take(groups),groups}, {ids,2051}}, nullptr, native));
         emit("index_ids", ids, 2051);
         auto* out = tmp.take(4096);
-        SelectedAttention attention{position, 1, c, {q,4096}, {state.k(layer),size_t(c)*512},
-            {state.v(layer),size_t(c)*512}, {ids,2051}, {out,4096}};
-        if (numpy) portable::attend(attention,gate);
-        else if (native) check(launch_selected_attention(attention, nullptr, {gate,4096}));
-        else {
-            check(launch_selected_attention(attention, nullptr));
-            launch_gate_sigmoid_mul(out, gate, 4096);
+        if (cache) {
+            cache->attend(layer/4,position,k,v,q,ids,gate,out);
+        } else {
+            SelectedAttention attention{position, 1, c, {q,4096}, {state.k(layer),size_t(c)*512},
+                {state.v(layer),size_t(c)*512}, {ids,2051}, {out,4096}};
+            if (numpy) portable::attend(attention,gate);
+            else if (native) check(launch_selected_attention(attention, nullptr, {gate,4096}));
+            else {
+                check(launch_selected_attention(attention, nullptr));
+                launch_gate_sigmoid_mul(out, gate, 4096);
+            }
         }
         check(cudaGetLastError());
         project(base+"o_proj", out, result, H, 4096);

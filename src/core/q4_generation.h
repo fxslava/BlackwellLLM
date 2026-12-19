@@ -85,11 +85,12 @@ public:
         struct Guard { bool& active; ~Guard() { active = false; } } guard{active_};
         active_ = true;
         size_t used = committed_, sent = 0;
-        auto append = [&](uint32_t id, HybridMode mode) {
+        auto append = [&](uint32_t id, HybridMode mode, kv::Phase phase) {
+            phases_[used] = phase;
             ids_[used] = id;
             modes_[used++] = mode;
         };
-        for (auto id : prompt) append(id, prefill);
+        for (auto id : prompt) append(id, prefill, kv::Phase::prefill);
         auto flush = [&](size_t count) {
             while (sent < count) {
                 check();
@@ -105,7 +106,7 @@ public:
             for (size_t step = 0; step < max_new; ++step) {
                 check();
                 const auto id = select(next,temperature,top_p,top_k,rng);
-                append(id,decode);
+                append(id,decode,kv::Phase::decode);
                 if (is_eos(id)) {
                     result.eos = true;
                     result.terminal = id;
@@ -125,7 +126,7 @@ public:
                 }
                 check();
                 next = session_.run(std::span(ids_).subspan(used-1,1),
-                    reader_,hash_,scale_,experts_,weights_,trace,stop);
+                    reader_,hash_,scale_,experts_,weights_,trace,stop,kv::Phase::decode);
                 if (result.eos || result.stopped) break;
             }
             flush(result.tokens.size());
@@ -154,9 +155,16 @@ private:
         session_.reset();
         for (size_t i = 0; i < committed_;) {
             size_t end = i+1;
-            while (end < committed_ && modes_[end] == modes_[i]) ++end;
             experts_.set_mode(modes_[i]);
-            session_.run_prompt(std::span(ids_).subspan(i,end-i),reader_,hash_,scale_,experts_,weights_);
+            // Replaying a decode as prefill would change K/V and recurrent
+            // state whenever a compressed page influenced that token.
+            if (phases_[i] == kv::Phase::decode) {
+                session_.run(std::span(ids_).subspan(i,1),reader_,hash_,scale_,experts_,weights_,
+                             {},{},kv::Phase::decode);
+            } else {
+                while (end < committed_ && phases_[end] == phases_[i] && modes_[end] == modes_[i]) ++end;
+                session_.run_prompt(std::span(ids_).subspan(i,end-i),reader_,hash_,scale_,experts_,weights_);
+            }
             i = end;
         }
         healthy_ = true;
@@ -199,6 +207,7 @@ private:
     std::vector<uint32_t> ranks_;
     std::array<uint32_t,limit> ids_{};
     std::array<HybridMode,limit> modes_{};
+    std::array<kv::Phase,limit> phases_{};
     size_t committed_ = 0;
     bool healthy_ = true, active_ = false;
 };

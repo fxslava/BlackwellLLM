@@ -2,6 +2,7 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 
 #include "device_buffer.h"
+#include "q4_cache.h"
 #include "q4_decoder.h"
 #include "q4_ngram.h"
 
@@ -18,9 +19,9 @@ class DecoderState {
     static constexpr size_t ple_size = 9 * 8192;
     static constexpr size_t mutable_size = history + 2 * ple_size;
 
-    static size_t plane(int capacity) {
+    static size_t plane(int capacity, bool paged = false) {
         if (capacity < 4 || capacity > 4096) throw std::invalid_argument("Q4 context");
-        return size_t(capacity) * 1024 + size_t(capacity / 4) * 128;
+        return (paged ? 0 : size_t(capacity) * 1024) + size_t(capacity / 4) * 128;
     }
     static int full(int layer) {
         if (layer < 0 || layer >= 40 || layer % 4 != 3) throw std::out_of_range("Q4 full layer");
@@ -30,6 +31,7 @@ class DecoderState {
     int capacity_;
     PrefixCursor cursor_;
     DeviceBuffer<float> appended_, live_, pending_;
+    std::unique_ptr<QsaCache> cache_;
     NgramHistory ids_;
     size_t phase_ = 0;
     bool valid_ = false, active_ = false;
@@ -39,15 +41,18 @@ public:
         return (10 * plane(capacity) + 2 * mutable_size) * sizeof(float);
     }
 
-    explicit DecoderState(int capacity)
+    explicit DecoderState(int capacity, KvMode mode = KvMode::legacy)
         : capacity_(capacity), cursor_(size_t(capacity), 1),
-          appended_(10 * plane(capacity)), live_(mutable_size), pending_(mutable_size) {
+          appended_(10 * plane(capacity, mode != KvMode::legacy)),
+          live_(mutable_size), pending_(mutable_size) {
+        if (mode != KvMode::legacy) cache_ = std::make_unique<QsaCache>(capacity, mode);
         reset();
     }
 
     void reset() {
         if (active_) throw std::logic_error("Active Q4 chunk");
         valid_ = false;
+        if (cache_) cache_->reset();
         live_.zero();
         CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
         cursor_.reset();
@@ -64,9 +69,16 @@ public:
         return pending_.get() + size_t(layer - layer / 4) * linear_size;
     }
     float* conv(int layer) { return recurrent(layer) + recurrent_size; }
-    float* k(int layer) { return appended_.get() + full(layer) * plane(capacity_); }
+    QsaCache* cache() const { return cache_.get(); }
+    float* k(int layer) {
+        if (cache_) throw std::logic_error("No dense KV plane");
+        return appended_.get() + full(layer) * plane(capacity_);
+    }
     float* v(int layer) { return k(layer) + capacity_ * 512; }
-    float* keys(int layer) { return v(layer) + capacity_ * 512; }
+    float* keys(int layer) {
+        if (cache_) return appended_.get() + full(layer)*plane(capacity_,true);
+        return v(layer) + capacity_ * 512;
+    }
     float* tail(int layer) { return pending_.get() + tails + full(layer) * 384; }
     float* ple() { return pending_.get() + history + phase_ * ple_size; }
     float* next_ple() { return pending_.get() + history + (1 - phase_) * ple_size; }
@@ -74,12 +86,13 @@ public:
     // One callback runs all layers of one token. A throw rolls back the
     // entire chunk, including earlier tokens. No partial position is exposed.
     template<class Step>
-    void run(std::span<const uint32_t> ids, Step&& step) {
+    void run(std::span<const uint32_t> ids, Step&& step, kv::Phase phase = kv::Phase::prefill) {
         if (!valid_ || active_) throw std::logic_error("Unavailable Q4 state");
         for (auto id : ids) if (id >= 248320) throw std::out_of_range("Q4 token");
         cursor_.begin(ids.size());
         active_ = true;
         try {
+            if (cache_) cache_->begin(position(),ids.size(),phase);
             phase_ = 0;
             CUDA_CHECK_THROW(cudaMemcpyAsync(pending_.get(), live_.get(), live_.size_bytes(),
                                             cudaMemcpyDeviceToDevice, nullptr));
@@ -90,13 +103,16 @@ public:
             if (phase_)
                 CUDA_CHECK_THROW(cudaMemcpyAsync(next_ple(), ple(), ple_size * sizeof(float),
                                                 cudaMemcpyDeviceToDevice, nullptr));
+            if (cache_) cache_->seal();
             CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+            if (cache_) cache_->commit();
             cursor_.finish_layer(0); // whole chunk is the sole commit unit
             std::swap(live_, pending_);
             ids_.append(ids);
             active_ = false;
         } catch (...) {
             valid_ = cudaStreamSynchronize(nullptr) == cudaSuccess;
+            if (cache_ && !cache_->cancel()) valid_ = false;
             cursor_.cancel();
             active_ = false;
             throw;

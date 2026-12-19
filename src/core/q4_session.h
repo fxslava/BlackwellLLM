@@ -11,7 +11,7 @@ namespace blackwell::qwen4 {
 // One tile in flight. Legacy compute explicitly joins optional expert batches.
 // run() drains both producer and consumer before returning or recycling storage.
 class DecoderSession {
-    static constexpr size_t tile = 64;
+    static constexpr size_t tile = QsaCache::tile;
     static constexpr size_t row = 2048;
     static uint64_t next_sequence() {
         static std::atomic<uint64_t> next{1};
@@ -29,8 +29,11 @@ class DecoderSession {
     bool healthy_ = true, running_ = false;
 
 public:
-    explicit DecoderSession(int capacity, Arithmetic arithmetic = Arithmetic::ordered)
-        : arithmetic_(arithmetic), state_(capacity) {
+    explicit DecoderSession(int capacity, Arithmetic arithmetic = Arithmetic::ordered,
+                            KvMode mode = KvMode::legacy)
+        : arithmetic_(arithmetic), state_(capacity,mode) {
+        if (mode != KvMode::legacy && arithmetic != Arithmetic::bf16)
+            throw std::invalid_argument("Paged QSA requires BF16");
         if (arithmetic != Arithmetic::ordered && arithmetic != Arithmetic::numpy && arithmetic != Arithmetic::bf16)
             throw std::invalid_argument("Unsupported Q4 arithmetic");
         CUDA_CHECK_THROW(cudaGetDevice(&device_));
@@ -56,7 +59,15 @@ public:
     }
     size_t position() const { return state_.position(); }
     int capacity() const { return state_.capacity(); }
-    size_t pinned_bytes() const { return staging_.capacity(); }
+    kv::Traffic kv_stats() const {
+        return state_.cache() ? state_.cache()->stats() : kv::Traffic{};
+    }
+    // K/V only. The indexer and recurrent state are independent of representation.
+    kv::Budget kv_budget() const {
+        if (auto* cache = state_.cache()) return cache->budget();
+        return {size_t(capacity())*10*1024*sizeof(float),0,0};
+    }
+    size_t pinned_bytes() const { return staging_.capacity()+kv_budget().pinned; }
 
     // PLE reads use existing tiles. Decoder work stays causal and token-wise.
     // Each tile commits separately. The generation owner restores the prior
@@ -83,7 +94,9 @@ public:
     const float* run(std::span<const uint32_t> ids, NgramReader& reader,
                      const NgramHash& hash, float scale, ExclusiveExperts& experts,
                      const WeightLookup& weights, const Trace& trace = {},
-                     std::stop_token stop = {}) {
+                     std::stop_token stop = {}, kv::Phase phase = kv::Phase::prefill) {
+        if (phase != kv::Phase::prefill && !(phase == kv::Phase::decode && ids.size() == 1))
+            throw std::invalid_argument("Q4 decode requires one token");
         if (running_ || experts.tile_active_) throw std::logic_error("Active Q4 session");
         struct Guard {
             bool& active;
@@ -130,7 +143,7 @@ public:
                 result = forward_one(int(ids[i]), p, state_, experts, weights, rows_.get() + i*row,
                                      scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop);
                 check();
-            });
+            },phase);
         } catch (...) {
             if (producer.valid()) producer.wait();
             healthy_ = false;

@@ -34,7 +34,10 @@ add_library(blackwell_kernels STATIC ${SOURCES})
 option(BLACKWELL_Q4_DRAFTS "Private synthetic Qwen4 operator experiments" OFF)
 if(BLACKWELL_Q4_DRAFTS)
     target_compile_definitions(blackwell_kernels PRIVATE BLACKWELL_Q4_DRAFTS)
-    target_sources(blackwell_kernels PRIVATE q4_gemm.cu q4_mix.cu q4_ple.cu q4_indexer.cu q4_portable.cu)
+    target_sources(blackwell_kernels PRIVATE q4_gemm.cu q4_mix.cu q4_ple.cu q4_indexer.cu q4_portable.cu
+        kv_int8.cu q4_paged_attention.cu)
+    # Override the target fast-math FTZ default for per-vector scale arithmetic.
+    set_source_files_properties(kv_int8.cu PROPERTIES COMPILE_OPTIONS "--ftz=false")
 endif()
 
 # --- Настройки для библиотеки ядер (blackwell_kernels) ---
