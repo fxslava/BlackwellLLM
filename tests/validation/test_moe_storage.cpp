@@ -364,6 +364,59 @@ TEST_F(Q4CudaMigration, ReplicaRollbackAndOneSlotReuse) {
         ASSERT_EQ(data[i],ids[i/64]*64 + i%64);
 }
 
+TEST_F(Q4CudaMigration, ReplicaSerialStreamFirstDemandAndRetry) {
+    constexpr size_t count = 2, layers = 3, slots = 2*count+1;
+    ExpertCache::Preload source{layers*count,count,64,layers*count*64,
+        [](size_t key, std::span<uint8_t> dst) {
+            std::fill(dst.begin(),dst.end(),static_cast<uint8_t>(key));
+        }};
+    ExpertCache::MigrationConfig cfg{1};
+    cfg.serial = cfg.replicate = true;
+    EXPECT_THROW(ExpertCache(source,slots,cfg),std::invalid_argument);
+    cfg.stream_layers = cfg.eager = true;
+    EXPECT_THROW(ExpertCache(source,slots,cfg),std::invalid_argument);
+    cfg.eager = false;
+    ExpertCache cache(source,slots,cfg);
+    const std::array<int,1> ids{1};
+    cache.begin_token(1);
+    cache.prepare_layer(0);
+    cache.begin_token(2); // drains any prior worker
+    EXPECT_EQ(cache.stats().stream_bytes,0u);
+
+    cache.prepare_layer(0);
+    std::stop_source stop;
+    EXPECT_THROW(cache.migrate(0,ids,stream,[&](size_t,const uint8_t*) {
+        stop.request_stop();
+    },stop.get_token()),blackwell::OperationCancelled);
+    EXPECT_EQ(cache.stats().stream_bytes,count*64); // no speculative next layer
+    EXPECT_EQ(cache.stats().stream_useful_bytes,0u);
+
+    cache.begin_token(3);
+    CudaVector<uint8_t> captured(layers*64);
+    const auto noop = [](size_t,const uint8_t*) {};
+    for (size_t layer = 0; layer < layers; ++layer) {
+        cache.prepare_layer(layer);
+        cache.migrate(layer,ids,stream,[&](size_t,const uint8_t* src) {
+            EXPECT_EQ(cudaMemcpyAsync(captured.d_ptr+layer*64,src,64,
+                                      cudaMemcpyDeviceToDevice,stream),cudaSuccess);
+        });
+        cache.migrate(layer,ids,stream,noop); // same bank, no second upload
+    }
+    cache.begin_token(3);
+    cache.migrate(0,ids,stream,noop); // decode still uses persistent demand
+    EXPECT_TRUE(cache.on_device(0,1));
+    EXPECT_EQ(cache.stats().transient_slots,2*count);
+    EXPECT_EQ(cache.stats().stream_bytes,(layers+1)*count*64);
+    EXPECT_EQ(cache.stats().stream_useful_bytes,layers*64);
+    EXPECT_EQ(cache.stats().upload_bytes,((layers+1)*count+1)*64);
+    EXPECT_EQ(cache.stats().download_bytes,0u);
+    cache.clear();
+    std::vector<uint8_t> data;
+    captured.download(data);
+    for (size_t i = 0; i < data.size(); ++i)
+        ASSERT_EQ(data[i],(i/64)*count + 1);
+}
+
 TEST_F(Q4CudaMigration, ReplicaLayerStreamCancelRetryAndDecodeRetention) {
     constexpr size_t count = 19, layers = 5, slots = 2*count+1;
     ExpertCache::Preload source{layers*count,count,64,layers*count*64,
