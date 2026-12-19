@@ -375,6 +375,7 @@ TEST_F(Q4CudaMigration, ReplicaLayerStreamCancelRetryAndDecodeRetention) {
     EXPECT_THROW(ExpertCache(source,slots,cfg),std::invalid_argument);
     cfg.replicate = true;
     EXPECT_THROW(ExpertCache(source,slots-1,cfg),std::invalid_argument);
+    cfg.eager = true;
     ExpertCache cache(source,slots,cfg);
     EXPECT_EQ(cache.pinned_bytes(),16*64u);
     EXPECT_EQ(cache.device_bytes(),slots*64u);
