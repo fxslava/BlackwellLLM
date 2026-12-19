@@ -401,3 +401,9 @@ See [held-out decoder verification and results](HYBRID.md), the
 [GPU-only control](HYBRID_BASELINE.md) and [independent component replay](HYBRID_REFERENCE.md).
 The hybrid modes exist only in the private draft build. Keep the synchronous
 control capture separate from connected trial files.
+
+## Paired development checkpoint
+
+Use [DEVELOP.md](DEVELOP.md) for candidate revisions, source provenance,
+explicit CPU ISA selection and independent replay against each source
+baseline. Keep private development admission distinct from public release.
