@@ -21,7 +21,7 @@ enum class KvMode { legacy, gpu, ram, gpu_int8, ram_int8 };
 // Check dispatch before either decoder or page storage starts allocating.
 inline bool qsa_research_path(QsaPath path, KvMode mode) {
     if (path == QsaPath::normal) return false;
-    if ((path != QsaPath::physical && path != QsaPath::pointer) || mode != KvMode::gpu)
+    if ((path != QsaPath::physical && !compact_path(path)) || mode != KvMode::gpu)
         throw std::invalid_argument("QSA study requires a known path and original GPU BF16");
     return true;
 }
@@ -167,9 +167,9 @@ public:
                    const float* q, const int* ids, const float* gate, float* out,
                    std::span<float> scratch, QsaPath path) {
         if (rows < 1 || rows > 8 || position < 0 || position > int(geometry_.capacity)-rows ||
-            (path != QsaPath::physical && path != QsaPath::pointer) ||
+            (path != QsaPath::physical && !compact_path(path)) ||
             geometry_.ram || geometry_.packed_row_bytes ||
-            scratch.size_bytes() < (path == QsaPath::pointer ? size_t(rows)*8720 :
+            scratch.size_bytes() < (compact_path(path) ? size_t(rows)*8720 :
                 geometry_.capacity*16*sizeof(float))) throw std::invalid_argument("QSA tile");
         size_t count;
         {
@@ -180,7 +180,7 @@ public:
         QSA_RANGE("QSA.attention");
         // Only BF16 originals are admitted. Decode still retains its explicit
         // transaction phase and one-row restriction in DecoderSession.
-        const int stride = path == QsaPath::pointer ? rows : 1;
+        const int stride = compact_path(path) ? rows : 1;
         const size_t t = size_t(stride);
         for (int i=0; i<rows; i+=stride) {
             const size_t pages = stride == rows ? count : size_t(1+(position+i)/page_rows);
@@ -188,6 +188,7 @@ public:
                 {table_.get(),pages},{q+i*4096,t*4096},{ids+i*2051,t*2051},
                 {gate+i*4096,t*4096},{out+i*4096,t*4096},phase_,{invalid_.get(),1}};
             if (path == QsaPath::pointer) pointed(op,scratch.data(),nullptr);
+            else if (path == QsaPath::intra_heads) intra(op,scratch.data(),nullptr);
             else physical(op,scratch.data(),nullptr);
             CUDA_CHECK_THROW(cudaGetLastError());
         }

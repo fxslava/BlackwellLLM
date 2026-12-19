@@ -32,7 +32,7 @@ void connected_full(const float* x, float* result, Scratch tmp, int rows) const 
     check(connected_indexer({position,rows,c,{iqk,t*640},
         weight(base+"indexer.q_layernorm.weight",128),weight(base+"indexer.k_layernorm.weight",128),
         {tmp.take(t*512),t*512},{state.keys(layer),groups*128},{state.tail(layer),384},
-        {tmp.take(t*groups),t*groups},{ids,t*2051}},state.path()==QsaPath::pointer));
+        {tmp.take(t*groups),t*groups},{ids,t*2051}},compact_path(state.path())));
     for (int i=0; i<rows; ++i) emit("index_ids",ids+i*2051,2051);
     auto* out = tmp.take(t*4096);
     cache->connected(layer/4,position,rows,k,v,q,ids,gate,out,tmp.free,state.path());

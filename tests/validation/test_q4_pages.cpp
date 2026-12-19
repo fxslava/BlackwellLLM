@@ -210,12 +210,12 @@ void replay_pages(cudaStream_t stream, int tokens, int packed_mask) {
     result.download(actual);
 
 #ifdef BLACKWELL_QSA_RESEARCH
-    // Both connected readers must reproduce every BF16 boundary on these
+    // All connected readers must reproduce every BF16 boundary on these
     // reversed pages. The FP64 oracle below checks the common output.
     if (!packed_mask) {
         CudaVector<float> scratch(size_t(tokens)*8720/sizeof(float));
         ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
-        for (auto reader : {::physical,::pointed}) {
+        for (auto reader : {::physical,::pointed,::intra}) {
             ASSERT_EQ(cudaMemsetAsync(result.d_ptr,0xff,width*sizeof(float),stream),cudaSuccess);
             ASSERT_EQ(cudaMemsetAsync(scratch.d_ptr,0xff,scratch.num_elements*sizeof(float),stream),cudaSuccess);
             reader(op,scratch.d_ptr,stream);
@@ -353,7 +353,7 @@ TEST(Q4CpuPages, GeometryAndAdmissionAreCheckedBeforeAllocation) {
     };
     reject(4,KvMode::gpu,static_cast<QsaPath>(-1));
     reject(4097,KvMode::gpu,QsaPath::normal);
-    for (const auto path : {QsaPath::physical,QsaPath::pointer}) {
+    for (const auto path : {QsaPath::physical,QsaPath::pointer,QsaPath::intra_heads}) {
         for (const auto mode : {KvMode::legacy,KvMode::ram,KvMode::gpu_int8,KvMode::ram_int8})
             reject(4,mode,path);
         reject(65537,KvMode::gpu,path);

@@ -182,4 +182,5 @@ cudaError_t launch_paged_attention(PagedAttention op, cudaStream_t stream) noexc
 
 #ifdef BLACKWELL_QSA_RESEARCH
 #include "../../research/qsa_prefill/physical.cu"
+#include "../../research/qsa_prefill/intra.cuh"
 #endif
