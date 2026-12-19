@@ -50,5 +50,13 @@ def summarize(path):
 
 
 if __name__ == "__main__":
-    for sample in sorted(Path("out").glob("connected-*-[1-6].csv")):
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bf16", action="store_true", help="Read only BF16 connected captures")
+    args = parser.parse_args()
+    root = Path("out/bf16" if args.bf16 else "out")
+    samples = sorted(root.glob("connected-*-[1-6].csv"))
+    if not samples:
+        raise SystemExit(f"No connected captures in {root}")
+    for sample in samples:
         summarize(sample)

@@ -153,9 +153,13 @@ TEST(Q4Stage, Decoder) {
     const auto root = env_or("BLACKWELL_Q4_MODEL", "");
     if (root.empty()) GTEST_SKIP() << "Opt-in Q4 decoder";
     const bool numpy = env_or("BLACKWELL_Q4_NUMPY", "") == "1";
+    const auto bf16_flag = env_or("BLACKWELL_Q4_BF16", "0");
+    ASSERT_TRUE(bf16_flag=="0" || bf16_flag=="1");
+    const bool native=bf16_flag=="1";
+    ASSERT_FALSE(native && numpy);
     if (numpy) { ASSERT_NE(env_or("BLACKWELL_Q4_BASELINE",""), "1"); }
     const auto directory = std::filesystem::current_path() / "out" /
-                           (numpy ? "q4-portable" : "q4-decoder");
+                           (native ? "bf16" : numpy ? "q4-portable" : "q4-decoder");
     std::cout << "capture=" << directory << std::endl;
     std::filesystem::create_directories(directory);
     const bool generation=env_or("BLACKWELL_Q4_GENERATE","")=="1";
@@ -173,6 +177,11 @@ TEST(Q4Stage, Decoder) {
     if (async) {
         ASSERT_FALSE(numpy);
         ASSERT_TRUE(replay_only);
+    }
+    if (native) {
+        ASSERT_TRUE(async && (generation || env_or("BLACKWELL_Q4_CONNECTED","0")=="1"));
+        ASSERT_FALSE(routes);
+        ASSERT_NE(env_or("BLACKWELL_Q4_BASELINE","0"), "1");
     }
     if (generation) {
         ASSERT_TRUE(async && !routes && !numpy && policy=="hybrid");
@@ -220,7 +229,7 @@ TEST(Q4Stage, Decoder) {
                        : std::make_unique<ExclusiveExperts>(source,slots);
     auto& experts = *owner;
     ASSERT_EQ(experts.device_bytes(),slots*Nvfp4Record::stride);
-    DecoderSession session(context,numpy);
+    DecoderSession session(context, native ? Arithmetic::bf16 : numpy ? Arithmetic::numpy : Arithmetic::ordered);
     const WeightLookup lookup = [&](const std::string& key) {
         const auto& w = weights.dense.at(key);
         return MixView<const Bf16>{w.get(),w.count()};
@@ -258,7 +267,7 @@ TEST(Q4Stage, Decoder) {
                 {727,31456,19490,1590,198,262,460,2542,3553,348,1857,364,1857,11,869,303,12867,19490,578},
                 {2229,5257,16821,3656,52225,13,188853,172507,156975,171149,150438,68335,30}};
             using Clock = std::chrono::steady_clock;
-            const auto stem = std::string("out/connected-")+path_mode+"-"+std::to_string(hybrid.teams);
+            const auto stem = std::string(native ? "out/bf16/connected-" : "out/connected-")+path_mode+"-"+std::to_string(hybrid.teams);
             std::ofstream tokens_csv(stem+".csv"), layers(stem+"-layers.csv");
             tokens_csv << "repeat,seq,t,ms,cpu,hits,misses,upload,download,free_device,peak_ws,commit\n";
             layers << "repeat,seq,t,layer,host_us,cpu,mask,hot,lookup,assignment,input_wait,dispatch,"
@@ -320,7 +329,7 @@ TEST(Q4Stage, Decoder) {
             // Separate replay, covering the historical corpus and the new trials.
             // Experimental paths can never create their own control.
             const bool verify=experts.hybrid();
-            std::fstream ref("out/connected-reference.bin",std::ios::binary |
+            std::fstream ref(native ? "out/bf16/connected-reference.bin" : "out/connected-reference.bin",std::ios::binary |
                 (verify ? std::ios::in : (std::ios::out|std::ios::trunc)));
             ASSERT_TRUE(ref);
             size_t changed=0, routes_changed=0, compared=0, failed=0;

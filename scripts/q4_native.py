@@ -17,7 +17,7 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import (
 
 from check_q4_stage import complete, quantize, read_expert
 from q4_layout import REV, require
-from q4_generation import MODES, OUT, TASKS, read_trace, row_error, scores
+from q4_generation import MODES, OUT, TASKS, read_trace, result_dir, row_error, scores
 
 CAPTURE = OUT / "q4-native.npz"
 TEXT = "model.language_model."
@@ -225,7 +225,8 @@ def run(cases):
         np.savez(CAPTURE, **first, cases=json.dumps(cases), revision=REV, targets=np.concatenate(targets))
 
 
-def compare(cases):
+def compare(cases, bf16=False):
+    results = result_dir(bf16)
     with np.load(CAPTURE) as archive:
         ref = dict(archive)
     require(str(ref["revision"]) == REV and json.loads(str(ref["cases"])) == cases, "Wrong native inputs")
@@ -252,13 +253,14 @@ def compare(cases):
             t0_l0_router=[i, float(a[i]), float(b[i])],
             native_ids=ref["0ids"][0].tolist(), numpy_ids=data["0ids"][0].tolist())
     for mode in MODES:
-        path = OUT / f"generation-{mode}"
+        path = results / f"generation-{mode}"
         require(all(path.with_suffix(s).stat().st_mtime_ns >= cutoff for s in (".trace", ".f32", ".json")),
                 "Stale engine capture")
         run = json.loads(path.with_suffix(".json").read_text())
-        require(run["revision"] == REV and run["policy"] == mode and
+        require(run["arithmetic"] == ("bf16" if bf16 else "ordered") and
+                run["revision"] == REV and run["policy"] == mode and
                 [r["name"] for r in run["runs"]] == expected, "Wrong engine run")
-        log = OUT / f"rel-sig-{mode}.log"
+        log = results / f"rel-sig-{mode}.log"
         require(log.stat().st_mtime_ns >= path.with_suffix(".json").stat().st_mtime_ns and
                 "[  PASSED  ] 1 test" in log.read_text(errors="replace"), f"Unpaired or failed {mode}")
         logits = np.fromfile(path.with_suffix(".f32"), "<f4").reshape(-1, 248320)
@@ -268,17 +270,21 @@ def compare(cases):
         summary[mode]["failed_rows"] = len(errors)
         summary[mode]["first_row_error"] = errors[0] if errors else None
         summary[mode]["first"] = read_trace(path.with_suffix(".trace"), ref, n)
-    (OUT / "native-summary.json").write_text(json.dumps(summary, indent=2))
+    (results / "native-summary.json").write_text(json.dumps(summary, indent=2))
     print(summary)
     if any(summary[m]["first"] or summary[m]["failed_rows"] or summary[m]["top8"] != len(targets) for m in MODES):
-        raise SystemExit("NO-GO: see out/native-summary.json")
+        raise SystemExit(f"NO-GO: see {results / 'native-summary.json'}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run", "compare"))
+    parser.add_argument("--bf16", action="store_true", help="Compare the BF16 engine captures")
     args = parser.parse_args()
     plan = json.loads((OUT / "generation.json").read_text("utf8"))
     cases = [c for c in plan["cases"] if "target" in c]
     require(plan["revision"] == REV and [c["name"] for c in cases] == [t[0] for t in TASKS], "Wrong suite")
-    (run if args.action == "run" else compare)(cases)
+    if args.action == "run":
+        run(cases)
+    else:
+        compare(cases, args.bf16)

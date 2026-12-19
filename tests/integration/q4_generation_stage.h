@@ -50,7 +50,8 @@ void teacher(const Json& cases, const std::string& stem, DecoderSession& session
 void generate_cases(const std::string& root,const std::string& policy, HybridMode mode,
                     DecoderSession& session,NgramReader& reader,Weights& weights,
                     ExclusiveExperts& experts,const WeightLookup& lookup,double init_ms) {
-    const std::string stem="out/generation-"+policy;
+    const bool native=session.arithmetic()==Arithmetic::bf16;
+    const std::string stem=(native ? "out/bf16/generation-" : "out/generation-")+policy;
     std::ifstream file("out/generation.json");
     const auto plan=Json::parse(file);
     const auto& cases=plan.at("cases");
@@ -68,7 +69,7 @@ void generate_cases(const std::string& root,const std::string& policy, HybridMod
         lifecycle(gen,experts,cases.at(0).at("prompt").get<Ids>());
         return;
     }
-    Json report={{"policy",policy},{"init_ms",init_ms},{"revision",plan.at("revision")},
+    Json report={{"policy",policy},{"arithmetic",native ? "bf16" : "ordered"},{"init_ms",init_ms},{"revision",plan.at("revision")},
                  {"pinned",experts.pinned_bytes()+session.pinned_bytes()}};
     for (int repeat=0;repeat<2;++repeat) {
         for (const auto& c : cases) {

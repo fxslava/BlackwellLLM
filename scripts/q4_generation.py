@@ -94,18 +94,24 @@ def independent(case):
         np.savez(OUT / "rel-independent.npz", **rows)
 
 
-def run_modes():
+def result_dir(bf16):
+    return OUT / "bf16" if bf16 else OUT
+
+
+def run_modes(bf16=False):
+    results = result_dir(bf16)
+    results.mkdir(exist_ok=True)
     import subprocess
     # Fresh process per policy. Never reuse parent settings for a different replay.
     base = {k: v for k, v in os.environ.items()
             if not k.startswith("BLACKWELL_Q4_") or k == "BLACKWELL_Q4_MODEL"}
     failed = []
     for mode in ("first", "gpu", "dynamic"):
-        env = dict(base, BLACKWELL_Q4_ASYNC="1", BLACKWELL_Q4_GENERATE="1",
+        env = dict(base, BLACKWELL_Q4_ASYNC="1", BLACKWELL_Q4_GENERATE="1", BLACKWELL_Q4_BF16=str(int(bf16)),
                    BLACKWELL_Q4_REPLAY_ONLY="1", BLACKWELL_Q4_SLOTS="1024",
                    BLACKWELL_Q4_PROTECTION="1", BLACKWELL_Q4_HYBRID=mode)
-        log = OUT / f"rel-sig-{mode}.log"
-        with (OUT / f"gpu-samples-{mode}.csv").open("wb") as samples:
+        log = results / f"rel-sig-{mode}.log"
+        with (results / f"gpu-samples-{mode}.csv").open("wb") as samples:
             monitor = subprocess.Popen(
                 ["nvidia-smi", "--query-gpu=timestamp,utilization.gpu,memory.used,clocks.sm",
                  "--format=csv,noheader,nounits", "-lms", "100"],
@@ -185,33 +191,34 @@ def scores(rows, targets, control):
                 selected=ranks[:, 0].tolist())
 
 
-def evaluate(plan):
+def evaluate(plan, bf16=False):
+    results = result_dir(bf16)
     import hashlib
     # Same IDs can survive a semantic change. Refuse captures predating
     # either the case manifest or the current decoder equations.
     cutoff = max((OUT / "generation.json").stat().st_mtime_ns,
                  Path(__file__).with_name("q4_decoder.py").stat().st_mtime_ns)
     files = [OUT / "rel-independent.npz"] + [
-        OUT / f"generation-{mode}.{kind}" for mode in MODES for kind in ("f32", "json", "trace")]
+        results / f"generation-{mode}.{kind}" for mode in MODES for kind in ("f32", "json", "trace")]
     if any(path.stat().st_mtime_ns < cutoff for path in files):
         raise ValueError("Stale generation or independent reference capture")
     cases = plan["cases"]
     targets = [i for c in cases for i in c.get("target", [])]
     def logits(mode):
-        return np.fromfile(OUT / f"generation-{mode}.f32", "<f4").reshape(-1, 248320)
+        return np.fromfile(results / f"generation-{mode}.f32", "<f4").reshape(-1, 248320)
     gpu = logits("gpu")
     baseline = []
     summary = {}
     tokenizer_ref = tokenizer()
     for mode in MODES:
-        path = OUT / f"generation-{mode}"
-        log = OUT / f"rel-sig-{mode}.log"
+        path = results / f"generation-{mode}"
+        log = results / f"rel-sig-{mode}.log"
         if path.with_suffix(".json").stat().st_mtime_ns > log.stat().st_mtime_ns:
             raise ValueError(f"Unpaired log {log}")
         report = json.loads(path.with_suffix(".json").read_text())
         report["fixture_passed"] = "[  PASSED  ] 1 test" in log.read_text(errors="replace")
         runs = report.pop("runs")
-        if (report["revision"] != REV or report["policy"] != mode
+        if (report["arithmetic"] != ("bf16" if bf16 else "ordered") or report["revision"] != REV or report["policy"] != mode
                 or [r["name"] for r in runs] != [c["name"] for c in cases]+["p64"]):
             raise ValueError("Wrong generation suite")
         if mode == "gpu":
@@ -263,34 +270,45 @@ def evaluate(plan):
     n = len(case["target"])
     reference = data["logits"][-n:]
     summary["independent"] = dict(
-        first=read_trace(OUT/"generation-gpu.trace", data, len(data["tokens"])),
+        first=read_trace(results/"generation-gpu.trace", data, len(data["tokens"])),
         numpy=scores(reference,targets[:n],reference), engine=scores(gpu[:n],targets[:n],reference))
-    (OUT / "generation-summary.json").write_text(json.dumps(summary, indent=2))
+    # Report distinct gates even when the aggregate diagnostic exits nonzero.
+    # Neither a BF16 release decision nor NumPy parity follows from a
+    # successful cross-policy replay.
+    checks = summary["checks"] = dict(
+        numpy=not summary["independent"]["first"] and summary["independent"]["engine"]["top8"] == n,
+        fixtures=all(summary[m]["fixture_passed"] for m in MODES),
+        quality=all(summary[m]["correct"] == len(TASKS) for m in MODES),
+        streams=all(summary[m]["repeat_exact"] and all(r["valid_utf8"] for r in summary[m]["runs"])
+                    for m in MODES),
+        policies=all(summary[m]["max_abs"] == 0 and summary[m]["trace"] == summary["gpu"]["trace"]
+                     and all(r["exact"] for r in summary[m]["runs"]) for m in MODES))
+    (results / "generation-summary.json").write_text(json.dumps(summary, indent=2))
     print("Independent",summary["independent"])
     for mode in MODES:
         r = summary[mode]
         print(mode, "correct",r["correct"], "NLL", r["nll"], "max abs", r["max_abs"],
               "exact free runs",sum(x["exact"] for x in r["runs"]))
-    if (summary["independent"]["first"] or summary["independent"]["engine"]["top8"] != n
-            or any(not summary[m]["fixture_passed"] for m in MODES)
-            or any(not summary[m]["repeat_exact"] or summary[m]["correct"] != len(TASKS) or summary[m]["max_abs"]
-                   or summary[m]["trace"] != summary["gpu"]["trace"]
-                   or not all(r["valid_utf8"] and r["exact"] for r in summary[m]["runs"])
-                   for m in MODES)):
-        raise SystemExit("NO-GO: see out/generation-summary.json")
+    print("Strict checks", checks)
+    if not all(checks.values()):
+        raise SystemExit(f"NO-GO: see {results / 'generation-summary.json'}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["prepare", "independent", "run", "evaluate"])
-    action = parser.parse_args().action
+    parser.add_argument("--bf16", action="store_true", help="Separate BF16 engine captures")
+    args = parser.parse_args()
+    action = args.action
+    if args.bf16 and action not in ("run", "evaluate"):
+        parser.error("The plan and independent NumPy reference are shared")
     if action == "prepare":
         prepare()
     else:
         plan = json.loads((OUT / "generation.json").read_text("utf8"))
         if action == "run":
-            run_modes()
+            run_modes(args.bf16)
         elif action == "independent":
             independent(plan["cases"][0])
         else:
-            evaluate(plan)
+            evaluate(plan, args.bf16)
