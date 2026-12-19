@@ -236,8 +236,12 @@ No original calibration run or native BF16 serving parity is asserted.
 
 ## Session Q4 full decoder verification
 
-Private, single text sequence only. Engine 9d975fa, Golden d3fa076
-(portable comparison), 9bcbaee (ordered) and 495890b (trace and replay).
+Private, single text sequence only. Engine b3c2ed8 and Golden 620b63a.
+Use separate captures for the two arithmetic policies. The portable check
+requires no CUDA arithmetic DLL in the Python process. The tested host
+uses NumPy 2.4.4, OpenBLAS 0.3.31.188.0 SkylakeX, four BLAS threads,
+Python 3.11.9 on Windows x64. Keep the hardware check separate.
+Previous captures used Engine 9d975fa and Golden d3fa076, 9bcbaee and 495890b.
 Same model revision 00b1f612ea8c24739c2fc38d010d92ce54349e22.
 Build golden_tests in the isolated Release q4-verify tree. Run from
 Golden only, with the read-only export in the acquisition manifest.
@@ -256,10 +260,19 @@ if ($LASTEXITCODE) { throw 'Integrity' }
 $env:BLACKWELL_Q4_RESIDENCY = '1'
 python scripts/q4_semantics.py --mode Ngram --exe $exe
 if ($LASTEXITCODE) { throw 'Residency' }
+$env:BLACKWELL_Q4_REPLAY_ONLY = '0'
+$env:BLACKWELL_Q4_BASELINE = '0'
+$env:BLACKWELL_Q4_NUMPY = '1'
+try {
+    & $exe '--gtest_filter=Q4Stage.Decoder'
+    if ($LASTEXITCODE) { throw 'Portable decoder' }
+    python -u scripts/q4_decoder.py --compare out/q4-portable > out/portable.log
+    $portable = $LASTEXITCODE
+} finally {
+    Remove-Item Env:BLACKWELL_Q4_NUMPY
+}
 & $exe '--gtest_filter=Q4Stage.Decoder'
-if ($LASTEXITCODE) { throw 'Decoder' }
-python -u scripts/q4_decoder.py --compare out/q4-decoder --localize > out/portable.log
-$portable = $LASTEXITCODE
+if ($LASTEXITCODE) { throw 'Hardware-order decoder' }
 # Build the independent numeric primitives in out using the nvcc command
 # in scripts/q4_rounding.py before running the ordered comparison.
 python -u scripts/q4_decoder.py --compare out/q4-decoder --ordered > out/ordered.log
@@ -272,8 +285,15 @@ The default reference streams four rows [9707,11,1879,0] from scratch,
 uses NumPy FP32 and FP64 expert dots rounded to FP32, and compares 1812
 captured tensors, all routes, index selections and logits. Localization
 restarts failed layers using captured inputs, separately from uninterrupted
-results. Original run failed at layer 7, position 1, shared output. The
-first-token routed output fails at layer 12. Do not waive these failures.
+results. Add --localize only for diagnosis. The original hardware-order
+capture compared directly to NumPy still fails at L7/t1 shared and L12/t0
+routed. That cross-policy comparison is reproducible with
+python scripts/q4_decoder.py --compare out/q4-decoder --localize.
+Its failure is retained. The draft NumPy policy instead changes the engine
+arithmetic before quantization, preserving the original CPU reference,
+routes, full logits and per-row tolerances. The opt-in mode accepts up to
+four positions, matching the verification tile. Revalidate on other BLAS
+and SIMD targets. Never use portable captures for the hardware baseline.
 
 Ordered mode keeps the independent checkpoint decoder, ml_dtypes quantizer,
 routing, causal history and Python model equations. It supplies FP32
