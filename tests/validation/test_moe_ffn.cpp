@@ -378,6 +378,17 @@ TEST(Q4CpuGemm, CompleteExpertSharedAndDistinctActivationScales) {
             EXPECT_EQ(native.up[0], up);
             EXPECT_EQ(native.product[0], __bfloat162float(__float2bfloat16(act * up)));
             EXPECT_EQ(native.down[0], down);
+
+            // Both synthetic records have identical weights. Only the up
+            // activation scale changes, and W4A16 must ignore that field.
+            const auto bypass = cpu::expert_w4a16(record, x);
+            const float p = __bfloat162float(__float2bfloat16(act * 6.f));
+            const float d = __bfloat162float(__float2bfloat16(p * 3.f));
+            EXPECT_EQ(bypass.gate[0], -1.5f);
+            EXPECT_EQ(bypass.up[0], 6.f);
+            EXPECT_EQ(bypass.product[0], p);
+            EXPECT_EQ(bypass.down[0], d);
+            EXPECT_EQ(bypass.down[1], -d);
         }
         for (bool fused : {true, false}) {
             const auto result = cpu::expert(record, x, fused ? Isa::automatic : Isa::scalar, fused);
