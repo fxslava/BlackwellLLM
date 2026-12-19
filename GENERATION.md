@@ -75,3 +75,20 @@ IDs, raw bytes and timing. Invalid UTF-8 stays visible to evaluation.
 The evaluator writes out/generation-summary.json before returning a
 nonzero status on any gate failure. Never treat a completed test executable
 as an evaluation pass. Large captures stay ignored.
+
+## Focused failure diagnosis
+
+Run `python scripts/q4_hybrid_reference.py --gate-crossing` with the
+fresh ordered capture and rounding DLL. This independently compares
+the CPU implementation with the ordered GPU arithmetic for position
+2, layer 6. The unflagged FP64 diagnostic remains separate. Current
+failures are intentional gate outcomes. See the measured results.
+
+For the isolated recovery test, set BLACKWELL_Q4_ASYNC, REPLAY_ONLY,
+PROTECTION, GENERATE and LIFECYCLE_ONLY to 1 (same BLACKWELL_Q4_ prefix
+on each), SLOTS to 1024 and HYBRID to first. Invoke the decoder filter
+directly. The same-policy control must pass before examining cross-policy
+differences. The latter remains a strict assertion. Run mode clears
+inherited Q4 switches and executes all three policies in sequence even
+if one executable fails. Its aggregate status and the evaluator both
+retain the failure. Inspect logs before reusing outputs.

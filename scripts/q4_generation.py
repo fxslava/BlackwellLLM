@@ -99,6 +99,7 @@ def run_modes():
     # Fresh process per policy. Never reuse parent settings for a different replay.
     base = {k: v for k, v in os.environ.items()
             if not k.startswith("BLACKWELL_Q4_") or k == "BLACKWELL_Q4_MODEL"}
+    failed = []
     for mode in ("first", "gpu", "dynamic"):
         env = dict(base, BLACKWELL_Q4_ASYNC="1", BLACKWELL_Q4_GENERATE="1",
                    BLACKWELL_Q4_REPLAY_ONLY="1", BLACKWELL_Q4_SLOTS="1024",
@@ -119,7 +120,9 @@ def run_modes():
         text = log.read_text(errors="replace")
         print(mode, text[-380:], flush=True)
         if run.returncode or "[  PASSED  ] 1 test" not in text:
-            raise SystemExit(f"Failed {log}")
+            failed.append(str(log))
+    if failed:
+        raise SystemExit(f"Failed decoder runs: {failed}")
 
 
 def read_trace(path, reference, n):
@@ -194,7 +197,11 @@ def evaluate(plan):
     tokenizer_ref = tokenizer()
     for mode in MODES:
         path = OUT / f"generation-{mode}"
+        log = OUT / f"rel-sig-{mode}.log"
+        if path.with_suffix(".json").stat().st_mtime_ns > log.stat().st_mtime_ns:
+            raise ValueError(f"Unpaired log {log}")
         report = json.loads(path.with_suffix(".json").read_text())
+        report["fixture_passed"] = "[  PASSED  ] 1 test" in log.read_text(errors="replace")
         runs = report.pop("runs")
         if (report["revision"] != REV or report["policy"] != mode
                 or [r["name"] for r in runs] != [c["name"] for c in cases]+["p64"]):
@@ -257,6 +264,7 @@ def evaluate(plan):
         print(mode, "correct",r["correct"], "NLL", r["nll"], "max abs", r["max_abs"],
               "exact free runs",sum(x["exact"] for x in r["runs"]))
     if (summary["independent"]["first"] or summary["independent"]["engine"]["top8"] != n
+            or any(not summary[m]["fixture_passed"] for m in MODES)
             or any(not summary[m]["repeat_exact"] or summary[m]["correct"] != len(TASKS) or summary[m]["max_abs"]
                    or summary[m]["trace"] != summary["gpu"]["trace"]
                    or not all(r["valid_utf8"] and r["exact"] for r in summary[m]["runs"])

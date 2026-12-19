@@ -86,6 +86,39 @@ def main():
         require(a.size == n and np.isfinite(a).all(), path)
         return a
 
+    # Diagnostic only. Do not mix the ordered comparison into FP64 counts.
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--gate-crossing", action="store_true")
+    if parser.parse_args().gate_crossing:
+        from q4_decoder import Ordered
+        ordered = Ordered()
+        x = capture(2, 6, "mlp_input", 2048)
+        different = []
+        for eid in capture(2, 6, "ids", 8, "<i4"):
+            _, blobs = read_expert(*model, 6, int(eid))
+            record = b"".join(blobs[k] for k in ("packed", "scales", "scalars"))
+            rows = np.empty(3584, "f")
+            require(not dll.project_cpu(record, x.ctypes.data, rows.ctypes.data), str(eid))
+            gate, up, product, down = np.split(rows, (512, 1024, 1536))
+            with redirect_stdout(None):
+                d, g, u = (np.array(v, "f") for v in expert_chain(x, blobs, ordered))
+            p = ordered.silu(g) * u
+            require(np.array_equal(gate, g) and np.array_equal(up, u), f"Gate/up {eid}")
+            scale = np.frombuffer(blobs["scalars"], "<f4")[0]
+            a = quantize(product.reshape(-1, 16), scale)
+            b = quantize(p.reshape(-1, 16), scale)
+            changed = np.flatnonzero(np.any(a[2] != b[2], axis=1))
+            for block in changed:
+                start = int(block)*16
+                peak = start + np.argmax(abs(product[start:start+16]))
+                print("t2/L6", eid, "block", block, "peak", peak, product[peak], p[peak],
+                      "scales", a[0][block], b[0][block], "down differences", np.sum(down != d))
+            if len(changed) or not np.array_equal(down, d):
+                different.append(int(eid))
+        require(not different, f"CPU vs ordered GPU disagreement {different}")
+        return
+
     for layer in (0, 1, 7, 20, 33, 39):
         for t in range(4):
             x = capture(t, layer, "mlp_input", 2048)

@@ -63,6 +63,11 @@ void generate_cases(const std::string& root,const std::string& policy, HybridMod
     const auto& probe=plan.at("probe");
     EXPECT_EQ(chat.encode(probe.at("messages").get<Messages>()),probe.at("prompt").get<Ids>());
     Generation gen(session,reader,weights.hash,weights.scale,experts,lookup);
+    if (env_or("BLACKWELL_Q4_LIFECYCLE_ONLY","")=="1") {
+        ASSERT_EQ(mode,HybridMode::first);
+        lifecycle(gen,experts,cases.at(0).at("prompt").get<Ids>());
+        return;
+    }
     Json report={{"policy",policy},{"init_ms",init_ms},{"revision",plan.at("revision")},
                  {"pinned",experts.pinned_bytes()+session.pinned_bytes()}};
     for (int repeat=0;repeat<2;++repeat) {

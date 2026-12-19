@@ -5,7 +5,26 @@ void lifecycle(Generation& gen, ExclusiveExperts& experts, const Ids& prompt) {
     const Ids prefix{9707,11,1879,0};
     ASSERT_GE(prompt.size(),4u);
     const auto suffix=std::span(prompt).last(4);
-    const auto start=gen.generate(prefix,1);
+    // Compare the entire five-position prefix with GPU prefill, before
+    // drawing any conclusions from the suffix logits or sampling.
+    std::vector<std::vector<char>> boundary;
+    size_t cursor=0;
+    bool comparing=false, divergent=false;
+    const Trace audit=[&](int layer,const char* op,const void* ptr,size_t bytes) {
+        const std::string_view key(op);
+        if (key!="mlp_input" && key!="ids" && key!="routed" && key!="output") return;
+        if (comparing && (divergent || cursor==boundary.size())) return;
+        std::vector<char> values(bytes);
+        CUDA_CHECK_THROW(cudaMemcpy(values.data(),ptr,bytes,cudaMemcpyDeviceToHost));
+        if (!comparing) {
+            boundary.push_back(std::move(values));
+        } else if (values!=boundary[cursor++]) {
+            divergent=true;
+            ADD_FAILURE() << "First CPU vs GPU prefix difference at row "
+                << (cursor-1)/(40*4) << " layer " << layer << " " << op;
+        }
+    };
+    const auto start=gen.generate(prefix,1,{},{},audit);
     ASSERT_EQ(start.tokens.size(),1u);
     const auto committed=gen.position();
     ASSERT_EQ(committed,prefix.size()+1);
@@ -53,7 +72,8 @@ void lifecycle(Generation& gen, ExclusiveExperts& experts, const Ids& prompt) {
     // committed IDs and suffix in one prompt with the same sampling seed.
     auto sample=[&](std::span<const uint32_t> input,std::vector<float>& logits) {
         size_t rows=0;
-        const Trace capture=[&](int,const char* op,const void* ptr,size_t bytes) {
+        const Trace capture=[&](int layer,const char* op,const void* ptr,size_t bytes) {
+            if (comparing) audit(layer,op,ptr,bytes);
             if (std::string_view(op)!="logits") return;
             EXPECT_EQ(experts.hybrid(),rows>=input.size());
             if (++rows==input.size()) {
@@ -69,7 +89,20 @@ void lifecycle(Generation& gen, ExclusiveExperts& experts, const Ids& prompt) {
     ASSERT_EQ(gen.position(),replay.size()+continued.tokens.size()+size_t(continued.eos));
     gen.reset();
     ASSERT_EQ(gen.position(),0u);
+    // First replay the same scheduling history without any failed request.
+    // Keep the all-GPU prefill comparison below as a separate strict check.
+    ASSERT_EQ(gen.generate(prefix,1).tokens,start.tokens);
+    std::vector<float> same;
+    const auto clean=sample(suffix,same);
+    ASSERT_EQ(retry.size(),same.size());
+    ASSERT_EQ(std::memcmp(retry.data(),same.data(),same.size()*sizeof(float)),0);
+    ASSERT_EQ(clean.tokens,continued.tokens);
+    ASSERT_EQ(clean.terminal,continued.terminal);
+    std::cout << "same-policy recovery exact" << std::endl;
+    gen.reset();
+    comparing=true;
     const auto single=sample(replay,control);
+    if (!divergent) ASSERT_EQ(cursor,boundary.size());
     ASSERT_EQ(retry.size(),Generation::vocab);
     ASSERT_EQ(control.size(),retry.size());
     EXPECT_EQ(std::memcmp(retry.data(),control.data(),control.size()*sizeof(float)),0);
