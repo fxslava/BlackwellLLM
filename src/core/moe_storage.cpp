@@ -399,12 +399,25 @@ struct ExpertCache::Impl {
         p.pending = layer;
     }
 
+    void join_layer(bool discard) {
+        try {
+            pipeline->join(counters,discard);
+        } catch (...) {
+            // A worker can throw after submitting a partial upload. Do not
+            // reuse either staging half until that work has drained.
+            pipeline->pending = empty_key;
+            faulted = true;
+            CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
+            throw;
+        }
+    }
+
     void ensure_layer(size_t layer, std::stop_token stop) {
         auto& p = *pipeline;
         if (p.requested != layer) throw std::logic_error("MoE: wrong streamed layer");
         if (p.ready == layer) return;
-        if (p.pending != layer) throw std::logic_error("MoE: missing layer upload");
-        p.join(counters,false);
+        if (p.pending != layer || !p.worker.valid()) throw std::logic_error("MoE: missing layer upload");
+        join_layer(false);
         p.pending = empty_key;
         p.ready = layer;
         std::fill(p.used.begin(),p.used.end(),0);
@@ -413,7 +426,7 @@ struct ExpertCache::Impl {
 
     void reset_pipeline() {
         auto& p = *pipeline;
-        p.join(counters,true);
+        join_layer(true);
         p.requested = p.pending = p.ready = empty_key;
     }
 
