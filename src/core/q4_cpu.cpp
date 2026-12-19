@@ -97,17 +97,21 @@ void quantize(std::span<const float> x, float global, std::span<float> restored,
 }
 
 namespace detail {
-void prepare(Scratch& s, std::span<const uint8_t> record, std::span<const float> x,
-             bool fused, bool same_input, Isa isa) {
+static void bind_record(Scratch& s, std::span<const uint8_t> record, std::span<const float> x) {
     if (record.size() != Nvfp4Record::raw || x.size() != s.gate.size())
         throw std::invalid_argument("Incorrect CPU expert shape");
     s.record = record;
+    static_assert(sizeof(s.pair) == Nvfp4Record::scalars);
+    std::memcpy(s.pair.data(), record.data()+Nvfp4Record::pair_offset(0), sizeof(s.pair));
+}
+
+void prepare(Scratch& s, std::span<const uint8_t> record, std::span<const float> x,
+             bool fused, bool same_input, Isa isa) {
     // Zero is never a valid global input scale. Reuse only conversions
     // performed and validated for this exact input by the previous row.
     const float prior_gate = same_input ? s.pair[1].input : 0.f;
     const float prior_up = same_input && !s.shared ? s.pair[2].input : 0.f;
-    static_assert(sizeof(s.pair) == Nvfp4Record::scalars);
-    std::memcpy(s.pair.data(), record.data()+Nvfp4Record::pair_offset(0), sizeof(s.pair));
+    bind_record(s, record, x);
     s.shared = fused && s.pair[1].input == s.pair[2].input;
     if (!prior_gate || prior_gate != s.pair[1].input)
         quantize(x, s.pair[1].input, s.gate, {}, {}, isa == Isa::native);
@@ -148,6 +152,20 @@ Result expert(std::span<const uint8_t> record, std::span<const float> x, Isa isa
     detail::gate_up(s, y, 0, 1, isa);
     detail::prepare_down(s, y, isa);
     detail::down(s, y, 0, 1, isa);
+    return y;
+}
+
+Result expert_w4a16(std::span<const uint8_t> record, std::span<const float> x) {
+    detail::Scratch s;
+    Result y;
+    detail::bind_record(s, record, x);
+    // No activation scale in any projection, including the down epilogue.
+    for (auto& pair : s.pair) pair.input = 1.f;
+    s.shared = true;
+    std::transform(x.begin(), x.end(), s.gate.begin(), activation::bf16);
+    detail::gate_up(s, y, 0, 1, Isa::native);
+    s.product = y.product;
+    detail::down(s, y, 0, 1, Isa::native);
     return y;
 }
 

@@ -23,6 +23,10 @@ struct Result {
 Result expert(std::span<const uint8_t> record, std::span<const float> x,
               Isa isa = Isa::automatic, bool fused = true);
 
+// Experimental synchronous CPU control. BF16 inputs, no activation
+// quantization, native ordered FP32 dot and BF16 projection epilogues.
+Result expert_w4a16(std::span<const uint8_t> record, std::span<const float> x);
+
 struct Contribution {
     int id;
     float score;
