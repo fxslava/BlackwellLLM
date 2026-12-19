@@ -233,3 +233,69 @@ No original calibration run or native BF16 serving parity is asserted.
   CPM status_wait includes all these joins. no_scale removes all resets
   and weight checks. Use a fresh trace stem. No weighted accumulation,
   shared expert, full layer, graph capture or generation is measured.
+
+## Session Q4 full decoder verification
+
+Private, single text sequence only. Engine 9d975fa, Golden d3fa076
+(portable comparison), 9bcbaee (ordered) and 495890b (trace and replay).
+Same model revision 00b1f612ea8c24739c2fc38d010d92ce54349e22.
+Build golden_tests in the isolated Release q4-verify tree. Run from
+Golden only, with the read-only export in the acquisition manifest.
+All paths below are local. Serialize GPU work. Use fresh captures and
+record both HEADs with each run. Refuse stale output after a failed test.
+
+~~~powershell
+$ErrorActionPreference = 'Stop'
+$core = 'D:/Projects/BlackwellLLM-MoE'
+$exe = "$core/out/build/q4-verify/tests/Release/golden_tests.exe"
+$env:OPENBLAS_NUM_THREADS = '4'
+$env:HF_HUB_OFFLINE = '1'
+$env:BLACKWELL_Q4_MODEL = 'F:/AI/models/Qwen4-35B-A3B-NVFP4'
+python scripts/check_q4_stage.py --stage Integrity
+if ($LASTEXITCODE) { throw 'Integrity' }
+$env:BLACKWELL_Q4_RESIDENCY = '1'
+python scripts/q4_semantics.py --mode Ngram --exe $exe
+if ($LASTEXITCODE) { throw 'Residency' }
+& $exe '--gtest_filter=Q4Stage.Decoder'
+if ($LASTEXITCODE) { throw 'Decoder' }
+python -u scripts/q4_decoder.py --compare out/q4-decoder --localize > out/portable.log
+$portable = $LASTEXITCODE
+# Build the independent numeric primitives in out using the nvcc command
+# in scripts/q4_rounding.py before running the ordered comparison.
+python -u scripts/q4_decoder.py --compare out/q4-decoder --ordered > out/ordered.log
+$ordered = $LASTEXITCODE
+Write-Output "portable=$portable ordered=$ordered"
+if ($portable -or $ordered) { throw 'Report both comparisons separately' }
+~~~
+
+The default reference streams four rows [9707,11,1879,0] from scratch,
+uses NumPy FP32 and FP64 expert dots rounded to FP32, and compares 1812
+captured tensors, all routes, index selections and logits. Localization
+restarts failed layers using captured inputs, separately from uninterrupted
+results. Original run failed at layer 7, position 1, shared output. The
+first-token routed output fails at layer 12. Do not waive these failures.
+
+Ordered mode keeps the independent checkpoint decoder, ml_dtypes quantizer,
+routing, causal history and Python model equations. It supplies FP32
+arithmetic via a separate nvcc DLL with no engine links. A serial evaluator
+assigns columns to 32 accumulators, paired for FP4, then sums halves.
+Match fast exponentials, contraction points, reciprocal and sqrt rounding,
+including separate score multiplication and accumulation and the contracted
+PLE skip. This isolates hardware arithmetic agreement. It cannot certify
+other platforms, portable numerics or upstream serving. On CUDA 13.2.51
+SM120, all 1812 rows matched with zero error. DLL SHA-256 on this run
+18cad83484a0e9fb669a588dc0a44d3a05085fe8e9f55bd49cba7291169e4b8b.
+
+For the verified hardware path only, repeat Q4Stage.Decoder with
+BLACKWELL_Q4_REPLAY_ONLY=1 to compare every capture against existing
+files. BLACKWELL_Q4_PLE accepts ssd, hybrid (default) or ram.
+BLACKWELL_Q4_ONE_SLOT=1 exercises the shared exclusive cache at one slot.
+Unset these overrides before the baseline. Use BLACKWELL_Q4_BASELINE=1
+with Q4Stage.Decoder for four repeats, fresh session state each time.
+Every timed token checks its logits against the prior capture after timing.
+For profiling use the same test under Nsight Systems with
+--trace=cuda,nvtx --sample=none --cpuctxsw=none --export=sqlite and a fresh
+output stem. Run python scripts/q4_cpm.py --decoder <trace.sqlite>.
+Verify four samples per mode. Correlate nested ranges by API submission,
+keep overlap separate from the additive observed critical path, and retain
+the original unprofiled measurements.
