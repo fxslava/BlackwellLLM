@@ -1,4 +1,5 @@
 #pragma once
+#include <iomanip>
 #include "q4_session.h"
 
 namespace {
@@ -118,19 +119,44 @@ TEST(Q4Stage, Decoder) {
                       policy == "ram" ? NgramMode::Ram : NgramMode::Hybrid;
     const size_t cache_bytes = mode == NgramMode::Ssd ? 0 :
                                mode == NgramMode::Ram ? 128ull*1250028*128 : 64*mib;
-    const size_t slots = env_or("BLACKWELL_Q4_ONE_SLOT","") == "1" ? 1 : 16;
+    const bool async = env_or("BLACKWELL_Q4_ASYNC","") == "1";
+    const bool routes = env_or("BLACKWELL_Q4_ROUTES","") == "1";
+    const bool replay_only = env_or("BLACKWELL_Q4_REPLAY_ONLY","") == "1";
+    // Never let an experimental path supply its own control captures.
+    if (async) {
+        ASSERT_FALSE(numpy);
+        ASSERT_TRUE(replay_only);
+    }
+    const auto slot_text = env_or("BLACKWELL_Q4_SLOTS","16");
+    const auto depth_text = env_or("BLACKWELL_Q4_PROTECTION","0");
+    ASSERT_TRUE(depth_text=="0" || depth_text=="1" || depth_text=="2");
+    const auto depth = unsigned(depth_text.front()-'0');
+    ASSERT_TRUE(!slot_text.empty() && slot_text.find_first_not_of("0123456789")==std::string::npos);
+    const size_t slots = env_or("BLACKWELL_Q4_ONE_SLOT","")=="1" ? 1 : std::stoull(slot_text);
+    if (!async) {
+        ASSERT_EQ(depth,0u);
+        if (routes) { ASSERT_EQ(slots,16u); }
+    }
+    std::cout << "async=" << async << " depth=" << depth << " replay=" << replay_only << std::endl;
     std::cout << "policy=" << policy << " requested_slots=" << slots << std::endl;
     const auto plan = plan_prefix({1,2048,records,slots,Nvfp4Record::packed,
         Nvfp4Record::scales+Nvfp4Record::scalars,dense_limit,DecoderState::bytes(context),
-        0,64*2048,1032*mib,2048*mib+96*mib+cache_bytes,host_budget(),free_device()});
+        0,64*2048,1032*mib,2048*mib+96*mib+cache_bytes,host_budget(),free_device()},async);
+    ASSERT_EQ(plan.slots,slots);
     const auto start = std::chrono::steady_clock::now();
     Weights weights(root);
     ASSERT_GE(host_budget(), bank + cache_bytes + 96*mib);
     NgramReader reader;
     reader.configure(weights.parts, mode, cache_bytes);
     ASSERT_GE(host_budget(), bank + 96*mib);
-    ExclusiveExperts experts({records,256,Nvfp4Record::raw,bank,
-        [&](size_t i, std::span<uint8_t> dst) { weights.preload(i,dst); }},plan.slots);
+    using Cache = blackwell::moe::ExpertCache;
+    Cache::Preload source{records,256,Nvfp4Record::raw,bank,
+        [&](size_t i, std::span<uint8_t> dst) { weights.preload(i,dst); }};
+    Cache::MigrationConfig config{depth,slots*Nvfp4Record::stride};
+    auto owner = async ? std::make_unique<ExclusiveExperts>(source,slots,config)
+                       : std::make_unique<ExclusiveExperts>(source,slots);
+    auto& experts = *owner;
+    ASSERT_EQ(experts.device_bytes(),slots*Nvfp4Record::stride);
     DecoderSession session(context,numpy);
     const WeightLookup lookup = [&](const std::string& key) {
         const auto& w = weights.dense.at(key);
@@ -146,6 +172,112 @@ TEST(Q4Stage, Decoder) {
     auto run = [&](std::span<const uint32_t> chunk, const Trace& trace) {
         return session.run(chunk,reader,weights.hash,weights.scale,experts,lookup,trace);
     };
+    if (routes) {
+        ASSERT_FALSE(numpy);
+        // Teacher-forced text, code and multilingual continuations encoded by
+        // tokenizer-compat/tokenizer.json. Cold cache per sequence.
+        const std::vector<std::vector<uint32_t>> prompts{
+            {760,6511,314,9338,369,11751,13,561,6511,314,9564,369,19241,13,561,6511,314,14898,369,21047,13},
+            {727,51184,1393,1590,198,262,413,307,2564,220,16,25,198,285,460,220,16,198,262,460,307,348,51184,1393,471,220,16,8},
+            {48,16451,19,11,195139,0,198,109266,6115,178007,170220,30,178499,11,3847,36691,10840,30}};
+        const bool verify = replay_only;
+        if (async) {
+            // Validate actual transferred records, padding and a split-shard
+            // expert. The one-slot case forces repeated D2H recovery.
+            PinnedHostPool stage(Nvfp4Record::stride);
+            std::vector<uint8_t> expected(Nvfp4Record::stride);
+            const std::array<int,4> sample{0,48,127,255};
+            const std::array<float,4> mass{.25f,.25f,.25f,.25f};
+            for (int l : {33,0,39,33}) {
+                experts.begin_token(1);
+                experts.dispatch(l,sample,mass,[&](int id,float,const uint8_t* src) {
+                    CUDA_CHECK_THROW(cudaMemcpyAsync(stage.base(),src,expected.size(),
+                                                     cudaMemcpyDeviceToHost,experts.stream()));
+                    weights.preload(l*256+id,{expected.data(),Nvfp4Record::raw});
+                    CUDA_CHECK_THROW(cudaStreamSynchronize(experts.stream()));
+                    if (std::memcmp(expected.data(),stage.base(),expected.size()))
+                        throw std::runtime_error("Mismatched migrated payload");
+                });
+            }
+            std::cout << "16 real record transfers checked" << std::endl;
+        }
+        const auto stem = directory.parent_path() / "q4-routes";
+        std::ofstream csv(stem.string()+(verify ? "-replay.csv" : ".csv"));
+        csv << "sequence,generation,layer,rank,expert,score,hit";
+        if (async) csv << ",victim_plus_one";
+        csv << '\n' << std::setprecision(9);
+        std::fstream payload(stem.string()+".bin",std::ios::binary |
+            (verify ? std::ios::in : (std::ios::out|std::ios::trunc)));
+        ASSERT_TRUE(payload);
+        for (size_t seq = 0; seq < prompts.size(); ++seq) {
+            session.reset();
+            experts.cancel();
+            const auto before = experts.stats();
+            size_t hits = 0;
+            for (size_t g = 0; g < prompts[seq].size(); ++g) {
+                std::array<int,8> chosen{};
+                std::array<float,8> scores{};
+                std::array<bool,8> resident{};
+                const Trace record = [&](int layer, const char* name, const void* ptr, size_t bytes) {
+                    const std::string_view key(name);
+                    if (key!="ids" && key!="scores" && key!="index_ids" &&
+                        key!="output" && key!="hidden" && key!="logits") return;
+                    std::vector<char> data(bytes);
+                    CUDA_CHECK_THROW(cudaMemcpy(data.data(),ptr,bytes,cudaMemcpyDeviceToHost));
+                    if (verify) {
+                        std::vector<char> original(bytes);
+                        if (!payload.read(original.data(),bytes) || data != original)
+                            throw std::runtime_error("Replay mismatch "+std::to_string(g)+"/"+
+                                                     std::to_string(layer)+"/"+name);
+                    } else if (!payload.write(data.data(),bytes)) throw std::runtime_error("Route capture");
+                    if (key=="ids") std::memcpy(chosen.data(),data.data(),sizeof(chosen));
+                    if (key=="scores") {
+                        std::memcpy(scores.data(),data.data(),sizeof(scores));
+                        if (!async)
+                            for (size_t r = 0; r < chosen.size(); ++r)
+                                resident[r] = experts.on_device(layer,chosen[r]);
+                    }
+                    if (key!="output") return;
+                    std::array<int,8> ranks{0,1,2,3,4,5,6,7};
+                    std::sort(ranks.begin(),ranks.end(),[&](int a,int b){return chosen[a]<chosen[b];});
+                    size_t ordinal = 0;
+                    const auto batch = experts.stats();
+                    for (int r : ranks) {
+                        // Synchronous trace is restricted to 16 slots. Even
+                        // after a full row, 39 other layers separate uses.
+                        const bool hit = async ? (batch.last_hit_mask & (1ull << ordinal)) != 0 : resident[r];
+                        hits += hit;
+                        csv << seq << ',' << g << ',' << layer << ',' << r << ',' << chosen[r]
+                            << ',' << scores[r] << ',' << int(hit);
+                        if (async) csv << ',' << batch.last_victim_plus_one[ordinal];
+                        csv << '\n';
+                        ++ordinal;
+                    }
+                };
+                run(std::span<const uint32_t>(prompts[seq]).subspan(g,1),record);
+                ASSERT_EQ(session.position(),g+1);
+            }
+            const auto after = experts.stats();
+            std::cout << "sequence=" << seq << " steps=" << session.position()
+                      << " hits=" << after.hits-before.hits << " misses=" << after.misses-before.misses
+                      << " evictions=" << after.evictions-before.evictions
+                      << " upload=" << after.upload_bytes-before.upload_bytes
+                      << " download=" << after.download_bytes-before.download_bytes
+                      << " protected=" << after.soft_evictions-before.soft_evictions << std::endl;
+            if (async) {
+                EXPECT_EQ(after.batches-before.batches,40*session.position());
+            }
+            EXPECT_EQ(after.upload_bytes-before.upload_bytes,(after.misses-before.misses)*Nvfp4Record::stride);
+            EXPECT_EQ(after.download_bytes-before.download_bytes,(after.evictions-before.evictions)*Nvfp4Record::stride);
+            EXPECT_EQ(after.device_experts+after.host_experts,records);
+            EXPECT_EQ(hits,after.hits-before.hits);
+            EXPECT_EQ(after.hits-before.hits+after.misses-before.misses,320*session.position());
+        }
+        if (verify) EXPECT_EQ(payload.peek(),std::char_traits<char>::eof());
+        else ASSERT_TRUE(payload.flush());
+        ASSERT_TRUE(csv.flush());
+        return;
+    }
     if (env_or("BLACKWELL_Q4_BASELINE", "") == "1") {
         // Keep trace I/O and numerical comparisons out of the measured ranges.
         // Match every timed row against the existing verified capture afterward.
@@ -194,7 +326,7 @@ TEST(Q4Stage, Decoder) {
     }
     int pos = 0;
     // A replay-only pass requires all files from a previous successful run.
-    bool replay = env_or("BLACKWELL_Q4_REPLAY_ONLY","") == "1";
+    bool replay = replay_only;
     const Trace capture = [&](int layer, const char* name, const void* ptr, size_t bytes) {
         const auto path = directory / (std::to_string(pos)+"_"+std::to_string(layer)+"_"+name+".bin");
         std::vector<char> data(bytes);

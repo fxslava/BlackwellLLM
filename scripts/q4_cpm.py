@@ -129,10 +129,19 @@ def decoder(db, start, end, owner):
 
     # Observed max-plus path. Each clock carries its critical predecessor's
     # decomposition. A GPU task follows both host release and its own stream.
-    # Unexplained delay includes event dependencies and scheduling latency.
-    # At stream sync infer the most recently issued stream on that thread.
+    # Match event generations by CUPTI sync ID, never by reusable event handle.
+    # No device timestamps for the events themselves. Model them as zero
+    # duration edges and leave scheduling delay in device_gap.
     # Keep measured host tails; no counterfactual speedups are inferred.
-    hosts, streams, last = {}, {}, {}
+    syncs = {cid: (stream, event) for cid, stream, event in db.execute(
+        "SELECT correlationId,streamId,eventSyncId FROM CUPTI_ACTIVITY_KIND_SYNCHRONIZATION "
+        "WHERE start>=? AND start<?", (start, end))}
+    records = {cid: (stream, event) for cid, stream, event in db.execute(
+        "SELECT e.correlationId,e.streamId,e.eventSyncId FROM CUPTI_ACTIVITY_KIND_CUDA_EVENT e "
+        "JOIN CUPTI_ACTIVITY_KIND_RUNTIME r USING(correlationId) WHERE r.start>=? AND r.start<?",
+        (start, end))}
+    hosts, streams, events = {}, {}, {}
+    initial = (start, Counter())
     durations, counts, intervals = defaultdict(Counter), Counter(), defaultdict(list)
     for a, b, cid, tid, api in db.execute(
             "SELECT start,end,correlationId,globalTid,value FROM CUPTI_ACTIVITY_KIND_RUNTIME "
@@ -145,7 +154,22 @@ def decoder(db, start, end, owner):
             raise ValueError("Overlapping runtime API ranges")
         path["host"] += a - previous
         launch = api.startswith("cudaLaunch")
-        sync = api in ("cudaStreamSynchronize", "cudaMemcpy", "cudaDeviceSynchronize")
+        sync = api in ("cudaStreamSynchronize", "cudaEventSynchronize", "cudaMemcpy", "cudaDeviceSynchronize")
+        if api in ("cudaEventRecord", "cudaStreamWaitEvent", "cudaEventSynchronize", "cudaStreamSynchronize"):
+            counts[api] += 1
+            intervals[api].append((a, b))
+        if api == "cudaEventRecord":
+            stream, event = records[cid]
+            events[event] = streams.get(stream, initial)
+        if api in ("cudaStreamWaitEvent", "cudaEventSynchronize"):
+            stream, event = syncs[cid]
+            # A prior token was fully drained. A wait on its event cannot
+            # extend this token's dependency chain.
+            if event not in events:
+                counts["external_event"] += 1
+            dependency = events.get(event, initial)
+            if api == "cudaStreamWaitEvent" and dependency[0] > streams.get(stream, initial)[0]:
+                streams[stream] = dependency
         if launch or sync:
             label = "launch" if launch else "sync"
             intervals[label].append((a, b))
@@ -165,11 +189,10 @@ def decoder(db, start, end, owner):
             task["device_gap"] += gap
             task[kind] += y - x
             streams[stream] = y, task
-            last[tid] = stream
             intervals[kind].append((x, y))
             intervals["gpu"].append((x, y))
-            if name == "ple_H2D":
-                intervals["ple_H2D"].append((x, y))
+            if name in ("ple_H2D", "expert_H2D", "expert_D2H"):
+                intervals[name].append((x, y))
             for n in ["all", *ranges]:
                 durations[n][kind] += y - x
                 if size or name in ("gemm", "half_gemv_warp_kernel", "quantize"):
@@ -180,8 +203,16 @@ def decoder(db, start, end, owner):
             if kind == "KERNEL":
                 counts["kernels"] += 1
                 counts["expert_gemm"] += name == "gemm"
-        if sync and tid in last:
-            ready, predecessor = streams[last[tid]]
+        if sync:
+            if api == "cudaDeviceSynchronize":
+                joined = max(streams.values(), key=lambda s: s[0], default=initial)
+            elif api == "cudaEventSynchronize":
+                joined = dependency
+            elif api == "cudaStreamSynchronize":
+                joined = streams.get(syncs[cid][0], initial)
+            else:
+                joined = streams[job[2]] if job else initial
+            ready, predecessor = joined
             if a < ready <= b:
                 path = predecessor.copy()
                 a = ready
@@ -194,11 +225,15 @@ def decoder(db, start, end, owner):
     if sum(critical.values()) != end - start:
         raise ValueError("Invalid critical path")
     active = {k: union_ns(v) for k, v in intervals.items()}
+    def overlap(a, b):
+        return active.get(a, 0) + active.get(b, 0) - union_ns(intervals[a] + intervals[b])
+
     active.update(wall=end-start, idle=end-start-active["gpu"],
-                  ple_compute_overlap=active["KERNEL"] + active.get("ple_H2D", 0) -
-                  union_ns(intervals["KERNEL"] + intervals["ple_H2D"]),
-                  compute_copy_overlap=active["KERNEL"] + active["MEMCPY"] -
-                  union_ns(intervals["KERNEL"] + intervals["MEMCPY"]))
+                  ple_compute_overlap=overlap("KERNEL", "ple_H2D"),
+                  compute_copy_overlap=overlap("KERNEL", "MEMCPY"),
+                  upload_compute_overlap=overlap("KERNEL", "expert_H2D"),
+                  recovery_compute_overlap=overlap("KERNEL", "expert_D2H"),
+                  duplex_overlap=overlap("expert_H2D", "expert_D2H"))
     for a, b, name in layers + sections:
         durations[name]["host_range"] += b - a
 
@@ -213,14 +248,14 @@ def decoder(db, start, end, owner):
     return counts
 
 
-def decoder_runs(db):
+def decoder_runs(db, samples=None):
     print("Union times overlap across categories. Only critical path terms are additive.",
-          "Submission buckets include nested ranges. Stream joins inferred from host issue order.")
+          "Submission buckets include nested ranges. CUPTI stream and event edges, observed scheduling gaps.")
     for mode in ("q4-prefill", "q4-decode"):
         runs = db.execute("SELECT start,end,globalTid FROM NVTX_EVENTS WHERE text=? ORDER BY start",
                           (mode,)).fetchall()
-        if not runs:
-            raise ValueError("Missing " + mode)
+        if not runs or (samples is not None and len(runs) != samples):
+            raise ValueError(f"Unexpected {mode} samples: {len(runs)}")
         for i, row in enumerate(runs):
             print(mode, "sample", i, "first" if not i else "repeat")
             counts = decoder(db, *row)
@@ -233,12 +268,15 @@ def main():
     parser.add_argument("trace")
     parser.add_argument("--chain", action="store_true", help="M=1 activation, gate/up, SwiGLU, down")
     parser.add_argument("--decoder", action="store_true", help="Single-token prefill and decode NVTX ranges")
+    parser.add_argument("--samples", type=int, help="Require this many decoder samples per mode")
     args = parser.parse_args()
+    if args.samples is not None and (not args.decoder or args.samples < 1):
+        parser.error("--samples needs --decoder and a positive count")
     if args.decoder:
         if args.chain:
             parser.error("--chain and --decoder are mutually exclusive")
         with sqlite3.connect(Path(args.trace).resolve().as_uri() + "?mode=ro", uri=True) as db:
-            decoder_runs(db)
+            decoder_runs(db, args.samples)
         return
     with sqlite3.connect(args.trace) as db:
         for mode in (("chain-cold", "chain-hot", "reuse-cold", "reuse-hot")
