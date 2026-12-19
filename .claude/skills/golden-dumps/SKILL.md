@@ -132,3 +132,14 @@ Use q4_semantics.py --mode Indexer for parity, IndexerPerf only for timing.
 QSA_KV distinguishes legacy, gpu, ram, gpu_int8 and ram_int8 storage from
 the independently selected expert policy. Never reuse a stale reference.
 Do not infer model quality from an operator result or accept an empty filter.
+
+## Development consolidation
+
+On develop, use the paired Golden DEVELOP.md procedure. Set Q4_ENGINE_ROOT
+to the checkout that supplied Q4_EXE. Require matching revision output.
+BLACKWELL_Q4_CPU=1 is a CrossShard verification selector. Check the
+cpu_probe XML property and never infer ISA coverage from a skipped or
+GPU-only fixture. Keep timing selectors separate. Use fresh independent
+and native references. Compare same-mode captures against their own prior
+files before labeling a known failure. No performance or public approval
+follows from development admission.

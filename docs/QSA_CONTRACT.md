@@ -379,3 +379,15 @@ savings. The decoder still executes rows serially within a tile. The
 occupancy query gives a theoretical bound. Performance, native numerical
 parity, quality and public rollout require their own gates. Keep public
 generation guarded.
+
+## Development consolidation
+
+The [source audit and dependency graph](handoffs/develop-audit.md)
+and [regression procedure](handoffs/develop-verification.md) govern
+development admission. The production tree retains the existing legacy
+defaults and public guards. PageStore supports concurrent lease acquisition.
+Access position and Traffic counters on the owning thread. Observing these
+fields concurrently with a writer requires a new synchronization contract.
+The existing Qwen3.5 manager retains its native layout. Demand migration,
+separate QSA indexing and explicit prefill/decode phase remain mandatory.
+No experimental prefetch or alternate public model path was introduced.

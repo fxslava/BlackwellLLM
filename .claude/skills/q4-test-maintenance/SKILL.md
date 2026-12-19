@@ -142,3 +142,13 @@ rollback. Preserve the existing indexer, full attention and recurrence controls.
 Run the Q4CpuPages.* and Q4CudaPages.* suites plus the filter in the handoff.
 Keep all Engine fixtures weight-free. Separate explicit decode from a one-row
 prompt and retain original BF16 K/V for every subsequent prefill.
+
+## Development consolidation
+
+For develop, use docs/handoffs/develop-verification.md for the two clean
+core-release configurations and host and device memory checks. Keep
+BLACKWELL_Q4_DRAFTS off and the Golden directory empty in the default
+tree. Two historical Q4-named shared safety tests run with drafts off.
+Check public refusal before shards, not just test name counts. The draft
+build adds CPU expert, migration, page publication and recurrent controls.
+Keep single-owner telemetry explicit and preserve all numeric gates.

@@ -52,3 +52,12 @@ The two linked testing documents are the contents of `docs/testing/`.
 ## Isolation
 
 Leave `D:\Projects\BlackwellLLM` on `wip/e8-uncommitted` (`2177daa`) untouched. Existing build configuration references its cached dependency sources as read-only inputs. Session B owns `codex/dsv2-exclusive-offload`. `F:\AI\models\` is read-only. No model downloads, edits or deletions. No new integration tests by default in core. New unit tests only for MoE components. GLM-4 four-prompt baseline stays on demand. Work stopped at the user's request.
+
+## Development consolidation
+
+Resume from the local develop pair in
+[the development handoff](develop-qwen4.md). The previous Qwen4 and
+QSA branches remain historical checkpoints. Do not merge the divergent
+CPU or prefetch tips into the consolidated branch. The current backlog,
+source evidence and release blockers are recorded in the
+[source audit](develop-audit.md).

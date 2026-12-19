@@ -182,3 +182,11 @@ the subsystem and purpose axes, discrete checks, thresholds and reference
 provenance. Keep legacy gates unchanged. Use separate verification,
 performance and quality selectors. Hardware-dependent results are recorded
 in Golden QSA_RESULTS.md.
+
+## Development consolidation
+
+Use the [development report](../handoffs/develop-verification.md)
+and paired Golden DEVELOP.md. Count integration regression, native fidelity,
+quality and performance independently. Preserve same-mode replay checks
+and report the INT8-to-BF16 difference separately. Existing failures
+remain binding for release.
