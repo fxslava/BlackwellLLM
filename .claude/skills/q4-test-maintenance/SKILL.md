@@ -126,3 +126,9 @@ The Release selections now contain 54 CPU and 40 CUDA cases with drafts,
 30 memcheck and 27 synccheck cases. Use current captures for validation.
 The Golden mean NLL and top-eight comparison must retain independent
 NumPy, cached BF16 and cross-policy results separately.
+
+For the BF16 session use the same filters. Expect 54 CPU, 41 CUDA,
+13 integrations and 31/28 sanitizer cases in q4-verify. The draft-off
+counts are unchanged. Keep native GDN epsilon at 1e-6 in the synthetic
+reference. Preserve ordered profiler timing and separate the BF16
+connected, generation and native reports. See Golden BF16_RESULTS.md.

@@ -156,3 +156,20 @@ controls. Keep the native BF16 comparison separate and use the same
 numeric and discrete gates on its cached first chat and all 21 teacher
 logit rows. Demand all seven trimmed answers plus EOS for every policy.
 Never substitute cross-policy reproducibility for independent accuracy.
+
+## BF16 private selection
+
+- Preserve ordered captures and NumPy diagnostics. Reject ambiguous
+  flags and mismatched or stale arithmetic tags. A BF16 descriptor
+  remains fixed for the session even through policy changes.
+- Require the same strict row limits and exact route, index and ranking
+  comparisons against the cached native reference. Report promoted
+  NumPy separately. Keep every failure visible and the public guard in
+  place for any failed quality or native check.
+- Require the original seven exact trimmed answers with EOS, full
+  UTF-8 streams, 12 exact free runs across modes, all teacher logits,
+  reset, cancellation, retry and the existing 384-position admission.
+- Verify weighted accumulation in ascending order, BF16 multiplication
+  and addition, GDN epsilon and small magnitudes, PLE status, rounded
+  probabilities, rotary casts and the local-scale expert epilogue.
+  Repeat the original draft-off regression checks and sanitizers.

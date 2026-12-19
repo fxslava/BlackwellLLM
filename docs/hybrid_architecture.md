@@ -1,5 +1,43 @@
 # Connected Q4 heterogeneous execution
 
+## BF16 arithmetic contract
+
+DecoderSession owns one immutable Arithmetic selection. Default ordered
+and the four-position NumPy control retain their precision and cache
+rules. The opt-in bf16 mode is a private execution candidate. Scheduling
+may change between prefill, decode and continuation. Precision cannot
+change while cached state is live. Buffers remain float arrays. BF16
+denotes rounding points and does not imply reduced resident bytes.
+
+- Round dense projection results including router and head, weighted
+  grouped norms, hyper-connection gates, products, means, injection and
+  residual joins to BF16. Retain FP32 reductions for these native paths.
+- Round FP8 PLE reads after applying the checkpoint multiplier. The PLE
+  carries rounded normalized history. GDN rounds convolution and SiLU,
+  beta, recurrent readout and gated normalization according to the
+  upstream cast order. State recurrence and Q/K normalization use FP32.
+- Round stored attention keys and values, partial RoPE, probabilities,
+  value aggregation and gate. The one-sequence token loop and existing
+  attention/indexer storage are unchanged. Indexer group scores remain
+  FP32 with the established lower-ID tie rule.
+- Rank BF16 logits. Validate normalized FP32 dispatch probabilities, then
+  round scores on device for weighting. Visit experts in ascending ID
+  order. Round contributions and the running sum after each addition.
+- Retain the calibrated NVFP4 quantizer. For BF16 only, reconstruct
+  local scales, accumulate in FP32, apply the product of tensor scales
+  once and round each projection to BF16. The CPU and GPU share pair
+  and warp reduction order. This emulates the scaled operation. Engine
+  does not call the SM120 tensor-core scaled_mm used by Golden.
+- Round SiLU and the subsequent product separately. The CPU shares a
+  single 128 KiB table of finite BF16 gate encodings generated from
+  the same activation, with no model inputs. The GPU computes it
+  directly. The table fits the existing host allowance.
+
+Use the reference with the matching arithmetic contract. The native
+comparator uses cached upstream BF16. The independent promoted NumPy
+diagnostic and the ordered hardware control must remain independently
+reproducible, with no tolerances transferred between them.
+
 ## Ordered routed arithmetic after the precision rerun
 
 The ordered CPU and CUDA paths now decode weights and activations in

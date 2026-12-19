@@ -1,5 +1,59 @@
 # Session Q4 · private operator drafts
 
+## BF16 session · scheduling and throughput recovered, public NO-GO
+
+Implementation pair Engine **43ccf9bd35efc4e60d0f3615d239c0c799aa1a75**
+and Golden **588c90889fad3fcfdfbe37e6aef08ebc26b1b910** on codex/qwen-moe.
+Previous heads 335b0fed489228e029ea72445b6525f741416897 and
+2e563646b18c6449f296f67f61bb6ebfce881535. Read-only model
+00b1f612ea8c24739c2fc38d010d92ce54349e22.
+See [arithmetic](../hybrid_architecture.md), [gates](../testing/qwen4-test-matrix.md)
+and Golden BF16_RESULTS.md for reproduction and timing. Architecture and
+test reviews cover private work only. Earlier records below are historical.
+
+| Gate | Decision | Scope |
+|---|---|---|
+| Hybrid integration | GO | 24380 comparisons per BF16 hybrid policy, no changes vs GPU. |
+| DSV2 compatibility | GO | Shared, weight-free regressions. No full-weight DSV2 claim. |
+| Internal generation | GO | All private fixtures and 436/436 visible tokens per mode. |
+| Tokenizer and chat | GO | Internal text with effort off only. |
+| Short prefill | GO | Token-wise 16/64/128/256, single sequence. |
+| Sustained decode | GO | 32/64/128 outputs and warm repeat. |
+| Persistent state | GO | Retry, allocation exception, cancellation, reset, mixed continuation. |
+| Generation quality | NO-GO | 5/7 each. Native top-1 20/21, ordered top-eight 0/21. |
+| CPU-first stability | GO | Exact streams and teacher rows, 20.54 tok/s on 256 + 128. |
+| Safe context | GO | Existing 384 total positions, original headroom, overflow by one. |
+| CLI | NO-GO | Public tokenizer refused the real root. |
+| COM and bridge | NO-GO | COM refused the real index, null engine. No bridge generation. |
+| GUI | NO-GO | Generation blocked upstream. |
+| Public short-context generation | NO-GO | No public registration, release or push. |
+| Long context | DEFERRED | [Cache handoff](qwen4-cache-next.md) unchanged. |
+
+BF16 is explicit and private. Ordered remains the default. The native
+reference uses actual scaled_mm, while the paired Engine paths emulate
+the NVFP4 projection with local-scale FP32 accumulation and BF16 output.
+The upstream single-token and batched first projections already differ
+on identical first inputs. Warp replay matches the Engine first router
+exactly. All 21 complete teacher rows fail the native numerical gate.
+Mean target NLL rose from 0.199115 to 0.232370. The separate NumPy
+diagnostic also failed vs BF16. The original ordered and portable
+captures reproduced their earlier hashes for all 1812 files each.
+
+The greedy dialogue target conflicts with the cached BF16 reference
+itself. The native first prediction is uppercase C (logit 21.0) over the
+required lowercase token (18.5). The Engine also emits a Markdown fence
+around valid JSON. Preserve both exact failures. No prompt, limit or
+answer-key edits. A projection-order fix alone cannot make greedy output
+start with the lower-ranked token while keeping exact native rankings.
+
+On 256 + 128, CPU-first improved from 12.10 to 20.54 tok/s, dynamic
+from 14.79 to 19.99, GPU from 13.07 to 13.96. Same slots and protection.
+The new shared host SiLU lookup uses 128 KiB within existing headroom.
+No storage or ownership changes. Release synthetic passes were default
+29 CPU, 14 CUDA and 13 integration, draft 54 CPU, 41 CUDA and 13
+integration, 160 repeated stress executions, 31 memcheck and 28
+synccheck with zero errors. Logs under out/q4-bf-*.log.
+
 ## Precision session · private arithmetic GO, public NO-GO
 
 Start at Engine `c95685ed316c960b91adc25db334a7a1d67a67f8` and Golden
