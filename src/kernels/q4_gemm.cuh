@@ -50,6 +50,6 @@ struct E2m1Gemm {
 // Native uses local scales in the FP32 dot, applies both tensor scales once
 // and rounds to BF16. It is mutually exclusive with the fp64 diagnostic.
 [[nodiscard]] cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64 = false,
-                                          bool native = false) noexcept;
+                                          bool native = false, bool reuse = false) noexcept;
 
 } // namespace blackwell::qwen4

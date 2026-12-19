@@ -1,6 +1,11 @@
 #include "operation_cancelled.h"
 #include "moe_storage.h"
 #include "moe_policy.h"
+#ifdef BLACKWELL_QSA_RESEARCH
+#include "../../research/qsa_prefill/connected.h"
+#else
+#define QSA_RANGE(label) ((void)0)
+#endif
 #include "memory_pool.h"  // PinnedHostPool, DeviceBuffer, ModelConfig, SafetensorsLoader
 
 #include <algorithm>
@@ -373,8 +378,10 @@ struct ExpertCache::Impl {
     // idle transfer stream and the original two eight-record pinned ranges.
     // It never owns a demand slot or updates owner-visible statistics.
     void issue_layer(size_t layer, std::stop_token stop) {
+        QSA_RANGE("QSA.issue_upload");
         auto& p = *pipeline;
         p.worker = std::async(std::launch::async,[this,layer,stop] {
+            QSA_RANGE("QSA.upload_worker");
             const auto start = LayerStream::Clock::now();
             auto& stream = *pipeline;
             CUDA_CHECK_THROW(cudaSetDevice(stream.device));
@@ -404,7 +411,7 @@ struct ExpertCache::Impl {
         if (p.requested != layer) throw std::logic_error("MoE: wrong streamed layer");
         if (p.ready == layer) return;
         if (p.pending != layer) throw std::logic_error("MoE: missing layer upload");
-        p.join(counters,false);
+        { QSA_RANGE("QSA.wait_upload"); p.join(counters,false); }
         p.pending = empty_key;
         p.ready = layer;
         std::fill(p.used.begin(),p.used.end(),0);
@@ -438,6 +445,7 @@ struct ExpertCache::Impl {
             if (m.config.inject) m.config.inject(FaultPoint::Saved,rank);
         }
         if (host[move.key]) {
+            QSA_RANGE("QSA.stage");
             std::memcpy(src,host[move.key]->data.get(),stride);
         } else {
             size_t earlier = 0;
@@ -458,6 +466,7 @@ struct ExpertCache::Impl {
         auto& slot = slots[move.slot];
         auto& block = host[move.key];
         if (move.saved) {
+            QSA_RANGE("QSA.publish");
             std::memcpy(block->data.get(),staging(rank,true),stride);
             host[move.victim] = std::move(block);
             ++counters.writebacks;

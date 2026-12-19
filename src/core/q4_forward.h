@@ -271,7 +271,7 @@ struct Step {
             check(launch_e2m1_gemm({rows, n, k, native ? factors[2*p] : 1.f, factors[2*p+1], {restored,t*k*sizeof(float)},
                 {record + Record::weight_offset(p), Record::packed/3},
                 {blocks + p*groups, groups*sizeof(float)}, {output,t*n*sizeof(float)},
-                {status,sizeof(int)}}, stream,!native && (numpy || p != 0),native));
+                {status,sizeof(int)}}, stream,!native && (numpy || p != 0),native,rows>8));
             complete();
         };
         auto* gate = tmp.take(t*I);

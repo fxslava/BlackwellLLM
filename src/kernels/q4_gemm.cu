@@ -159,6 +159,43 @@ __device__ void accumulate(E2m1Gemm op) {
     }
 }
 
+// Four independent rows share one NVFP4 decode per lane. Preserve the
+// native warp dot order, including both FMAs per byte and the scale boundary.
+__global__ void gemm_native4(E2m1Gemm op) {
+    if (*op.invalid_scale.data) return;
+    const int lane = threadIdx.x % 32;
+    const int col = blockIdx.x * warps + threadIdx.x / 32;
+    const int first = blockIdx.y * 4;
+    if (col >= op.n) return;
+    const auto* w = op.weights.data + size_t(col)*(op.k/2);
+    const auto* scales = op.block_scales.data + size_t(col)*(op.k/16);
+    float acc[4]{};
+    for (int j=lane; j<op.k/2; j+=32) {
+        __nv_fp4x2_e2m1 pair;
+        pair.__x = w[j];
+        const float2 val = static_cast<float2>(pair);
+        const float a = val.x*scales[j/8], b = val.y*scales[j/8];
+        #pragma unroll
+        for (int r=0;r<4;++r) {
+            const int row = min(first+r,op.m-1);
+            const float* x = op.x.data + size_t(row)*op.k + 2*j;
+            acc[r] = fmaf(x[0],a,acc[r]);
+            acc[r] = fmaf(x[1],b,acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int delta=16;delta;delta/=2) {
+        #pragma unroll
+        for (int r=0;r<4;++r)
+            acc[r] += __shfl_down_sync(0xffffffffu,acc[r],delta);
+    }
+    if (!lane) {
+        const float alpha = __fmul_rn(op.input_scale,op.global_scale);
+        for (int r=0;r<4 && first+r<op.m;++r)
+            op.y.data[size_t(first+r)*op.n+col] = activation::bf16(__fmul_rn(acc[r],alpha));
+    }
+}
+
 // Retain the original kernel name for hardware-order trace consumers.
 __global__ void gemm(E2m1Gemm op) { accumulate<float>(op); }
 __global__ void gemm64(E2m1Gemm op) { accumulate<double>(op); }
@@ -174,7 +211,7 @@ cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream, boo
     return cudaGetLastError();
 }
 
-cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64, bool native) noexcept {
+cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64, bool native, bool reuse) noexcept {
     if (!valid(op) || (native && (fp64 || !(op.input_scale * op.global_scale > 0) ||
                                   !std::isfinite(op.input_scale * op.global_scale))))
         return cudaErrorInvalidValue;
@@ -185,7 +222,9 @@ cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64, bool n
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
     const auto grid = blocks(op.y.bytes / sizeof(float), warps);
-    if (native) gemm_native<<<grid, threads, 0, stream>>>(op);
+    if (native && reuse && op.m>8 && op.m<=1024 && op.n<=2048 && op.k<=2048)
+        gemm_native4<<<dim3((op.n+warps-1)/warps,(op.m+3)/4),threads,0,stream>>>(op);
+    else if (native) gemm_native<<<grid, threads, 0, stream>>>(op);
     else if (fp64) gemm64<<<grid, threads, 0, stream>>>(op);
     else gemm<<<grid, threads, 0, stream>>>(op);
     return cudaGetLastError();
