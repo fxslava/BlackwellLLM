@@ -421,6 +421,7 @@ INSTANTIATE_TEST_SUITE_P(Export, Q4RealWeights, ::testing::Values(0, 1, 2),
 #include <windows.h>
 #include <psapi.h>
 #endif
+#include "q4_cpu.h"
 #include "q4_ngram.h"
 #include "q4_offload.h"
 #include "q4_record.h"
@@ -435,7 +436,7 @@ namespace {
 using namespace blackwell::qwen4;
 using Probe = nlohmann::json;
 
-void compare_rows(std::span<const float> got, int p, const Probe& ref, size_t rows = 3) {
+void compare_rows(std::span<const float> got, int p, const Probe& ref, size_t rows = 3, bool zero = false) {
     const int n = p ? 512 : 2048;
     const auto expected = ref.get<std::vector<double>>();
     ASSERT_EQ(got.size(), expected.size());
@@ -450,6 +451,11 @@ void compare_rows(std::span<const float> got, int p, const Probe& ref, size_t ro
             norm2 += expected[i] * expected[i];
             peak = (std::max)(peak, std::abs(expected[i]));
             worst = (std::max)(worst, std::abs(delta));
+        }
+        if (zero) {
+            EXPECT_EQ(norm2, 0);
+            EXPECT_EQ(worst, 0);
+            continue;
         }
         ASSERT_GT(norm2, 0);
         std::cout << "projection=" << p << " row=" << row << " relative_l2=" << std::sqrt(err2/norm2)
@@ -750,6 +756,7 @@ TEST(Q4Stage, CrossShard) {
     x.upload(inputs);
     std::vector<uint8_t> host(Nvfp4Record::raw);
     CudaVector<uint8_t> device(host.size());
+    const bool verify_cpu = env_or("BLACKWELL_Q4_CPU", "0") == "1";
     bool saw_split = false;
     for (const auto& test : data.at("cases")) {
         const auto layer = test.at("layer").get<int>(), expert = test.at("expert").get<int>();
@@ -771,11 +778,38 @@ TEST(Q4Stage, CrossShard) {
         std::cout << "layer=" << layer << " expert=" << expert << " shards=" << files.size() << "\n";
         saw_split |= files.size() > 1;
         Nvfp4Record::read(parts, host);
+        ASSERT_EQ(test.contains("cpu"), verify_cpu);
+        if (verify_cpu) {
+            const auto v = test.at("activation").get<std::vector<float>>();
+            float g;
+            std::memcpy(&g, host.data()+Nvfp4Record::pair_offset(1), sizeof(g));
+            std::vector<uint8_t> codes(1024), local(128);
+            std::vector<float> restored(2048);
+            cpu::quantize(v, g, restored, codes, local);
+            EXPECT_EQ(codes, test.at("codes").get<std::vector<uint8_t>>());
+            EXPECT_EQ(local, test.at("local").get<std::vector<uint8_t>>());
+            const auto exact = test.at("restored").get<std::vector<float>>();
+            ASSERT_EQ(exact.size(), restored.size());
+            EXPECT_EQ(std::memcmp(exact.data(), restored.data(), restored.size()*sizeof(float)), 0);
+            ASSERT_EQ(cpu::resolve(cpu::Isa::scalar), cpu::Isa::scalar);
+            for (auto mode : {cpu::Isa::scalar, cpu::Isa::avx2, cpu::Isa::avx512}) {
+                if (cpu::resolve(mode) != mode) continue;
+                SCOPED_TRACE(int(mode));
+                std::cout << "CPU verification ISA=" << int(mode) << "\n";
+                auto result = cpu::expert(host, v, mode);
+                auto& refs = test.at("cpu");
+                compare_rows(result.gate, 1, refs.at(1), 1, layer == 1);
+                compare_rows(result.up, 2, refs.at(2), 1, layer == 1);
+                compare_rows(result.product, 3, refs.at(3), 1, layer == 1);
+                compare_rows(result.down, 0, refs.at(0), 1, layer == 1);
+            }
+        }
         device.upload(host);
         for (int p = 0; p < 3; ++p)
             ASSERT_NO_FATAL_FAILURE(check_projection(device.d_ptr, p, x.d_ptr, test.at("matmul").at(p)));
     }
     ASSERT_TRUE(saw_split) << "No split expert exercised";
+    if (verify_cpu) RecordProperty("cpu_probe", "CrossShard");
 }
 
 TEST(Q4Stage, Ple) {

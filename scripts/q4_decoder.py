@@ -9,7 +9,7 @@ import numpy as np
 
 from check_q4_stage import GOLDEN, complete, expert_chain, read_at, read_expert
 from q4_layout import REV, digest, require
-from q4_semantics import hc_reference, norm, ple_reference, revision, rotate, select_groups, sigmoid, tensor
+from q4_semantics import engine_root, hc_reference, norm, ple_reference, revision, rotate, select_groups, sigmoid, tensor
 
 IDS = [9707, 11, 1879, 0]
 TEXT = "model.language_model."
@@ -318,7 +318,7 @@ def main():
     parser.add_argument("--ordered", action="store_true", help="independent FP32 hardware arithmetic schedule")
     args = parser.parse_args()
     require(not args.localize or args.compare, "Localization needs --compare")
-    print("engine", revision(GOLDEN.parent / "BlackwellLLM-MoE"), "golden", revision(GOLDEN),
+    print("engine", revision(engine_root("BlackwellLLM-MoE")), "golden", revision(GOLDEN),
           "model", REV, "script_sha256", digest(Path(__file__).read_bytes()), "IDs", IDS, "NumPy", np.__version__,
           "ordered FP32" if args.ordered else "CPU FP32, expert dots FP64 cast FP32",
           "exact routes/index/top8, relL2 <1e-5, max <2e-5*peak+1e-6,",

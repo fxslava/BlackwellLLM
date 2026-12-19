@@ -80,7 +80,7 @@ def quantize(x, g):
     return local, packed, restored
 
 
-def expert_chain(x, blobs, math=None):
+def expert_chain(x, blobs, math=None, *, include_product=False):
     """Single routed row, FP32 portable activation casts, FP64 dots."""
     g = np.frombuffer(blobs["scalars"], "<f4").reshape(3, 2)[:, 0]
     weights = [np.frombuffer(w, "<f4").reshape(-1, k)
@@ -97,7 +97,10 @@ def expert_chain(x, blobs, math=None):
     gate = project(1, x)
     up = project(2, x)
     product = (gate / (1 + np.exp(-gate))) * up
-    return [project(0, product).tolist(), gate.tolist(), up.tolist()]
+    rows = [project(0, product).tolist(), gate.tolist(), up.tolist()]
+    if include_product:
+        rows.append(product.tolist())
+    return rows
 
 
 def layer0(index, path, origin, h):
@@ -242,7 +245,23 @@ def cross_shard(samples):
     for layer, expert in samples:
         records, planes = read_expert(root, index, headers, layer, expert)
         print("Expert", layer, expert, [Path(r["path"]).name for r in records])
-        cases.append(dict(layer=layer, expert=expert, records=records, matmul=dots(x, planes)))
+        case = dict(layer=layer, expert=expert, records=records, matmul=dots(x, planes))
+        if os.environ.get("BLACKWELL_Q4_CPU") == "1":
+            activation = x[:2048].copy()
+            if layer == 1:
+                activation.fill(0)
+            elif layer == 3:
+                activation[::2] = -0.
+                activation[1::4] = 0.
+            elif layer == 20:
+                activation = np.random.default_rng(411).normal(0, .05, 2048).astype("f")
+            cpu = expert_chain(activation, planes, include_product=True)
+            g = np.frombuffer(planes["scalars"], "<f4")[2]
+            local, codes, restored = quantize(activation.reshape(-1, 16), g)
+            case.update(activation=activation.tolist(), cpu=cpu,
+                        local=local.view("u1").tolist(), codes=codes.ravel().tolist(),
+                        restored=restored.ravel().tolist())
+        cases.append(case)
     return dict(x=x.tolist(), cases=cases)
 
 
@@ -269,6 +288,9 @@ def run_case(mode, plan, exe):
         cases = list(ET.parse(xml).iter("testcase"))
         require(len(cases) == 1 and cases[0].get("result") == "completed" and
                 cases[0].get("name") == mode, "Missing or skipped staged case")
+        if mode == "CrossShard" and os.environ.get("BLACKWELL_Q4_CPU") == "1":
+            require(any(p.get("name") == "cpu_probe" and p.get("value") == mode
+                        for p in cases[0].iter("property")), "Missing CrossShard CPU verification")
 
 
 def main():
@@ -278,6 +300,9 @@ def main():
     parser.add_argument("--rehash", action="store_true", help="Stream the finalized shard SHA-256 again")
     parser.add_argument("--expert", nargs=2, type=int, action="append", metavar=("LAYER", "ID"))
     args = parser.parse_args()
+    cpu = os.environ.get("BLACKWELL_Q4_CPU", "0")
+    if cpu not in ("0", "1") or (cpu == "1" and args.stage != "CrossShard"):
+        parser.error("BLACKWELL_Q4_CPU=1 is only supported with --stage CrossShard (verification only)")
     if args.expert and args.stage != "CrossShard":
         parser.error("--expert requires CrossShard")
     if args.stage == "Integrity":

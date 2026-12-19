@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 from check_q4_stage import GOLDEN
 from q4_layout import REV, digest, require
-from q4_semantics import revision
+from q4_semantics import engine_root, revision
 
 LAYERS, TOP, EXPERTS = 40, 8, 256
 STEP = LAYERS * TOP
@@ -231,7 +231,7 @@ def main():
     require(args.verify or (args.policy, args.slots) == ("existing", 16), "Select a replay CSV with --verify")
     stem = (args.verify or source).stem
     files = [out / f"{stem}-{suffix}.csv" for suffix in ("access", "summary")]
-    print("engine", revision(GOLDEN.parent / "BlackwellLLM-MoE"), "golden", revision(GOLDEN),
+    print("engine", revision(engine_root("BlackwellLLM-MoE")), "golden", revision(GOLDEN),
           "model", REV, "analysis_sha256", digest(Path(__file__).read_bytes()), "source", source)
     traces = preload(source)
     replay = None

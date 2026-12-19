@@ -6,6 +6,7 @@ and NVIDIA ModelOpt nvfp4_tensor.py (SHA256
 471ccaba79b27b9df0dc52b65a98430657d4e69e9cec7487470ff80edd4f846c).
 """
 import argparse
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -291,6 +292,12 @@ def indexer(file, origin, header, rng):
                attended=attended, projected_b=projected_b, expected_b=expected_b, scores_b=scores_b)
 
 
+def engine_root(legacy):
+    """Allow a paired integration worktree without changing historical defaults."""
+    root = os.environ.get("Q4_ENGINE_ROOT")
+    return Path(root).resolve(strict=True) if root else GOLDEN.parent / legacy
+
+
 def revision(root):
     return subprocess.check_output(["git", "describe", "--always", "--dirty", "--abbrev=40"],
                                    cwd=root, text=True).strip()
@@ -304,7 +311,7 @@ def main():
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument("--exe", type=Path, help="Omit only for CPU reference inspection")
     args = parser.parse_args()
-    print("engine", revision(GOLDEN.parent / "BlackwellLLM-QSA"), "golden", revision(GOLDEN),
+    print("engine", revision(engine_root("BlackwellLLM-QSA")), "golden", revision(GOLDEN),
           "model", REV, "seed", SEED, "mode", args.mode, "CPU FP32", "GPU parity" if args.exe else "oracle only",
           "exact codes/IDs/decoded values, selection sets and GPU stable order, relative L2 <1e-5, max <2e-5*peak+1e-6", flush=True)
     _, path, origin, header = checkpoint("Layer0", False)
