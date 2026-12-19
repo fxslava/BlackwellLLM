@@ -105,7 +105,11 @@ TEST(Q4Stage, Decoder) {
     using namespace q4_stage;
     const auto root = env_or("BLACKWELL_Q4_MODEL", "");
     if (root.empty()) GTEST_SKIP() << "Opt-in Q4 decoder";
-    const auto directory = std::filesystem::current_path() / "out" / "q4-decoder";
+    const bool numpy = env_or("BLACKWELL_Q4_NUMPY", "") == "1";
+    if (numpy) { ASSERT_NE(env_or("BLACKWELL_Q4_BASELINE",""), "1"); }
+    const auto directory = std::filesystem::current_path() / "out" /
+                           (numpy ? "q4-portable" : "q4-decoder");
+    std::cout << "capture=" << directory << std::endl;
     std::filesystem::create_directories(directory);
     constexpr int context = 64;
     const auto policy = env_or("BLACKWELL_Q4_PLE", "hybrid");
@@ -127,7 +131,7 @@ TEST(Q4Stage, Decoder) {
     ASSERT_GE(host_budget(), bank + 96*mib);
     ExclusiveExperts experts({records,256,Nvfp4Record::raw,bank,
         [&](size_t i, std::span<uint8_t> dst) { weights.preload(i,dst); }},plan.slots);
-    DecoderSession session(context);
+    DecoderSession session(context,numpy);
     const WeightLookup lookup = [&](const std::string& key) {
         const auto& w = weights.dense.at(key);
         return MixView<const Bf16>{w.get(),w.count()};
