@@ -36,6 +36,10 @@ struct CacheStats {
     std::array<size_t,8> last_victim_plus_one{};
     size_t host_leases = 0; // admissions, independent of GPU LRU
     size_t peak_device_experts = 0, grouped_savings = 0;
+    // Transient slots are reserved separately from device_experts.
+    // stream_bytes is part of upload_bytes. Wait is exposed owner time.
+    size_t transient_slots = 0, stream_bytes = 0, stream_useful_bytes = 0;
+    uint64_t stream_wait_ns = 0, stream_upload_ns = 0;
 };
 
 // Admission and migration are owner-only. Workers may only read and drop
@@ -146,9 +150,13 @@ public:
         // Private QSA experiments only. The immutable host preload remains
         // authoritative. Device entries in this mode are disposable copies.
         bool replicate = false;
+        bool stream_layers = false; // reserve two transient layer banks
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
     uint64_t begin_token(uint64_t sequence, size_t rows = 1);
+    // Opt into layer streaming for this generation only. Called before
+    // attention/recurrence, with no route information. No-op in demand mode.
+    void prepare_layer(size_t layer, std::stop_token stop = {});
     // Migration mode only. A validated route has 1..kBatch unique IDs.
     // The callback enqueues consumers on the supplied nonblocking stream.
     // Pointers cannot escape it. A batch joins DMA once before publishing

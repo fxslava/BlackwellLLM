@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <future>
 #include <cstring>
 #include <climits>
 #ifdef _WIN32
@@ -199,6 +201,33 @@ struct Slot {
 
 constexpr size_t empty_key = SIZE_MAX;
 
+struct LayerStream {
+    using Clock = std::chrono::steady_clock;
+    static uint64_t elapsed(Clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+    }
+
+    Event last_use[2], copied[2];
+    int device = 0;
+    size_t requested = empty_key, pending = empty_key, ready = empty_key;
+    struct Upload { size_t bytes; uint64_t ns; bool cancelled; };
+    std::future<Upload> worker;
+    std::vector<uint8_t> used;
+    explicit LayerStream(size_t count) : used(count) { CUDA_CHECK_THROW(cudaGetDevice(&device)); }
+
+    void join(CacheStats& counters, bool discard) {
+        if (!worker.valid()) return;
+        const auto start = Clock::now();
+        const auto result = worker.get();
+        counters.stream_wait_ns += elapsed(start);
+        counters.stream_upload_ns += result.ns;
+        counters.upload_bytes += result.bytes;
+        counters.stream_bytes += result.bytes;
+        if (result.cancelled && !discard)
+            throw OperationCancelled("MoE: cancelled layer upload");
+    }
+};
+
 // Extra state only for the opt-in exclusive scheduler. Device addresses
 // and all RAM owners still belong to ExpertCache::Impl.
 struct Migration {
@@ -271,6 +300,7 @@ struct ExpertCache::Impl {
     bool faulted = false;
     CacheStats counters;
     std::unique_ptr<Migration> migration;
+    std::unique_ptr<LayerStream> pipeline;
 
     Impl(const ModelConfig& cfg, const SafetensorsLoader& experts, size_t capacity)
         : banks(collect_banks(cfg, experts)), count(cfg.moe.num_experts),
@@ -285,8 +315,13 @@ struct ExpertCache::Impl {
         : count(source.experts_per_layer), host(source.records),
           completions(std::make_shared<std::atomic<size_t>[]>(source.records)), raw(source.raw_bytes),
           stride(aligned_stride(source.raw_bytes)),
-          device(capacity * stride), pinned(2 * (config ? kBatch : 1) * stride), slots(capacity) {
-        if (config) migration = std::make_unique<Migration>(source.records, capacity, *config);
+          device(capacity * stride), pinned(2 * (config ? kBatch : 1) * stride),
+          slots(capacity - (config && config->stream_layers ? 2 * count : 0)) {
+        if (config) migration = std::make_unique<Migration>(source.records, slots.size(), *config);
+        if (config && config->stream_layers) {
+            pipeline = std::make_unique<LayerStream>(count);
+            counters.transient_slots = 2 * count;
+        }
         for (size_t n = 0; n < host.size(); ++n) {
             host[n] = std::make_shared<HostLease::Block>(stride);
             source.read(n, {host[n]->data.get(), source.raw_bytes});
@@ -299,6 +334,10 @@ struct ExpertCache::Impl {
 
     ~Impl() {
         // Also safe after a failed enqueue or cancellation before release().
+        if (pipeline) {
+            if (pipeline->worker.valid()) pipeline->worker.wait();
+            for (auto& event : pipeline->last_use) cudaEventSynchronize(event.value);
+        }
         if (migration) {
             cudaStreamSynchronize(migration->download);
             for (auto& slot : slots) cudaStreamWaitEvent(transfer, slot.last_use.value, 0);
@@ -324,6 +363,58 @@ struct ExpertCache::Impl {
 
     uint8_t* staging(size_t rank, bool download) {
         return static_cast<uint8_t*>(pinned.base()) + (2*rank + size_t(download))*stride;
+    }
+
+    uint8_t* bank(size_t layer) {
+        return device.get() + (slots.size() + (layer % 2)*count)*stride;
+    }
+
+    // The worker borrows only the immutable RAM preload, the otherwise
+    // idle transfer stream and the original two eight-record pinned ranges.
+    // It never owns a demand slot or updates owner-visible statistics.
+    void issue_layer(size_t layer, std::stop_token stop) {
+        auto& p = *pipeline;
+        p.worker = std::async(std::launch::async,[this,layer,stop] {
+            const auto start = LayerStream::Clock::now();
+            auto& stream = *pipeline;
+            CUDA_CHECK_THROW(cudaSetDevice(stream.device));
+            CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,stream.last_use[layer%2].value,0));
+            size_t uploaded = 0;
+            for (size_t i = 0; i < count && !stop.stop_requested(); i += kBatch) {
+                const size_t half = (i / kBatch) % 2;
+                const size_t n = (std::min)(count-i,kBatch);
+                auto* src = static_cast<uint8_t*>(pinned.base()) + half*kBatch*stride;
+                const auto copied_event = stream.copied[half].value;
+                CUDA_CHECK_THROW(cudaEventSynchronize(copied_event));
+                for (size_t j = 0; j < n; ++j)
+                    std::memcpy(src+j*stride,host[layer*count+i+j]->data.get(),stride);
+                CUDA_CHECK_THROW(cudaMemcpyAsync(bank(layer)+i*stride,src,n*stride,
+                                               cudaMemcpyHostToDevice,transfer));
+                CUDA_CHECK_THROW(cudaEventRecord(copied_event,transfer));
+                uploaded += n*stride;
+            }
+            CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
+            return LayerStream::Upload{uploaded,LayerStream::elapsed(start),uploaded != count*stride};
+        });
+        p.pending = layer;
+    }
+
+    void ensure_layer(size_t layer, std::stop_token stop) {
+        auto& p = *pipeline;
+        if (p.requested != layer) throw std::logic_error("MoE: wrong streamed layer");
+        if (p.ready == layer) return;
+        if (p.pending != layer) throw std::logic_error("MoE: missing layer upload");
+        p.join(counters,false);
+        p.pending = empty_key;
+        p.ready = layer;
+        std::fill(p.used.begin(),p.used.end(),0);
+        if (layer+1 < host.size()/count) issue_layer(layer+1,stop);
+    }
+
+    void reset_pipeline() {
+        auto& p = *pipeline;
+        p.join(counters,true);
+        p.requested = p.pending = p.ready = empty_key;
     }
 
     // Keep host[] and slots[] unchanged through the terminal upload event.
@@ -390,6 +481,7 @@ struct ExpertCache::Impl {
         auto& m = *migration;
         faulted = m.poisoned = true;
         CUDA_CHECK_THROW(cudaStreamSynchronize(compute));
+        if (pipeline) reset_pipeline();
         CUDA_CHECK_THROW(cudaStreamSynchronize(m.download));
         CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
         for (size_t r = 0; r < kBatch; ++r) {
@@ -417,6 +509,11 @@ struct ExpertCache::Impl {
         m.generation = 0;
         m.rows = 0;
         if (m.config.replicate) {
+            if (pipeline) {
+                reset_pipeline();
+                for (auto& event : pipeline->last_use)
+                    CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,event.value,0));
+            }
             for (auto& slot : slots)
                 CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,slot.last_use.value,0));
             CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
@@ -575,6 +672,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         !slots || slots > (config ? kMaxMigrationSlots : kDefaultSlots) ||
         slots > source.records || slots > budget / stride || ranges > kBudgetBytes / stride ||
         (config && config->protection > 2) ||
+        (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
         source.records > source.host_budget / stride)
         throw std::invalid_argument("MoE: invalid exclusive preload geometry or budget");
     const size_t required = source.records * stride;
@@ -602,10 +700,25 @@ uint64_t ExpertCache::begin_token(uint64_t sequence, size_t rows) {
     if (!c.migration || c.faulted || c.migration->active)
         throw std::logic_error("MoE: unavailable migration scheduler");
     auto& m = *c.migration;
+    if (c.pipeline) c.reset_pipeline();
     m.generation = m.policy.begin_token(sequence, rows);
     m.rows = rows;
     m.sequence = sequence;
     return m.generation;
+}
+
+void ExpertCache::prepare_layer(size_t layer, std::stop_token stop) {
+    auto& c = *impl_;
+    if (!c.pipeline) return;
+    if (c.faulted || c.migration->active || !c.migration->generation ||
+        layer >= c.host.size()/c.count)
+        throw std::logic_error("MoE: invalid streamed layer");
+    if (stop.stop_requested()) throw OperationCancelled("MoE: cancelled prefetch");
+    auto& p = *c.pipeline;
+    if (p.requested == layer) return;
+    if (p.pending == empty_key) c.issue_layer(layer,stop);
+    else if (p.pending != layer) throw std::logic_error("MoE: nonsequential stream");
+    p.requested = layer;
 }
 
 void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
@@ -660,16 +773,27 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     for (auto& move : m.moves) move.saved = false;
     m.active = true;
     uint64_t hit_mask = 0;
+    auto* pipeline = c.pipeline && c.pipeline->requested != empty_key ? c.pipeline.get() : nullptr;
     size_t soft = 0;
     try {
         const auto check_cancel = [&] {
             if (stop.stop_requested()) throw OperationCancelled("MoE: cancelled migration");
         };
         cudaEvent_t terminal = nullptr;
+        if (pipeline) {
+            c.ensure_layer(layer,stop);
+            CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,pipeline->last_use[layer%2].value,0));
+        }
         for (size_t r = 0; r < ids.size(); ++r) {
             check_cancel();
             if (m.queue.next() != handles[r]) throw std::logic_error("MoE: unordered demand");
             auto& move = m.moves[r];
+            if (pipeline) {
+                consume(r,c.bank(layer)+ids[r]*c.stride);
+                if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
+                if (!row_masks.empty()) saved += std::popcount(unsigned(row_masks[r])) - 1;
+                continue;
+            }
             move.slot = m.select(move.key);
             move.victim = m.keys[move.slot];
             auto& slot = c.slots[move.slot];
@@ -701,6 +825,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         }
         // All victim copies precede their corresponding uploads. The last
         // upload event therefore joins both directions, including one-slot reuse.
+        if (pipeline)
+            CUDA_CHECK_THROW(cudaEventRecord(pipeline->last_use[layer%2].value,compute));
         if (terminal) CUDA_CHECK_THROW(cudaEventSynchronize(terminal));
         if (m.config.inject) m.config.inject(FaultPoint::Commit,ids.size()-1);
         check_cancel();
@@ -714,6 +840,17 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     }
     c.counters.last_victim_plus_one.fill(0);
     for (size_t r = 0; r < ids.size(); ++r) {
+        if (pipeline) {
+            if (!pipeline->used[ids[r]]) {
+                pipeline->used[ids[r]] = 1;
+                c.counters.stream_useful_bytes += c.stride;
+                ++c.counters.misses;
+            } else {
+                ++c.counters.hits;
+                hit_mask |= uint64_t{1} << r;
+            }
+            continue;
+        }
         if (m.moves[r].victim != empty_key && m.moves[r].victim != m.moves[r].key)
             c.counters.last_victim_plus_one[r] = m.moves[r].victim + 1;
         if (hit_mask & (uint64_t{1} << r)) ++c.counters.hits;
