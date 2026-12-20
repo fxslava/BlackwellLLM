@@ -24,6 +24,80 @@ TEST(Q4SpillPlan, FixedStagingAndReplicaGrowth) {
     EXPECT_LT(c.pinned,32ull<<20);
 }
 
+// The final row of page 127 and all of page 128 are provisional together.
+// Cancellation retains the backing allocation but must preserve the first
+// fifteen committed rows and discard every byte of the abandoned suffix.
+TEST_F(Q4Spill, LazyBackingCrossBlockCancelAndRetry) {
+    constexpr int cap=2065, page=32768, stride=2048;
+    constexpr size_t initial=10ull*128*page, full=10ull*130*page;
+    SpillStore store(cap,2,true);
+    EXPECT_EQ(store.committed_bytes(),0u);
+    std::vector<uint8_t> expected(10*2*page);
+    std::mt19937 rng(7688);
+    for (auto& b:expected) b=uint8_t(rng());
+    const int ok=0;
+    auto publish=[&] {
+        CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+        store.commit(&ok);
+    };
+    auto stage=[&](int pos,int count,bool discard) {
+        store.begin(pos,count);
+        for (int layer=0;layer<10;++layer) {
+            for (int i=pos;i<pos+count;++i) {
+                auto* dst=store.append(layer,i);
+                if (i<2032) {
+                    if (!(i%16)) CUDA_CHECK_THROW(cudaMemsetAsync(dst,0,page,nullptr));
+                } else if (discard) {
+                    CUDA_CHECK_THROW(cudaMemsetAsync(dst,0xaf,stride,nullptr));
+                } else {
+                    const auto* src=expected.data()+layer*2*page+(i-2032)*stride;
+                    CUDA_CHECK_THROW(cudaMemcpy(dst,src,stride,cudaMemcpyHostToDevice));
+                }
+            }
+        }
+        store.seal();
+    };
+    stage(0,1024,false);
+    publish();
+    EXPECT_EQ(store.committed_bytes(),initial);
+    stage(1024,1023,false);
+    publish();
+    EXPECT_EQ(store.committed_bytes(),initial);
+    stage(2047,17,true);
+    EXPECT_EQ(store.committed_bytes(),full);
+    ASSERT_TRUE(store.cancel());
+    EXPECT_EQ(store.committed_bytes(),full);
+    EXPECT_THROW(store.begin(2064,1),std::logic_error);
+    stage(2047,17,false);
+    publish();
+    CudaVector<kv::PageView> table(130);
+    CudaVector<int> ids(2051);
+    std::vector<int> selection(2051,-1);
+    std::iota(selection.begin(),selection.begin()+32,2032);
+    ids.upload(selection);
+    store.begin(2064,1);
+    for (int layer=0;layer<10;++layer) {
+        CUDA_CHECK_THROW(cudaMemsetAsync(store.append(layer,2064),0,stride,nullptr));
+        PagedAttention op{2064,1,cap,16,{table,130},{},{ids,2051},{},{},kv::Phase::decode,{}};
+        store.attend(layer,op,table.d_ptr,[&](PagedAttention,float*) {
+            std::vector<kv::PageView> views;
+            table.download(views);
+            std::vector<uint8_t> bytes(page);
+            for (int p:{127,128}) {
+                ASSERT_NE(views[p].data,nullptr);
+                CUDA_CHECK_THROW(cudaMemcpy(bytes.data(),views[p].data,page,cudaMemcpyDeviceToHost));
+                const auto* src=expected.data()+(layer*2+p-127)*page;
+                EXPECT_EQ(std::memcmp(bytes.data(),src,page),0) << layer << " page " << p;
+            }
+        });
+    }
+    store.seal();
+    publish();
+    store.reset();
+    EXPECT_EQ(store.committed_bytes(),full);
+    EXPECT_EQ(store.stats().faults,20u);
+}
+
 // Force the same physical slot through alternating logical layers and
 // pages. Check all 32768 bytes, including arbitrary BF16 NaN bit patterns.
 TEST_F(Q4Spill, DirtyAppendRepeatedCleanEvictionAndRollback) {
