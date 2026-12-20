@@ -338,6 +338,37 @@ TEST_F(Q4WideChat, AutomaticFallbackAndExplicitWidthUseSyntheticMetadata) {
     EXPECT_EQ(odd.residency,ExpertResidency::exclusive);
 }
 
+TEST_F(Q4WideChat, AutomaticWidthRespectsGenerationReservationAndLogicalChunk) {
+    write(q4_metadata());
+    options.execution=Execution::gpu;
+    options.q4.slots=16;
+    options.q4.prefill_mode=PrefillMode::automatic;
+    options.request.max_context_length=384;
+    options.max_new_tokens=64;
+    const auto full=resolve_chat(options).q4.value();
+    EXPECT_EQ(full.prefill_width,320u);
+    EXPECT_EQ(full.chunk,320u);
+    options.request.max_context_length=331;
+    options.max_new_tokens=12;
+    options.q4.chunk=1024;
+    const auto bounded=resolve_chat(options).q4.value();
+    EXPECT_EQ(bounded.chunk,1024u);
+    EXPECT_EQ(bounded.prefill_width,319u);
+    for (const size_t chunk : {1u,2u,8u,9u,111u}) {
+        SCOPED_TRACE(chunk);
+        options.q4.chunk=chunk;
+        const auto plan=resolve_chat(options).q4.value();
+        EXPECT_EQ(plan.prefill_width,chunk);
+        EXPECT_EQ(plan.prefill_mode,chunk==1 ? PrefillMode::serial :
+                  chunk<=8 ? PrefillMode::small_batch : PrefillMode::wide);
+        EXPECT_TRUE(plan.fallback.empty());
+    }
+    options.q4.prefill_width=512;
+    const auto pinned=resolve_chat(options).q4.value();
+    EXPECT_EQ(pinned.prefill_width,512u);
+    EXPECT_EQ(pinned.chunk,111u);
+}
+
 TEST(Q4CpuDecoder, WideBudgetsChargeScratchAndHostBankIndependently) {
     using namespace blackwell::qwen4;
     constexpr size_t MiB=1ull<<20;
