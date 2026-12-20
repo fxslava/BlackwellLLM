@@ -9,8 +9,9 @@ using namespace blackwell::qwen4;
 using Q4WideCuda = test_utils::CudaStreamTest;
 
 TEST(Q4WideCpu, WideOptInDoesNotChangeAdmission) {
-    EXPECT_EQ(Generation::limit,384u);
-    EXPECT_THROW(Generation::admit(4096,0,384,1),std::out_of_range);
+    EXPECT_EQ(Generation::limit,1048576u);
+    EXPECT_NO_THROW(Generation::admit(4096,0,384,1));
+    EXPECT_THROW(Generation::admit(4096,0,4096,1),std::out_of_range);
     const auto validate=[](size_t rows,KvMode mode=KvMode::gpu,
                            QsaPath path=QsaPath::pointer,Arithmetic math=Arithmetic::bf16) {
         return DecoderSession::validate(4096,math,mode,rows,true,path);

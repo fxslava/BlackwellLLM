@@ -7,17 +7,19 @@ namespace blackwell::qwen4 {
 
 using TextTurns = std::vector<std::pair<std::string, std::string>>;
 
-// Text only, reasoning effort off. Control IDs are emitted separately from
+// Text only, reasoning effort off by default. Control IDs are emitted separately from
 // ordinary content, so flattening to a string before BPE is not equivalent.
-std::vector<uint32_t> encode_chat(const TiktokenTokenizer& ranks, const TextTurns& messages);
+std::vector<uint32_t> encode_chat(const TiktokenTokenizer& ranks, const TextTurns& messages,
+                                  std::string_view effort = "off");
 
 class Chat {
     TiktokenTokenizer ranks_;
+    std::string effort_;
 
 public:
-    explicit Chat(const std::string& root);
+    explicit Chat(const std::string& root, std::string effort = "off");
     std::vector<uint32_t> encode(const TextTurns& messages) const {
-        return encode_chat(ranks_, messages);
+        return encode_chat(ranks_, messages, effort_);
     }
     // Incremental template suffix after a committed assistant turn.
     std::vector<uint32_t> continuation(const std::string& user, bool closed) const;

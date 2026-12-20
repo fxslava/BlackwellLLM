@@ -24,7 +24,7 @@ const std::string& checked_model_path(const EffectiveConfig& config,const Chat& 
     // User content is encoded separately. One ASCII byte costs the minimum
     // one token for a nonempty message. Check the actual system prompt too.
     const auto minimum = initial_prompt(config,chat,"x").size();
-    if (minimum > config.max_context_length - config.max_new_tokens)
+    if (minimum > config.max_context_length - (config.q4->fit_generation ? 1 : config.max_new_tokens))
         throw std::invalid_argument("Qwen4 chat template and shortest user message need " +
             std::to_string(minimum) + " prompt positions. Increase context or reduce system text or max new tokens");
     return config.model_dir;
@@ -45,7 +45,7 @@ public:
         : config_(config),
           mode_(config.q4->schedule == Execution::gpu ? HybridMode::gpu :
                 config.q4->schedule == Execution::dynamic ? HybridMode::dynamic : HybridMode::first),
-          chat_(config.model_dir), weights_(checked_model_path(config,chat_)),
+          chat_(config.model_dir,config.q4->reasoning_effort), weights_(checked_model_path(config,chat_)),
           session_(static_cast<int>(config.max_context_length),
                    config.q4->arithmetic == ArithmeticMode::bf16 ? Arithmetic::bf16 : Arithmetic::ordered,
                    cache_mode(config.q4->kv),
@@ -88,8 +88,19 @@ public:
     void reset() override { generation_->reset(); closed_ = false; }
 
     GenerationResult generate(std::string_view user,const TokenStream& stream,std::stop_token stop) override {
-        const auto ids = position() ? chat_.continuation(std::string(user),closed_)
+        const bool resume = user.empty();
+        const auto ids = resume ? std::vector<uint32_t>{} :
+                         position() ? chat_.continuation(std::string(user),closed_)
                                     : initial_prompt(config_,chat_,user);
+        // API clients reserve the entire requested reply by default. In
+        // fit mode only the reply ceiling may shrink, never the prompt.
+        const auto remaining = config_.max_context_length - position();
+        if (ids.size() >= remaining)
+            throw std::out_of_range("Qwen4 needs " + std::to_string(ids.size()) +
+                " prompt positions and room for a reply. Remaining positions: " +
+                std::to_string(remaining) + ". Shorten the message or /reset");
+        const auto allowance = config_.q4->fit_generation ?
+            (std::min)(config_.max_new_tokens, remaining - ids.size()) : config_.max_new_tokens;
         GenerationResult turn;
         turn.prompt_tokens = ids.size();
         auto check = [&] { if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 turn"); };
@@ -99,13 +110,13 @@ public:
         const auto start = Clock::now();
         try {
             check();
-            const auto result = generation_->generate(ids,config_.max_new_tokens,[&](uint32_t token) {
+            const auto result = generation_->generate(ids,allowance,[&](uint32_t token) {
                 check();
                 const auto bytes = chat_.decode(token);
                 turn.text += bytes;
                 if (stream) stream(token,bytes);
                 check();
-            },stop,{},mode_,mode_,{},config_.temperature,config_.top_p,config_.top_k,config_.seed,&timing);
+            },stop,{},mode_,mode_,{},config_.temperature,config_.top_p,config_.top_k,config_.seed,&timing,resume);
             closed_ = result.eos && result.terminal == 248046;
             turn.eos = result.eos;
             turn.generated_tokens = result.tokens.size();

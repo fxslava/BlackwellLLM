@@ -51,6 +51,9 @@ public:
     size_t position() const; // Committed token count, including consumed EOS.
     GenerationResult generate(std::string_view user, const TokenStream& stream = {},
                               std::stop_token stop = {});
+    // Qwen4 only. Resume a length-limited reply without injecting a user
+    // message, changing the sampling sequence or overriding EOS.
+    GenerationResult continue_generation(const TokenStream& stream = {}, std::stop_token stop = {});
     void reset();
 
 private:

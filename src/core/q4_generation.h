@@ -4,7 +4,6 @@
 #include "operation_cancelled.h"
 #include "q4_session.h"
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <chrono>
 #include <numeric>
@@ -18,7 +17,10 @@ namespace blackwell::qwen4 {
 // mutations of the borrowed session and expert bank until it is discarded.
 class Generation {
 public:
-    static constexpr size_t limit = 384;
+    static constexpr size_t limit = 1048576;
+    static constexpr size_t history_bytes(size_t capacity) {
+        return capacity * (sizeof(uint32_t) + sizeof(HybridMode) + sizeof(kv::Phase));
+    }
     static constexpr size_t vocab = decoder_detail::Step::V;
     // A tile has already joined its producer, consumers and page transaction
     // when it returns. Observe that boundary without tracing individual logits.
@@ -39,7 +41,8 @@ public:
     Generation(DecoderSession& session, NgramReader& reader, const NgramHash& hash,
                float scale, ExclusiveExperts& experts, WeightLookup weights)
         : session_(session), reader_(reader), hash_(hash), scale_(scale),
-          experts_(experts), weights_(std::move(weights)), logits_(vocab) {
+          experts_(experts), weights_(std::move(weights)), logits_(vocab),
+          ids_(session.capacity()), modes_(session.capacity()), phases_(session.capacity()) {
         if (session_.position() || !weights_) throw std::invalid_argument("Q4 generation initialization");
     }
     Generation(const Generation&) = delete;
@@ -53,6 +56,8 @@ public:
         experts_.cancel();
         session_.reset();
         committed_ = 0;
+        resumable_ = false;
+        last_ = nullptr;
         healthy_ = true;
     }
 
@@ -75,9 +80,16 @@ public:
                     HybridMode prefill = HybridMode::first, HybridMode decode = HybridMode::first,
                     std::span<const uint32_t> stop_sequence = {},
                     float temperature = 0.f, float top_p = 1.f, size_t top_k = 20, uint32_t seed = 0,
-                    Timing* timing = nullptr) {
+                    Timing* timing = nullptr, bool resume = false) {
         check_idle();
-        admit(size_t(session_.capacity()), committed_, prompt.size(), max_new);
+        if (resume) {
+            if (!prompt.empty() || !stop_sequence.empty() || !resumable_ || !last_)
+                throw std::invalid_argument("Q4 continuation needs an unfinished assistant reply");
+            if (!max_new || max_new > size_t(session_.capacity())-committed_)
+                throw std::out_of_range("Q4 continuation exceeds context");
+        } else {
+            admit(size_t(session_.capacity()), committed_, prompt.size(), max_new);
+        }
         if (stop_sequence.size() > limit || !std::isfinite(temperature) || temperature < 0 ||
             !(top_p > 0 && top_p <= 1) || !top_k || top_k > vocab)
             throw std::invalid_argument("Invalid Q4 generation options");
@@ -89,7 +101,7 @@ public:
         check();
         Result result;
         result.tokens.reserve(max_new);
-        std::mt19937 rng(seed);
+        auto rng = resume ? committed_rng_ : std::mt19937(seed);
         if (temperature > 0) ranks_.resize(vocab);
         experts_.set_mode(decode); // validate both policies before processing the prompt
         experts_.set_mode(prefill);
@@ -112,8 +124,8 @@ public:
             }
         };
         try {
-            const float* next;
-            {
+            const float* next = last_;
+            if (!resume) {
                 QSA_RANGE("wave3.prefill");
                 next = session_.run_prompt(std::span(ids_).subspan(committed_,prompt.size()),
                     reader_,hash_,scale_,experts_,weights_,trace,stop);
@@ -161,6 +173,9 @@ public:
             flush(result.tokens.size());
             check();
             committed_ = used;
+            last_ = next;
+            committed_rng_ = rng;
+            resumable_ = !result.eos && stop_sequence.empty();
             return result;
         } catch (...) {
             restore();
@@ -182,17 +197,18 @@ private:
         healthy_ = false;
         experts_.cancel();
         session_.reset();
+        last_ = nullptr;
         for (size_t i = 0; i < committed_;) {
             size_t end = i+1;
             experts_.set_mode(modes_[i]);
             // Replaying a decode as prefill would change K/V and recurrent
             // state whenever a compressed page influenced that token.
             if (phases_[i] == kv::Phase::decode) {
-                session_.run(std::span(ids_).subspan(i,1),reader_,hash_,scale_,experts_,weights_,
+                last_ = session_.run(std::span(ids_).subspan(i,1),reader_,hash_,scale_,experts_,weights_,
                              {},{},kv::Phase::decode);
             } else {
                 while (end < committed_ && phases_[end] == phases_[i] && modes_[end] == modes_[i]) ++end;
-                session_.run_prompt(std::span(ids_).subspan(i,end-i),reader_,hash_,scale_,experts_,weights_);
+                last_ = session_.run_prompt(std::span(ids_).subspan(i,end-i),reader_,hash_,scale_,experts_,weights_);
             }
             i = end;
         }
@@ -234,9 +250,14 @@ private:
     WeightLookup weights_;
     std::vector<float> logits_;
     std::vector<uint32_t> ranks_;
-    std::array<uint32_t,limit> ids_{};
-    std::array<HybridMode,limit> modes_{};
-    std::array<kv::Phase,limit> phases_{};
+    std::vector<uint32_t> ids_;
+    std::vector<HybridMode> modes_;
+    std::vector<kv::Phase> phases_;
+    // Borrowed from the last successful run until the next run or reset.
+    // Rollback rebuilds this pointer while replaying the committed prefix.
+    const float* last_ = nullptr;
+    std::mt19937 committed_rng_;
+    bool resumable_ = false;
     size_t committed_ = 0;
     bool healthy_ = true, active_ = false;
 };
