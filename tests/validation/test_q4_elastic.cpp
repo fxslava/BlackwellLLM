@@ -183,7 +183,7 @@ TEST_F(Q4CudaElastic, RingWrapCancelPredictionAndRestorePast4096) {
 // Validate the stable 512-group merge separately from the trained model.
 // Reference ranks use the actual unrounded FP32 scores before selection.
 TEST_F(Q4CudaElastic, LongIndexerStableAcrossEveryPowerOfTwoBoundary) {
-    constexpr int n=5, capacity=65536, groups=capacity/4;
+    constexpr int n=5, capacity=1048576, groups=capacity/4;
     CudaVector<float> projected(n*640), query(n*512), keys(groups*128), tail(384), scores(n*groups);
     CudaVector<__nv_bfloat16> qnorm(128), knorm(128);
     CudaVector<int> ids(n*2051);
@@ -193,7 +193,7 @@ TEST_F(Q4CudaElastic, LongIndexerStableAcrossEveryPowerOfTwoBoundary) {
             projected.upload(test_utils::random_uniform(projected.num_elements,126));
             tail.upload(test_utils::random_uniform(tail.num_elements,127));
         }
-        for (int end : {5,2049,4097,8193,16385,32769,65536}) {
+        for (int end : {5,2049,4097,8193,16385,32769,65536,65537,131073,262145,524289,1048576}) {
             SCOPED_TRACE(end);
             Indexer op{end-n,n,capacity,{projected,n*640},{qnorm,128},{knorm,128},
                        {query,n*512},{keys,groups*128},{tail,384},{scores,n*groups},{ids,n*2051}};
@@ -209,7 +209,10 @@ TEST_F(Q4CudaElastic, LongIndexerStableAcrossEveryPowerOfTwoBoundary) {
                 std::iota(ranked.begin(),ranked.end(),0);
                 const auto* score=raw.data()+row*groups;
                 ASSERT_TRUE(std::all_of(score,score+visible/4,[](float x){ return std::isfinite(x); }));
-                ASSERT_TRUE(std::all_of(score+visible/4,score+groups,[](float x){ return x<0 && std::isinf(x); }));
+                // The long ranker materializes through the last 512-group
+                // merge only. Leave unused workspace unconstrained.
+                const int extent = (std::min)(groups,512*(1+end/2048));
+                ASSERT_TRUE(std::all_of(score+visible/4,score+extent,[](float x){ return x<0 && std::isinf(x); }));
                 std::stable_sort(ranked.begin(),ranked.end(),[&](int a,int b){return score[a]>score[b];});
                 std::vector<int> expected(2051,-1);
                 for (int i=0;i<(std::min)(2048,visible/4*4);++i) expected[i]=ranked[i/4]*4+i%4;
