@@ -2,9 +2,11 @@
 $ErrorActionPreference = 'Stop'
 $profileName = $args[0]
 if ($profileName -notin 'interactive','long') { throw 'Unknown Qwen4 profile' }
-$exe = Join-Path $PSScriptRoot "../../out/$profileName/blackwell_llm.exe"
+$folder = if ($profileName -eq 'interactive') { 'interactive' } else { 'final' }
+$exe = Join-Path $PSScriptRoot "../../out/$folder/blackwell_llm.exe"
 $flags = $args[1..($args.Length-1)]
 if ($flags -contains '--lazy') { throw 'Profiles load weights before prompting.' }
+if ($flags -contains '--help') { & $exe @flags; exit $LASTEXITCODE }
 $mutex = [Threading.Mutex]::new($false,'Local\BWQ4PrecisionGPU')
 $held = $false
 try {
