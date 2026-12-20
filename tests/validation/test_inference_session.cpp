@@ -128,7 +128,7 @@ TEST_F(InferenceChat, InvalidRequestsFailBeforeModelInitialization) {
     EXPECT_THROW(resolve_chat(bad),std::invalid_argument);
 }
 
-TEST_F(InferenceChat, RecognizesOnlySupportedQ4LayoutAndGuardsDraftAdmission) {
+std::string q4_metadata() {
     // All topology and quantization fields are synthetic. No tokenizer,
     // safetensor index, device query or model storage is needed.
     std::string config = R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],
@@ -155,6 +155,11 @@ TEST_F(InferenceChat, RecognizesOnlySupportedQ4LayoutAndGuardsDraftAdmission) {
         config += R"(,"model.language_model.layers.)" + std::to_string(i) +
                   R"(.mlp.experts":{"quant_algo":"NVFP4","group_size":16})";
     config += "}}}";
+    return config;
+}
+
+TEST_F(InferenceChat, RecognizesOnlySupportedQ4LayoutAndGuardsDraftAdmission) {
+    const auto config=q4_metadata();
     write(config);
     const auto model = inspect_model(options.model_dir);
     EXPECT_TRUE(model.qwen4);
@@ -209,7 +214,157 @@ TEST_F(InferenceChat, RecognizesOnlySupportedQ4LayoutAndGuardsDraftAdmission) {
     }
 }
 
+TEST_F(InferenceChat, DenseRejectsEvenAutomaticQ4Options) {
+    write_qwen35(false);
+    options.q4.prefill_mode = PrefillMode::automatic;
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+    options.q4 = {};
+    options.q4.prefill_width = 1;
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+    options.q4 = {};
+    options.q4.residency = ExpertResidency::automatic;
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+    options.q4 = {};
+    options.q4.transfer = ExpertTransfer::automatic;
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+    options.q4 = {};
+    options.q4.diagnostics = true;
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+}
+
 #ifdef BLACKWELL_Q4_DRAFTS
+TEST_F(InferenceChat, RejectsInconsistentWidePlansBeforeDeviceAdmission) {
+    write(q4_metadata());
+    options.execution=Execution::gpu;
+    options.q4.prefill_mode=PrefillMode::wide;
+    auto reject = [](ChatOptions bad) { EXPECT_THROW(resolve_chat(bad),std::invalid_argument); };
+    for (size_t w : {0u,1u,8u,1025u}) {
+        auto bad=options;
+        bad.q4.prefill_width=w;
+        reject(bad);
+    }
+    for (auto kv : {KvStorage::legacy,KvStorage::ram,KvStorage::gpu_int8,KvStorage::ram_int8}) {
+        auto bad=options;
+        bad.q4.kv=kv;
+        reject(bad);
+    }
+    auto bad=options;
+    bad.execution=Execution::cpu_first;
+    reject(bad);
+    bad.execution=Execution::dynamic;
+    reject(bad);
+    bad=options;
+    bad.q4.batched_prefill=true;
+    reject(bad);
+    bad=options;
+    bad.q4.prefill_mode=PrefillMode::serial;
+    bad.q4.prefill_width=2;
+    reject(bad);
+    bad.q4.prefill_mode=PrefillMode::small;
+    bad.q4.prefill_width=9;
+    reject(bad);
+    bad=options;
+    bad.q4.transfer=static_cast<ExpertTransfer>(99);
+    reject(bad);
+    bad=options;
+    bad.q4.residency=static_cast<ExpertResidency>(99);
+    reject(bad);
+    bad=options;
+    bad.q4.prefill_mode=static_cast<PrefillMode>(99);
+    reject(bad);
+    for (auto transfer : {ExpertTransfer::late,ExpertTransfer::eager}) {
+        bad=options;
+        bad.q4.transfer=transfer;
+        bad.q4.residency=ExpertResidency::exclusive;
+        reject(bad);
+        bad.q4.residency=ExpertResidency::replicated;
+        bad.q4.slots=512;
+        reject(bad);
+        bad.q4.slots=513;
+        bad.q4.chunk=8;
+        reject(bad);
+        bad.q4.prefill_mode=PrefillMode::small;
+        reject(bad);
+    }
+}
+
+using Q4WideChat = InferenceChat;
+TEST_F(Q4WideChat, AutomaticFallbackAndExplicitWidthUseSyntheticMetadata) {
+    // Successful resolve_chat checks current RAM and VRAM availability.
+    // No model, tokenizer, session or driver allocation is requested.
+    write(q4_metadata());
+    options.execution=Execution::gpu;
+    options.q4.slots=16;
+    const auto original=resolve_chat(options).q4.value();
+    EXPECT_FALSE(original.batched_prefill);
+    EXPECT_EQ(original.prefill_mode,PrefillMode::serial);
+    EXPECT_EQ(original.prefill_width,1u);
+    EXPECT_EQ(original.residency,ExpertResidency::exclusive);
+    options.q4.prefill_mode=PrefillMode::automatic;
+    const auto wide=resolve_chat(options).q4.value();
+    EXPECT_EQ(wide.prefill_mode,PrefillMode::wide);
+    EXPECT_GT(wide.prefill_width,8u);
+    EXPECT_GT(wide.device_workspace,original.device_workspace);
+    EXPECT_EQ(wide.transfer,ExpertTransfer::demand);
+    EXPECT_TRUE(wide.fallback.empty());
+    options.q4.kv=KvStorage::legacy;
+    const auto legacy=resolve_chat(options).q4.value();
+    EXPECT_EQ(legacy.prefill_mode,PrefillMode::serial);
+    EXPECT_FALSE(legacy.fallback.empty());
+    options.q4.kv.reset();
+    options.vram_bytes=wide.vram_bytes-1;
+    const auto limited=resolve_chat(options);
+    const auto& small=limited.q4.value();
+    EXPECT_EQ(small.prefill_mode,PrefillMode::small);
+    EXPECT_EQ(small.prefill_width,8u);
+    EXPECT_EQ(small.slots,16u);
+    EXPECT_FALSE(small.fallback.empty());
+    EXPECT_NE(describe(limited).find(small.fallback),std::string::npos);
+    options.q4.prefill_width=wide.prefill_width;
+    EXPECT_THROW(resolve_chat(options),std::runtime_error);
+    options.vram_bytes.reset();
+    options.q4.chunk=111;
+    options.q4.residency=ExpertResidency::exclusive;
+    options.q4.prefill_width=65;
+    const auto odd=resolve_chat(options).q4.value();
+    EXPECT_EQ(odd.prefill_width,65u);
+    EXPECT_EQ(odd.chunk,111u);
+    EXPECT_EQ(odd.residency,ExpertResidency::exclusive);
+}
+
+TEST(Q4CpuDecoder, WideBudgetsChargeScratchAndHostBankIndependently) {
+    using namespace blackwell::qwen4;
+    constexpr size_t MiB=1ull<<20;
+    Q4Plan p;
+    p.schedule=Execution::gpu;
+    p.batched_prefill=true;
+    p.prefill_mode=PrefillMode::wide;
+    p.chunk=1024;
+    p.ram_budget=65536*MiB;
+    p.vram_budget=9216*MiB;
+    p.pinned_budget=96*MiB;
+    for (size_t n : {9u,32u,64u,65u,128u,256u,512u,1024u}) {
+        p.prefill_width=n;
+        p.residency=ExpertResidency::exclusive;
+        plan_chat_resources(p,384,513,false);
+        const auto staging=(std::max)(n,size_t{64})*2048;
+        EXPECT_EQ(p.device_workspace,8*MiB+40960*n*sizeof(float)+staging);
+        auto replica=p;
+        replica.residency=ExpertResidency::replicated;
+        replica.transfer=ExpertTransfer::late;
+        plan_chat_resources(replica,384,513,false);
+        EXPECT_EQ(replica.ram_bytes,p.ram_bytes);
+        EXPECT_EQ(replica.vram_bytes,p.vram_bytes);
+        EXPECT_EQ(replica.pinned_bytes,p.pinned_bytes);
+        EXPECT_GE(p.ram_bytes,TextWeights::bank+p.pinned_bytes);
+        auto tight=p;
+        tight.pinned_budget=p.pinned_bytes-1;
+        tight.slots=0;
+        EXPECT_THROW(plan_chat_resources(tight,384,513,false),std::invalid_argument);
+        EXPECT_EQ(tight.slots,0u);
+    }
+}
+
 TEST(Q4CpuDecoder, ChatAdmissionChecksAllBudgetsBeforePublication) {
     using namespace blackwell::qwen4;
     constexpr size_t MiB = 1u << 20;
