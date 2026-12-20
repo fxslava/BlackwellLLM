@@ -275,6 +275,6 @@ cudaError_t launch_selected_attention(SelectedAttention op, cudaStream_t stream,
 
 } // namespace blackwell::qwen4
 
-#ifdef BLACKWELL_QSA_RESEARCH
-#include "../../research/qsa_prefill/connected_index.cuh"
+#ifdef BLACKWELL_Q4_WIDE_KERNELS
+#include "q4_wide_index.cuh"
 #endif
