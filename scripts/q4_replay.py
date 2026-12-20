@@ -3,7 +3,8 @@
 Requires Nsight Systems SQLite from a research build. Times in ns.
 The observed path includes measured release gaps. Sensitivities retain
 all host work, event generations and issue order. Use --joint for paired
-expert DMA sensitivities after changing kernel costs and release gaps.
+expert DMA sensitivities after changing kernel costs and release gaps,
+or --pipeline to vary expert issue, packing and graph-like scheduling.
 """
 import argparse
 from bisect import bisect_right
@@ -132,21 +133,44 @@ def joint_profiles(gap, reset, moe, gdn):
     }
 
 
+def pipeline_profiles(issue, pack, launch, gap):
+    """Reduce expert submission and graph-eligible scheduling independently."""
+    submit = {"expert_api": issue, "expert_gap": issue}
+    packing = {"bank_pack": pack}
+    graph = {"graph_launch": launch, "graph_gap": gap}
+    return {
+        "issue_api": {"expert_api": issue},
+        "issue_gap": {"expert_gap": issue},
+        "issue": submit,
+        "packing": packing,
+        "producer": submit | packing,
+        "graph_launch": {"graph_launch": launch},
+        "graph_gap": {"graph_gap": gap},
+        "graph": graph,
+        "pipeline": submit | packing | graph,
+    }
+
+
 def sensitivities(profiles):
     # For each profile rerun the same dependencies with full expert DMA,
     # 2x bandwidth (1 us setup retained), and no expert DMA. Most arcs have
     # identical service in all three worlds. Precompute their coefficients.
+    # A refined target can also be a legacy role, e.g. graph_gap is
+    # a subset of device_gap. Each profile discounts an arc only once.
     weights = {}
-    for role in ("device_gap", "other_reset", "moe", "gdn"):
-        weights[role] = tuple(100-p.get(role, 100) for p in profiles.values())
     zeros = (0,) * (3*len(profiles))
 
-    def savings(d, role, half):
+    def savings(d, role, half, target=None):
         if role == "expert_H2D":
             return (0, half, d)*len(profiles)
-        if role not in weights:
+        key = role, target
+        if key not in weights:
+            weights[key] = tuple(100-p.get(target, p.get(role, 100)) for p in profiles.values())
+            if not any(weights[key]):
+                weights[key] = None
+        if weights[key] is None:
             return zeros
-        return tuple(v for pct in weights[role] for v in ((d*pct+50)//100,)*3)
+        return tuple(v for pct in weights[key] for v in ((d*pct+50)//100,)*3)
     return savings
 
 
@@ -165,7 +189,7 @@ def join(x, y):
     return Clock(tuple(map(max, x.times, y.times)), y.path if y.times[0] > x.times[0] else x.path)
 
 
-def advance(x, d, role, dma=None, coincident=0, *, extra=None):
+def advance(x, d, role, dma=None, coincident=0, *, extra=None, target=None):
     if d < 0:
         raise ValueError(f"Negative interval {role} {d}")
     if not d:
@@ -178,7 +202,7 @@ def advance(x, d, role, dma=None, coincident=0, *, extra=None):
                d if role == "device_gap" else 0, d if role == "bank_pack" else 0,
                d if dma == "expert" else coincident)
     if extra:
-        savings += extra(d, role, half)
+        savings += extra(d, role, half, target)
     chain = x.path.copy()
     chain[role] += d
     return Clock(tuple(t+d-s for t, s in zip(x.times, savings)), chain)
@@ -243,8 +267,10 @@ def matched(kernels, intervals):
     return result
 
 
-def replay(db, prefix=None, joint=None):
+def replay(db, prefix=None, joint=None, pipeline=None):
     profiles = joint_profiles(*joint) if joint else {}
+    if pipeline:
+        profiles.update(pipeline_profiles(*pipeline))
     step = partial(advance, extra=sensitivities(profiles)) if profiles else advance
 
     (start, end, owner), = db.execute(
@@ -356,9 +382,19 @@ def replay(db, prefix=None, joint=None):
                 if api == "cudaStreamWaitEvent":
                     streams[stream] = join(streams.get(stream, zero), join(dep, host))
             job = jobs.pop(cid, None)
+            host_target = None
             if job:
                 layer, stage = label(tid, a)
                 role, dma = classify(job, stage)
+                gap_target = None
+                if dma == "expert":
+                    gap_target = "expert_gap"
+                    if api == "cudaMemcpyAsync":
+                        host_target = "expert_api"
+                elif job.kind == "KERNEL" and role in ("gdn", "attention", "moe"):
+                    gap_target = "graph_gap"
+                    if kind == "launch":
+                        host_target = "graph_launch"
                 task = join(host, streams.get(job.stream, zero))
                 if cid in previous:
                     prior = transfers.get(previous[cid])
@@ -370,7 +406,7 @@ def replay(db, prefix=None, joint=None):
                 if job.kind == "KERNEL" and job.a > task.times[0]:
                     coincident = integral(job.a)-integral(task.times[0])
                 task = step(task, job.a-task.times[0], "dma_gap" if dma else "device_gap",
-                            coincident=coincident)
+                            coincident=coincident, target=gap_target)
                 duration = job.b-job.a
                 streams[job.stream] = step(task, duration, role, dma)
                 work[role] += duration
@@ -399,7 +435,7 @@ def replay(db, prefix=None, joint=None):
                     host = join(host, dep)
                 else:
                     counts["early_"+api] += 1
-            host = step(host, b-host.times[0], "sync_tail" if sync else kind)
+            host = step(host, b-host.times[0], "sync_tail" if sync else kind, target=host_target)
         hosts[tid] = host
     if jobs or releases or completed or counts["banks"] != 40*tiles:
         raise ValueError(f"Incomplete trace {len(jobs)} unmatched jobs, {counts}")
@@ -440,11 +476,14 @@ if __name__ == "__main__":
     scope.add_argument("--trial", type=Path, help="independent CLI timing JSON")
     parser.add_argument("--joint", type=int, nargs=4, metavar=("GAP", "RESET", "MOE", "GDN"),
                         help="Percent of each measured cost retained (0..100). Add paired expert DMA projections.")
+    parser.add_argument("--pipeline", type=int, nargs=4, metavar=("ISSUE", "PACK", "LAUNCH", "GAP"),
+                        help="Retained %% for expert API/release, packing, and GDN/attention/MoE kernel launch and gap.")
     args = parser.parse_args()
-    if args.joint and any(not 0 <= x <= 100 for x in args.joint):
-        parser.error("--joint expects percentages between 0 and 100")
+    for option in ("joint", "pipeline"):
+        if any(not 0 <= x <= 100 for x in getattr(args, option) or ()):
+            parser.error(f"--{option} expects percentages between 0 and 100")
     with sqlite3.connect(args.trace.resolve().as_uri()+"?mode=ro", uri=True) as db:
-        data = replay(db, args.prefix, args.joint)
+        data = replay(db, args.prefix, args.joint, args.pipeline)
     if args.trial:
         row, = json.loads(args.trial.read_bytes())["rows"]
         if (row["prompt_tokens"] != data["tiles"]*1024 or row["tiled"] or
