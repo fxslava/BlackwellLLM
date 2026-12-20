@@ -30,14 +30,28 @@ On 128 formatted prose tokens with eight generated tokens, width 128, demand rep
 Public chat cannot run these long trajectories. The private connected fixtures execute real prompts through the 40-layer decoder with BF16 GPU KV. They isolate mathematical and placement alternatives without relaxing chat capacity.
 
 * The [physical-width sweep](execution.md) placed a demand-to-streaming crossover between 128 and 256 for one 1024-token code comparison. The input, pool temperature, background host load and continuation mix matter. For 128 prose tokens, full streaming sent 18.12 GB instead of 10.56 GB and lost to replicas. Keep automatic transfer conservative.
-* On the same control binary, 1024 code tokens at width 1024 with identical transient banks and cold state took **4707.70 ms TTFT** for serial bank upload at demand and **3732.82 ms** with late lookahead. Both sent 18.12 GB. The owner spent 1515.74 ms and 28.11 ms respectively in worker joins. The two retained repeats measured 4581.30 and 4589.24 ms for serial upload versus 3589.07 and 3589.24 ms for late. Exposed joins do not translate one-for-one into elapsed savings.
 * On the preserved 4096 code prompt at physical width 1024, demand replicas reached 212.04 cold / 232.45 retained tokens/s. Late reached 205.46 / 267.83 and eager 213.49 / 281.80. The archived Wave 3 pointer result was 15.42 tokens/s. All three newer schedules used the same executable and 1024 total slots, but eager came from an earlier hardware session. Each pair has only one cold and one retained sample. Do not rank the policies from those differences alone.
+
+### Matched 1024-token code control
+
+Four jobs used the same private binary and 1024 total slots. Each process began cold and retained pool contents across two more decoder sessions. Records came from Golden `r_repeat`, `b_repeat`, `s_repeat` and `a_repeat`. The latter three transferred identical banks. Timings are milliseconds. Decode includes three forced steps with CPU greedy selection. The private readback convention differs from public first-decode timing.
+
+| Transfer | Cold TTFT | Retained TTFT, both runs | Cold H2D GB | Cold upload join | Cold three-step decode | Decode hits / 960, cold → retained |
+|---|---:|---|---:|---:|---:|---|
+| Demand replicas | 4174.31 | 4133.87, 4137.01 | 15.94 | — | 189.54 | 470 → 470 |
+| Serial bank control | 4707.70 | 4581.30, 4589.24 | 18.12 | 1515.74 | 249.59 | 336 → 545 |
+| Late | 3732.82 | 3589.07, 3589.24 | 18.12 | 28.11 | 217.31 | 336 → 545 |
+| Eager | 5060.03 | 3572.57, 3580.61 | 18.12 | 10.36 | 209.50 | 336 → 545 |
+
+Late lookahead saved 975 ms cold and about 1 s on both retained runs relative to serial bank release. Exposed joins do not translate one-for-one into elapsed savings. Eager had the lowest cold bank wait yet the highest cold TTFT. The small retained difference between eager and late cannot establish a winner. Preserving prior decode residency improves hit counts on an identical repeated suffix. It can cost first-decode time when entering with an empty persistent pool.
 
 ## Profiling the bottleneck
 
 In the 1024-code late trace, prefill took 3667 ms. The reconstructed chain contained 1166 ms routed GPU kernels, 749 ms ordered GDN, 167 ms QSA and 1142 ms device release gaps. GPU inactivity overlapped 414 ms of expert grouping, including 339 ms during synchronization. Investigate launch count and status joins before relaxing any recurrence or selection constraints. The overlap intervals cannot be added to chain contributions.
 
 Eager and late moved the same payload at roughly 27.6 GB/s active H2D. Eager queued earlier but its worker spent 1092 ms inside upload submission APIs versus 110 ms late. Of these, 1066 ms versus 87 ms coincided with synchronous owner calls reading router IDs and scores. The timeline supports a submission collision. It cannot identify a driver lock or establish a bandwidth penalty. Only 85 ms separated profiled prefill intervals, as much of the worker time was concurrent. See Golden `WAVE4_STREAM_PROFILES.md` for the CPU/GPU interval audit.
+
+On a separate 128-token connected replica run, Nsight Compute sampled one launch per selected configuration. The 48 native four-row expert GEMMs had median 63.8% SM throughput and 96.6% active warps relative to the profiler's peak metrics. The nine BF16 panel samples reached 89.7% and 96.9%. The one ordered scan launch reached 10.0% and 12.0%. These are configuration samples with uncontrolled caches and clocks. They do not measure total expert weight-only reads or establish a safe replacement for the ordered scan.
 
 ## Reproduce the CLI comparison
 
