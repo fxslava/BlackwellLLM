@@ -224,6 +224,58 @@ TEST_F(Q4CudaElastic, LongIndexerStableAcrossEveryPowerOfTwoBoundary) {
     }
 }
 
+// Construct a known, nonzero tie at the cutoff without trusting any score
+// buffer. Dimension 127 is outside RoPE. The sixteen newly completed groups
+// normalize to approximately sqrt(128), ahead of both older key classes.
+TEST_F(Q4CudaElastic, StablePositiveCutoffAndGrowingCausalTail) {
+    constexpr int n=64, start=131040, capacity=start+n+1, groups=capacity/4;
+    CudaVector<float> projected(n*640), query(n*512), keys(groups*128), tail(384), scores(n*groups);
+    CudaVector<__nv_bfloat16> qnorm(128), knorm(128);
+    CudaVector<int> ids(n*2051);
+    std::vector<float> history(groups*128), input(n*640);
+    std::vector<int> high, tied;
+    for (int g=0;g<start/4;++g) {
+        if (g%137==0) {
+            history[g*128+127]=2.f;
+            high.push_back(g);
+        } else if (g%11==0) {
+            history[g*128+127]=1.f;
+            tied.push_back(g);
+        }
+    }
+    ASSERT_LT(high.size()+n/4,512u);
+    ASSERT_GT(tied.size(),512u);
+    for (int i=0;i<n;++i) {
+        input[i*640+127]=1.f;
+        input[i*640+639]=1.f;
+    }
+    keys.upload(history);
+    projected.upload(input);
+    Indexer op{start,n,capacity,{projected,n*640},{qnorm,128},{knorm,128},
+               {query,n*512},{keys,groups*128},{tail,384},{scores,n*groups},{ids,n*2051}};
+    auto invalid=op;
+    invalid.start+=2;
+    EXPECT_EQ(connected_indexer(invalid,true),cudaErrorInvalidValue);
+    invalid=op;
+    --invalid.scores.count;
+    EXPECT_EQ(connected_indexer(invalid,true),cudaErrorInvalidValue);
+    ASSERT_EQ(connected_indexer(op,true),cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+    std::vector<int> actual;
+    ids.download(actual);
+    for (int row=0;row<n;++row) {
+        const int end=start+row+1;
+        std::vector<int> order;
+        for (int g=start/4;g<end/4;++g) order.push_back(g);
+        order.insert(order.end(),high.begin(),high.end());
+        order.insert(order.end(),tied.begin(),tied.end());
+        for (int i=0;i<2048;++i)
+            ASSERT_EQ(actual[row*2051+i],order[i/4]*4+i%4) << "row " << row << " slot " << i;
+        for (int j=0;j<3;++j)
+            ASSERT_EQ(actual[row*2051+2048+j],j<end%4 ? end/4*4+j : -1) << "row " << row;
+    }
+}
+
 // Scatter a short reference's 2051 rows across all sixteen high nibbles.
 // Physical order and the physical-index modulo 256 stay identical. Only
 // descriptors and the 129 selected payload pages need actual GPU storage.
