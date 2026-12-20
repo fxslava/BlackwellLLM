@@ -75,4 +75,14 @@ struct BankGroup {
 };
 [[nodiscard]] cudaError_t launch_bank_group(BankGroup group, cudaStream_t stream) noexcept;
 
+// Single-token GPU decode. All eight distinct records are leased through
+// completion in ascending expert order, with end=i+1. Ranks are a host
+// permutation captured by value. group.ranks is unused. Input and routed
+// each have hidden floats. Workspace has rows=count=8 as above. Scores are
+// eight validated, BF16-rounded floats in original rank order on device.
+// Preclear invalid once and discard every result unless the joined flag is zero.
+[[nodiscard]] cudaError_t launch_decode_group(BankGroup group, const int* host_ranks,
+                                               const float* device_scores, float* routed,
+                                               cudaStream_t stream) noexcept;
+
 } // namespace blackwell::qwen4

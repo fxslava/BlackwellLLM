@@ -5,6 +5,7 @@
 #include "kernels/q4_gemm.cuh"
 #include "kernels/q4_ple.cuh"
 #include "kernels/q4_portable.cuh"
+#include <array>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -74,6 +75,113 @@ void native_expert(const BankGroup::Entry& e, int rows, float* input, float* gat
     std::vector<int> invalid;
     status.download(invalid);
     ASSERT_EQ(invalid,std::vector<int>(7));
+}
+
+TEST_F(Q4BankCuda, DecodeGroupMatchesEightNativeExpertsAndOrderedScatter) {
+    constexpr int n=8, h=2048, inner=512;
+    using R=Nvfp4Record;
+    CudaVector<uint8_t> slots(16*R::stride);
+    CudaVector<float> x(h), scales(n*R::scales), restored(2*n*h), pair(2*n*inner),
+        down(n*h), routed(h), scores(n), ref_pair(2*n*inner), ref_down(n*h), ref_routed(h);
+    CudaVector<int> flag(1), ranks(n);
+    auto input=test_utils::random_normal(h,301);
+    x.upload(input);
+    scores.upload({.341f,.245f,.174f,.112f,.060f,.040f,.021f,.007f});
+    portable::round_scores(scores);
+    ASSERT_EQ(cudaGetLastError(),cudaSuccess);
+    std::vector<uint8_t> bytes(slots.num_elements);
+    BankGroup g{};
+    g.count=n;
+    g.input=x;
+    g.scales=scales;
+    g.restored=restored;
+    g.gate_up=pair;
+    g.down=down;
+    g.invalid=flag;
+    std::mt19937 rng(541);
+    for (int i=0;i<n;++i) {
+        auto& e=g.experts[i];
+        const size_t offset=((i*7+3)%16)*R::stride; // Sparse, non-monotone slot order.
+        e.record=slots.d_ptr+offset;
+        e.end=i+1;
+        for (int p=0;p<3;++p) {
+            e.factors[2*p]=.0011f*(1+p+i);
+            e.factors[2*p+1]=.0043f*(3-p+i);
+        }
+        for (size_t j=0;j<R::packed;++j) bytes[offset+j]=uint8_t(rng());
+        for (size_t j=0;j<R::scales;++j) bytes[offset+R::packed+j]=uint8_t(1+rng()%56);
+    }
+    slots.upload(bytes);
+    for (int i=0;i<n;++i)
+        ASSERT_NO_FATAL_FAILURE(native_expert(g.experts[i],1,x.d_ptr,ref_pair.d_ptr+i*inner,
+            ref_pair.d_ptr+(n+i)*inner,ref_down.d_ptr+i*h,stream));
+    std::array<int,n> order{5,0,6,2,7,3,1,4};
+    const auto run=[&](int expected) {
+        ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+        // All provisional data must be overwritten, even on a sticky error.
+        for (auto* buffer : {&scales,&restored,&pair,&down,&routed})
+            ASSERT_EQ(cudaSuccess,cudaMemsetAsync(buffer->d_ptr,0xff,buffer->num_elements*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,launch_decode_group(g,order.data(),scores,routed,stream));
+        ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+        std::vector<int> status;
+        flag.download(status);
+        ASSERT_EQ(status[0],expected);
+        for (auto* buffer : {&scales,&restored,&pair,&down,&routed}) {
+            std::vector<float> data;
+            buffer->download(data);
+            ASSERT_TRUE(std::all_of(data.begin(),data.end(),[](float v) { return std::isfinite(v); }));
+        }
+    };
+    for (int pass=0;pass<2;++pass) {
+        ranks.upload(std::vector<int>(order.begin(),order.end()));
+        ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(ref_routed.d_ptr,0,h*sizeof(float),stream));
+        for (int i=0;i<n;++i)
+            portable::scatter_bf16(ref_down.d_ptr+i*h,ranks.d_ptr+i,scores,ref_routed,stream);
+        ASSERT_EQ(cudaGetLastError(),cudaSuccess);
+        ASSERT_NO_FATAL_FAILURE(run(0));
+        same_bytes(ref_pair,pair);
+        same_bytes(ref_down,down);
+        same_bytes(ref_routed,routed);
+        std::reverse(order.begin(),order.end());
+    }
+
+    auto invalid=[&](BankGroup bad) {
+        EXPECT_EQ(cudaErrorInvalidValue,launch_decode_group(bad,order.data(),scores,routed,stream));
+    };
+    auto bad=g;
+    --bad.count;
+    invalid(bad);
+    bad=g;
+    ++bad.experts[4].end;
+    invalid(bad);
+    bad=g;
+    bad.experts[7].factors[5]=std::numeric_limits<float>::infinity();
+    invalid(bad);
+    bad=g;
+    ++bad.restored;
+    invalid(bad);
+    const int first=order[0];
+    for (int rank : {-1,n,order[1]}) {
+        order[0]=rank;
+        invalid(g);
+    }
+    order[0]=first;
+    EXPECT_EQ(cudaErrorInvalidValue,launch_decode_group(g,nullptr,scores,routed,stream));
+
+    const auto tail=g.experts[7].record-slots.d_ptr+R::packed+R::scales-1;
+    ASSERT_EQ(cudaSuccess,cudaMemset(slots.d_ptr+tail,0,1));
+    ASSERT_NO_FATAL_FAILURE(run(1));
+    slots.upload(bytes);
+    ASSERT_NO_FATAL_FAILURE(run(1)); // A valid launch cannot clear an earlier failure.
+    flag.upload({0});
+    input[h-1]=std::numeric_limits<float>::quiet_NaN();
+    x.upload(input);
+    ASSERT_NO_FATAL_FAILURE(run(1));
+    flag.upload({0});
+    input[h-1]=0.f;
+    x.upload(input);
+    ASSERT_NO_FATAL_FAILURE(run(0));
 }
 
 TEST_F(Q4BankCuda, RaggedExpertTailsAndStickyFailure) {
