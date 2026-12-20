@@ -15,6 +15,7 @@ struct PrefixBudget {
     size_t packed_bytes, scale_bytes; // raw bytes per record
     size_t resident, kv, indexer, ple, scratch;
     size_t host_other, ram_budget, free_vram;
+    bool direct = false;
 };
 
 struct PrefixPlan {
@@ -46,7 +47,7 @@ inline PrefixPlan plan_prefix(const PrefixBudget& b, bool async = false) {
     const auto mix = mul(mul(b.rows, b.hidden), 2 * 4 * sizeof(float));
     const auto fixed = add(add(add(b.resident, b.kv), add(b.indexer, b.ple)), add(b.scratch, mix));
     // DSV2 exclusive ownership uses separate upload and victim recovery ranges.
-    const auto pinned = mul(2 * stride, async ? Cache::kBatch : 1);
+    const auto pinned = b.direct ? 0 : mul(2 * stride, async ? Cache::kBatch : 1);
     if (pinned > Cache::kBudgetBytes)
         throw std::invalid_argument("Prefix staging exceeds pinned budget");
     const auto host = add(add(b.host_other, mul(b.records, stride)), pinned);

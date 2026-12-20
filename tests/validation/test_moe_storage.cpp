@@ -544,6 +544,94 @@ TEST_F(Q4CudaMigration, ReplicaLayerStreamCancelRetryAndDecodeRetention) {
         ASSERT_EQ(data[i],(i/64/ids.size())*count + ids[(i/64)%ids.size()]);
 }
 
+TEST_F(Q4CudaMigration, ReclaimBothBanksAndResumePrefill) {
+    constexpr size_t count = 3, layers = 4, slots = 2*count+1;
+    ExpertCache::Preload source{layers*count,count,61,layers*count*64,
+        [](size_t key,std::span<uint8_t> dst) {
+            std::fill(dst.begin(),dst.end(),static_cast<uint8_t>(key+1));
+        }};
+    const std::array<int,3> ids{0,1,2};
+    const std::array<int,1> seed{0};
+    const std::array<uint8_t,3> masks{1,2,3};
+    const auto noop = [](size_t,const uint8_t*) {};
+    for (bool eager : {false,true}) {
+        ExpertCache::MigrationConfig cfg{1};
+        cfg.replicate = cfg.reclaim_banks = true;
+        EXPECT_THROW(ExpertCache(source,slots,cfg),std::invalid_argument);
+        cfg.stream_layers = true;
+        cfg.eager = eager;
+        bool fail = false;
+        cfg.inject = [&](ExpertCache::FaultPoint point,size_t rank) {
+            if (fail && point == ExpertCache::FaultPoint::Uploaded && rank == 1)
+                throw std::runtime_error("injected partial tail upload");
+        };
+        ExpertCache cache(source,slots,cfg);
+        EXPECT_EQ(cache.device_bytes(),slots*64);
+        EXPECT_EQ(cache.free_slots(),1u);
+        cache.begin_token(1);
+        cache.migrate(3,seed,stream,noop); // keep one persistent entry
+        EXPECT_EQ(cache.stats().transient_slots,0u);
+        EXPECT_EQ(cache.free_slots(),2*count);
+        cache.begin_token(1,2); // small grouped tail uses demand slots
+        for (size_t layer=0; layer<2; ++layer)
+            cache.migrate(layer,ids,stream,noop,{},masks);
+        EXPECT_EQ(cache.free_slots(),0u);
+        EXPECT_EQ(cache.stats().peak_device_experts,slots);
+        CudaVector<uint8_t> captured(3*count*64);
+        const auto capture = [&](size_t offset) {
+            return [&,offset](size_t rank,const uint8_t* src) {
+                EXPECT_EQ(cudaMemcpyAsync(captured.d_ptr+(offset+rank)*64,src,64,
+                                          cudaMemcpyDeviceToDevice,stream),cudaSuccess);
+            };
+        };
+        cache.begin_token(1);
+        cache.migrate(1,ids,stream,capture(0));
+        EXPECT_EQ(cache.stats().last_hit_mask,7u);
+        // No host join between queued tail readers and the next bank writers.
+        cache.begin_token(1);
+        cache.prepare_layer(0);
+        EXPECT_EQ(cache.stats().transient_slots,2*count);
+        EXPECT_EQ(cache.stats().evictions,2*count);
+        EXPECT_EQ(cache.stats().device_experts,1u);
+        EXPECT_TRUE(cache.on_device(3,0));
+        for (size_t layer=0; layer<2; ++layer)
+            for (int id : ids) EXPECT_FALSE(cache.on_device(layer,id));
+        cache.migrate(0,ids,stream,capture(count));
+        cache.begin_token(1); // drains unused lookahead
+        cache.migrate(3,seed,stream,noop);
+        EXPECT_EQ(cache.stats().last_hit_mask,1u);
+        cache.migrate(2,ids,stream,capture(2*count));
+        EXPECT_EQ(cache.stats().last_hit_mask,0u);
+        for (int id : ids) EXPECT_TRUE(cache.on_device(2,id));
+        fail = true;
+        EXPECT_THROW(cache.migrate(1,ids,stream,noop),std::runtime_error);
+        EXPECT_EQ(cache.stats().device_experts,0u);
+        EXPECT_EQ(cache.free_slots(),1u);
+        fail = false;
+        cache.begin_token(2);
+        cache.prepare_layer(0);
+        std::stop_source stop;
+        EXPECT_THROW(cache.migrate(0,ids,stream,[&](size_t,const uint8_t*) {
+            stop.request_stop();
+        },stop.get_token()),blackwell::OperationCancelled);
+        cache.begin_token(3);
+        cache.migrate(1,ids,stream,noop);
+        EXPECT_EQ(cache.stats().last_hit_mask,0u);
+        for (int id : ids) EXPECT_TRUE(cache.on_device(1,id));
+        cache.clear();
+        EXPECT_EQ(cache.stats().transient_slots,2*count);
+        EXPECT_EQ(cache.stats().download_bytes,0u);
+        EXPECT_EQ(cache.device_bytes(),slots*64);
+        std::vector<uint8_t> bytes;
+        captured.download(bytes);
+        const std::array<size_t,3> expected_layers{1,0,2};
+        for (size_t i=0; i<bytes.size(); ++i) {
+            const size_t key = expected_layers[i/64/count]*count + i/64%count;
+            ASSERT_EQ(bytes[i],i%64 < 61 ? key+1 : 0);
+        }
+    }
+}
+
 TEST_F(Q4CudaMigration, ReplicaWideCountsRollbackRetryAndDestruction) {
     constexpr size_t experts = 17, layers = 3;
     ExpertCache::Preload source{layers*experts,experts,64,layers*experts*64,

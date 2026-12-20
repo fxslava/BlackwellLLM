@@ -111,7 +111,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
-           o.residency || o.transfer || o.pinned_experts || o.diagnostics || o.reasoning_effort!="off" ||
+           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.diagnostics || o.reasoning_effort!="off" ||
            o.kv_slots || o.kv_async || o.dynamic_budget || o.attention_backend || o.tensor || o.reserve_mib!=1536;
 }
 
@@ -183,6 +183,11 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p, size_t prompt_capacity)
     require(!stream || (wide && plan.chunk>8 && plan.residency==ExpertResidency::replicated),
             "Streaming requires wide replicated prefill and chunk > 8");
     plan.pinned_experts=p.pinned_experts;
+    plan.early_demand=p.early_demand;
+    plan.reclaim_banks=p.reclaim_banks;
+    require(!p.reclaim_banks || stream,"Bank reclaim requires streaming expert transfer");
+    require(!p.early_demand || (plan.residency==ExpertResidency::replicated && !p.dynamic_budget),
+            "Early demand requires fixed replicated expert storage");
     plan.diagnostics=p.diagnostics;
 }
 
@@ -277,7 +282,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
         try {
             plan_chat_resources(plan,context,requested,adaptive);
         } catch (const std::exception&) {
-            if (p.pinned_experts || p.prefill_mode!=PrefillMode::automatic || p.prefill_width ||
+            if (p.pinned_experts || p.early_demand || p.prefill_mode!=PrefillMode::automatic || p.prefill_width ||
                 managed || plan.tensor || context>4096 || plan.prefill_mode!=PrefillMode::wide || plan.transfer!=ExpertTransfer::demand) throw;
             plan.prefill_mode=PrefillMode::small_batch;
             plan.prefill_width=8;
@@ -286,6 +291,8 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
             plan.fallback="wide_budget";
             plan_chat_resources(plan,context,requested,adaptive);
         }
+        require(!plan.early_demand || plan.slots >= 8 + (plan.transfer==ExpertTransfer::demand ? 0 : 512),
+                "Early demand needs eight persistent slots");
         require(plan.transfer==ExpertTransfer::demand || plan.slots>512,
                 "Streaming needs two 256-expert banks plus at least one persistent slot");
     };
@@ -356,7 +363,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
     const auto prefix=tune_prefix({1,2048,TextWeights::records,requested_slots,
         Nvfp4Record::packed,Nvfp4Record::scales+Nvfp4Record::scalars,TextWeights::dense_bytes(),
         state+pages.device,0,0,plan.device_allowance+plan.device_workspace-mix,host,
-        plan.ram_budget,(std::min)(plan.vram_budget,9216*MiB)+1536*MiB},adaptive,!adaptive);
+        plan.ram_budget,(std::min)(plan.vram_budget,9216*MiB)+1536*MiB,plan.pinned_experts},adaptive,!adaptive);
     plan.slots=prefix.slots;
     plan.ram_bytes=prefix.peak_host_bytes;
     plan.vram_bytes=prefix.device_bytes;
@@ -472,6 +479,7 @@ std::string describe(const EffectiveConfig& c) {
           << " expert_residency=" << (q.residency==ExpertResidency::replicated ? "replicated" : "exclusive")
           << " expert_transfer=" << (q.transfer==ExpertTransfer::late ? "late" :
                                      q.transfer==ExpertTransfer::eager ? "eager" : "demand")
+          << " early_demand=" << q.early_demand << " reclaim_banks=" << q.reclaim_banks
           << " expert_storage=" << (q.pinned_experts ? "pinned" : "staged")
           << " fallback=" << (q.fallback.empty() ? "none" : q.fallback)
           << " host_workspace=" << q.host_workspace << " device_workspace=" << q.device_workspace

@@ -104,6 +104,8 @@ public:
         Cache::Preload source{TextWeights::records,256,Nvfp4Record::raw,TextWeights::bank,
             [this](size_t i,std::span<uint8_t> dst) { weights_.preload(i,dst); }};
         Cache::MigrationConfig migration{p.protection,p.slots*Nvfp4Record::stride};
+        migration.early_demand = p.early_demand;
+        migration.reclaim_banks = p.reclaim_banks;
         migration.direct_budget = p.pinned_experts ? p.expert_pin : 0;
         migration.elastic = p.dynamic_budget;
         budget_.emplace(p.vram_budget,p.vram_bytes,p.ram_bytes,p.ram_budget,p.pinned_bytes,p.pinned_budget,
@@ -227,8 +229,8 @@ public:
             turn.stream_bytes = mid.stream_bytes-before.stream_bytes;
             turn.stream_useful_bytes = mid.stream_useful_bytes-before.stream_useful_bytes;
             turn.stream_wait_ns = mid.stream_wait_ns-before.stream_wait_ns;
-            std::printf("[delivery] direct=%zu staged=%zu\n",
-                after.direct_bytes-mid.direct_bytes,after.staged_bytes-mid.staged_bytes);
+            turn.direct_bytes=after.direct_bytes-mid.direct_bytes;
+            turn.staged_bytes=after.staged_bytes-mid.staged_bytes;
             turn.decode_hits = after.hits-mid.hits;
             turn.decode_misses = after.misses-mid.misses;
             turn.decode_upload = after.upload_bytes-mid.upload_bytes;

@@ -67,6 +67,7 @@ void print_usage(const char* exe) {
         "  --teams N  --threads N  --slots N  --protection 0|1|2  --chunk N\n"
         "  --batched-prefill   experimental GPU, paged BF16 arithmetic, --chunk 2..8\n"
         "  --prefill-mode auto|serial|small|wide  --prefill-width N (1..1024)\n"
+        "  --early-demand  --reclaim-banks (fixed replicated experts)\n"
         "  --expert-storage staged|pinned  --pinned-mib N (includes all session pools)\n"
         "  --expert-residency auto|exclusive|replicated  --expert-transfer auto|demand|late|eager\n"
         "  --prefill-stats     report actual width, latency and expert bytes per turn\n"
@@ -188,6 +189,11 @@ bool parse_args(int argc, char** argv, Options& opt) {
             else if (name == "--expert-residency")
                 q.residency = choice<ExpertResidency>(name, value(), {{"auto",ExpertResidency::automatic},
                     {"exclusive",ExpertResidency::exclusive},{"replicated",ExpertResidency::replicated}});
+            else if (name == "--early-demand" || name == "--reclaim-banks") {
+                if (eq != arg.npos) bad_usage("Expert scheduling switches take no value");
+                if (name == "--early-demand") q.early_demand = true;
+                else q.reclaim_banks = true;
+            }
             else if (name == "--expert-storage")
                 q.pinned_experts = choice<bool>(name,value(),{{"staged",false},{"pinned",true}});
             else if (name == "--expert-transfer")
@@ -680,6 +686,7 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
             quantile(50),quantile(95),result.kv_requests,result.kv_hits,result.kv_faults,result.kv_ns,
             result.kv_h2d,result.kv_d2h,result.kv_payload,result.predicted,result.useful,result.tiled,
             result.kv_device,result.expert_device,result.changes,result.failures,result.expert_wait_ns);
+        std::printf("[delivery] direct=%zu staged=%zu\n",result.direct_bytes,result.staged_bytes);
         std::printf("[prefill] physical_width=%zu ttft_ms=%.3f first_decode_ms=%.3f "
                     "prefill_hits=%zu prefill_misses=%zu prefill_saved=%zu prefill_upload=%zu "
                     "prefill_download=%zu stream_bytes=%zu stream_useful_bytes=%zu stream_wait_ns=%zu "

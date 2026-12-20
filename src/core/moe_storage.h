@@ -159,6 +159,7 @@ public:
         bool eager = false; // opportunistic lookahead before current layer compute
         bool serial = false; // control: issue and join at the first real layer demand
         bool elastic = false;  // Demand replicas only. Tail slabs can be returned to CUDA.
+        bool early_demand = false, reclaim_banks = false;
         size_t direct_budget = 0; // zero selects the original staged path
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);

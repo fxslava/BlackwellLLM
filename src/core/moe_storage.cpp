@@ -12,6 +12,7 @@
 #include <bit>
 #include <bitset>
 #include <chrono>
+#include <cstdio>
 #include <future>
 #include <cstring>
 #include <climits>
@@ -257,20 +258,38 @@ struct Migration {
     MigrationQueue queue;
     std::array<Move,ExpertCache::kBatch> moves;
     std::vector<size_t> keys; // projected slot map, never externally visible
+    std::vector<size_t> by_key; // inverse projection for the fixed, reclaimable pool
     uint64_t sequence = 0, generation = 0;
     size_t rows = 0;
     bool active = false, poisoned = false;
     cudaStream_t download = nullptr;
 
     Migration(size_t records, size_t capacity, const ExpertCache::MigrationConfig& options)
-        : config(options), policy(records, options.protection, options.frequency), keys(capacity) {
+        : config(options), policy(records, options.protection, options.frequency),
+          keys(capacity,empty_key), by_key(options.reclaim_banks ? records : 0,empty_key) {
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&download, cudaStreamNonBlocking));
     }
     ~Migration() { cudaStreamDestroy(download); }
 
+    size_t lookup(size_t key) const {
+        if (!by_key.empty()) return by_key[key] == empty_key ? keys.size() : by_key[key];
+        return size_t(std::find(keys.begin(),keys.end(),key) - keys.begin());
+    }
+
+    // Only the owner sees projected entries. External lookup is barred until
+    // publication. Aborting a replica batch invalidates both maps in clear().
+    void assign_slot(size_t i, size_t key) noexcept {
+        if (!by_key.empty()) {
+            if (keys[i] != empty_key) by_key[keys[i]] = empty_key;
+            if (key != empty_key) by_key[key] = i;
+        }
+        keys[i] = key;
+    }
+
     // An earlier rank has released its hard lease before we can select
     // again. The slot event still protects the queued device consumer.
     size_t select(size_t key) const {
+        if (!by_key.empty() && by_key[key] != empty_key) return by_key[key];
         size_t best = 0;
         for (size_t i = 0; i < keys.size(); ++i) {
             if (keys[i] == key) return i;
@@ -292,10 +311,6 @@ struct Migration {
         return best;
     }
 
-    size_t lookup(size_t key) const {
-        return size_t(std::find(keys.begin(),keys.end(),key) - keys.begin());
-    }
-    void assign_slot(size_t slot, size_t key) { keys[slot] = key; }
 };
 
 } // namespace
@@ -355,7 +370,7 @@ struct ExpertCache::Impl {
           device(config && config->elastic ? 0 : capacity * stride),
           direct_bytes(config && config->direct_budget ? source.records * stride : 0),
           pinned(direct_bytes ? 0 : 2 * (config ? kBatch : 1) * stride),
-          slots(capacity - (config && config->stream_layers ? 2 * count : 0)) {
+          slots(capacity - (config && config->stream_layers && !config->reclaim_banks ? 2 * count : 0)) {
         if (config && config->elastic) {
             slabs.reserve((capacity+slab_slots-1)/slab_slots);
             for (size_t i=0; i<capacity; i+=slab_slots)
@@ -365,6 +380,9 @@ struct ExpertCache::Impl {
         if (config && config->stream_layers) {
             pipeline = std::make_unique<LayerStream>(count);
             counters.transient_slots = 2 * count;
+            // Allocate all events and map capacity before the first transfer.
+            // Only the active prefix participates in demand replacement.
+            if (config->reclaim_banks) migration->keys.resize(slots.size()-2*count);
         }
         std::shared_ptr<PinnedHostPool> layer;
         for (size_t n = 0; n < host.size(); ++n) {
@@ -383,10 +401,10 @@ struct ExpertCache::Impl {
                     // failing read. No pageable fallback on registration failure.
                     try {
                         layer->reserve(count*stride);
-                    } catch (const std::exception& ex) {
-                        throw std::runtime_error("MoE: expert pinning failed, requested=" +
-                            std::to_string(direct_bytes) + " committed=" + std::to_string(n*stride) +
-                            ". Retry with staged expert storage. " + ex.what());
+                    } catch (const std::exception&) {
+                        std::fprintf(stderr,"MoE: expert pinning failed, requested=%zu committed=%zu. "
+                                     "Retry with staged expert storage.\n",direct_bytes,n*stride);
+                        throw;
                     }
                 }
                 auto* ptr = static_cast<uint8_t*>(layer->base()) + n%count*stride;
@@ -442,7 +460,8 @@ struct ExpertCache::Impl {
     }
 
     uint8_t* bank(size_t layer) {
-        return device.get() + (slots.size() + (layer % 2)*count)*stride;
+        // Fixed tail address even while demand owns both banks.
+        return device.get() + (device.count() - (2 - layer%2)*count*stride);
     }
 
     // The worker borrows only the immutable RAM preload, the otherwise
@@ -528,6 +547,39 @@ struct ExpertCache::Impl {
         auto& p = *pipeline;
         while (p.worker.valid()) join_layer(true);
         p.requested = p.pending = p.ready = empty_key;
+    }
+
+    // prepare_layer chooses streaming. Small grouped tails take the demand
+    // path. Both layouts share the same transfer FIFO.
+    void reclaim_banks() {
+        QSA_RANGE("QSA.reclaim_banks");
+        // begin_token joined the workers. Also cover a failed lookahead
+        // admission that left a worker without a published request.
+        if (pipeline->worker.valid()) reset_pipeline();
+        for (auto& event : pipeline->last_use)
+            CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,event.value,0));
+        // No bank tags survive. A tail hit requires a completed demand upload.
+        migration->keys.resize(slots.size(),empty_key);
+        counters.transient_slots = 0;
+    }
+
+    void restore_banks() {
+        QSA_RANGE("QSA.restore_banks");
+        const auto first = slots.size()-2*count;
+        // Order bank overwrites after every occupied tail reader, including
+        // hits issued on different caller streams. Change no tags on failure.
+        for (size_t i=first; i<slots.size(); ++i)
+            if (slots[i].expert >= 0)
+                CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,slots[i].last_use.value,0));
+        for (size_t i=first; i<slots.size(); ++i) {
+            if (slots[i].expert < 0) continue;
+            migration->assign_slot(i,empty_key);
+            slots[i].expert = -1;
+            --counters.device_experts;
+            ++counters.evictions;
+        }
+        migration->keys.resize(first);
+        counters.transient_slots = 2*count;
     }
 
     // Keep host[] and slots[] unchanged through the terminal upload event.
@@ -641,6 +693,12 @@ struct ExpertCache::Impl {
                 CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,slot.last_use.value,0));
             CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
             for (auto& slot : slots) slot.expert = -1;
+            if (m.config.reclaim_banks) {
+                std::fill(m.by_key.begin(),m.by_key.end(),empty_key);
+                m.keys.resize(slots.size()-2*count);
+                std::fill(m.keys.begin(),m.keys.end(),empty_key);
+                counters.transient_slots = 2*count;
+            }
             counters.device_experts = 0;
             return;
         }
@@ -803,6 +861,8 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         (config && config->elastic && (!config->replicate || config->stream_layers)) ||
         (config && config->protection > 2) ||
         (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
+        (config && config->reclaim_banks && !config->stream_layers) ||
+        (config && config->early_demand && !config->replicate) ||
         (config && config->eager && !config->stream_layers) ||
         (config && config->serial && (!config->stream_layers || config->eager)) ||
         source.records > source.host_budget / stride)
@@ -848,6 +908,8 @@ void ExpertCache::prepare_layer(size_t layer, std::stop_token stop) {
     if (stop.stop_requested()) throw OperationCancelled("MoE: cancelled prefetch");
     auto& p = *c.pipeline;
     if (p.requested == layer) return;
+    if (c.migration->config.reclaim_banks && c.migration->keys.size() == c.slots.size())
+        c.restore_banks();
     if (c.migration->config.serial) {
         // Keep the two-bank layout and upload worker. Only the release
         // point changes, so no weight transfer can lead the router.
@@ -910,14 +972,18 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             for (size_t j = 0; j < r; ++j)
                 if (handles[j] == handles[r]) throw std::invalid_argument("MoE: duplicate route");
         }
+        if (m.config.reclaim_banks && m.keys.size() < c.slots.size() && c.pipeline->requested == empty_key)
+            c.reclaim_banks();
     } catch (...) {
         m.queue.clear();
         throw;
     }
 
-    for (size_t i = 0; i < m.keys.size(); ++i) {
-        const auto& slot = c.slots[i];
-        m.keys[i] = slot.expert < 0 ? empty_key : c.index(slot.layer,slot.expert);
+    if (m.by_key.empty()) {
+        for (size_t i = 0; i < m.keys.size(); ++i) {
+            const auto& slot = c.slots[i];
+            m.keys[i] = slot.expert < 0 ? empty_key : c.index(slot.layer,slot.expert);
+        }
     }
     for (auto& move : m.moves) move.saved = false;
     m.active = true;
@@ -1099,6 +1165,13 @@ bool ExpertCache::on_device(size_t layer, int expert) const {
         layer >= c.host.size() / c.count ||
         expert < 0 || size_t(expert) >= c.count)
         throw std::logic_error("MoE: unavailable exclusive record");
+    if (c.migration && !c.migration->by_key.empty()) {
+        const auto i = c.migration->lookup(c.index(layer,expert));
+        if (i == c.migration->keys.size()) return false;
+        if (c.slots[i].layer != layer || c.slots[i].expert != expert)
+            throw std::logic_error("MoE: inconsistent expert mapping");
+        return true;
+    }
     const auto owners = std::count_if(c.slots.begin(), c.slots.end(), [&](const Slot& s) {
         return s.layer == layer && s.expert == expert;
     });
