@@ -62,13 +62,17 @@ Use Python 3.11 with psutil, NVML and NumPy for Golden analysis. These are test 
 ~~~powershell
 Set-Location D:/Projects/w5/main/G
 $dest='out/wave5-'+(Get-Date -Format yyyyMMdd-HHmmss)
-foreach($task in 'matrix','forced','code','long','fill','widths'){
+foreach($task in 'matrix','forced','code','long','fill','widths','competition'){
     python -B scripts/q4_wave5_matrix.py $dest --task $task
     if ($LASTEXITCODE) {throw $task}
 }
 python -B scripts/q4_wave5_audit.py --legacy-baseline "$dest/baseline.log" "$dest/unified.log" "$dest/offload.log" "$dest/async.log"
 python -B scripts/q4_wave5_audit.py "$dest/resident.log" "$dest/sync1.log" "$dest/async1.log"
 python -B scripts/q4_wave5_audit.py "$dest/tensor.log" "$dest/combined.log"
+foreach($task in 'sustained','milestones','widths','competition'){
+    python -B scripts/q4_wave5_summary.py $dest $task
+    if ($LASTEXITCODE) {throw $task}
+}
 ~~~
 
 The optional sweep task runs fresh short requests at nine capacities. The fill task actually advances a single session through the milestones with repeated digit prompts. The long task uses an ordinary greedy model reply. It accepts --length for the ceiling. BW_Q4_PROGRESS is set for that child only. A partial CSV supports post-interruption analysis. No serialization or restoration of a live recurrent session across processes is implied.
