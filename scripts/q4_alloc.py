@@ -43,6 +43,28 @@ def host(path):
     return dict(phases=phases, chunks=chunks, layers=layers, sites=sites,
                 visits=visits, visit_sites=visit_sites)
 
+def reset_visits(db, start, end, last):
+    """Owner submission intervals. Keep resets outside layers in separate bins."""
+    from bisect import bisect_right
+    marks = list(db.execute("SELECT start,end FROM NVTX_EVENTS "
+                            "WHERE text='QSA.layer' AND start>=? AND end<=? ORDER BY start", (start,last)))
+    pubs = [e for e, in db.execute("SELECT end FROM NVTX_EVENTS "
+                                  "WHERE text='QSA.kv_publish' AND end>=? ORDER BY end", (start,))]
+    if len(marks) != 40*len(pubs):
+        raise ValueError("Missing layer or publication in allocation trace")
+    times = [a for a,_ in marks]
+    visits = defaultdict(Counter)
+    for t, ns, size, gpu in db.execute("""
+        SELECT r.start,r.end-r.start,m.bytes,m.end-m.start FROM CUPTI_ACTIVITY_KIND_RUNTIME r
+        JOIN CUPTI_ACTIVITY_KIND_MEMSET m USING(correlationId)
+        WHERE r.start>=? AND r.start<=? ORDER BY r.start""", (start,last)):
+        phase = "prefill" if t < end else "decode"
+        chunk = bisect_right(pubs,t)
+        pos = bisect_right(times,t)-1
+        layer = pos%40 if pos>=0 and t<marks[pos][1] else "outside"
+        visits[f"{phase}/{chunk+1}/{layer}"].update(calls=1, api_ns=ns, reset_bytes=size, gpu_ns=gpu)
+    return visits
+
 def cuda(path):
     with sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True) as db:
         if any('CUPTI dropped' in str(row) for row in db.execute("SELECT * FROM DIAGNOSTIC_EVENT")):
@@ -62,6 +84,7 @@ def cuda(path):
                OR s.value LIKE '%reate%' OR s.value LIKE '%estroy%' OR s.value LIKE '%emset%'
             GROUP BY period,s.value""", (start,end,last)):
             totals[t][api] = dict(calls=n, ns=ns, reset_bytes=size, gpu_ns=gpu)
+        totals["reset_visits"] = reset_visits(db,start,end,last)
     return totals
 
 if __name__ == "__main__":
