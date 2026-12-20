@@ -28,11 +28,22 @@ public:
 
     void load_to_vram(const std::string& filepath, size_t offset, size_t size, void* d_ptr) override {
         FILE* f = get_or_open_file(filepath);
-        _fseeki64(f, offset, SEEK_SET);
-        
+        if (_fseeki64(f, static_cast<long long>(offset), SEEK_SET) != 0) {
+            throw std::runtime_error("StandardLoader: seek failed in " + filepath);
+        }
+
         std::vector<char> temp_buffer(size);
-        fread(temp_buffer.data(), 1, size, f);
-        cudaMemcpy(d_ptr, temp_buffer.data(), size, cudaMemcpyHostToDevice);
+        // A short read would otherwise silently upload uninitialized host bytes
+        // into the weights arena.
+        size_t bytes_read = fread(temp_buffer.data(), 1, size, f);
+        if (bytes_read != size) {
+            throw std::runtime_error("StandardLoader: short read in " + filepath +
+                                     " (expected " + std::to_string(size) +
+                                     " bytes, got " + std::to_string(bytes_read) + ")");
+        }
+        if (cudaMemcpy(d_ptr, temp_buffer.data(), size, cudaMemcpyHostToDevice) != cudaSuccess) {
+            throw std::runtime_error("StandardLoader: H2D copy failed for " + filepath);
+        }
     }
 };
 

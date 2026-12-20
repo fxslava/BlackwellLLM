@@ -55,43 +55,61 @@ private:
         return file;
     }
 
+    // Releases every owned resource (idempotent). Shared by the destructor and
+    // the constructor's failure path: if the constructor throws, the destructor
+    // never runs and the already-acquired COM objects / handles would leak.
+    void release_resources() {
+        if (m_staging_buffer) { cudaFreeHost(m_staging_buffer); m_staging_buffer = nullptr; }
+        for (auto& [path, handle] : m_file_cache) {
+            if (handle) handle->Release();
+        }
+        m_file_cache.clear();
+        if (queue)        { queue->Release();        queue = nullptr; }
+        if (factory)      { factory->Release();      factory = nullptr; }
+        if (m_fence)      { m_fence->Release();      m_fence = nullptr; }
+        if (m_fenceEvent) { CloseHandle(m_fenceEvent); m_fenceEvent = nullptr; }
+        if (d3dDevice)    { d3dDevice->Release();    d3dDevice = nullptr; }
+    }
+
 public:
     DirectStorageLoader() {
-        if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d3dDevice)))) {
-            throw std::runtime_error("DirectStorage: D3D12 Device creation failed");
-        }
-        if (FAILED(DStorageGetFactory(IID_PPV_ARGS(&factory)))) {
-            throw std::runtime_error("DirectStorage: Factory initialization failed");
-        }
+        try {
+            if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d3dDevice)))) {
+                throw std::runtime_error("DirectStorage: D3D12 Device creation failed");
+            }
+            if (FAILED(DStorageGetFactory(IID_PPV_ARGS(&factory)))) {
+                throw std::runtime_error("DirectStorage: Factory initialization failed");
+            }
 
-        DSTORAGE_QUEUE_DESC queueDesc = {};
-        queueDesc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-        queueDesc.Capacity = 128;
-        queueDesc.Priority = DSTORAGE_PRIORITY_NORMAL;
-        factory->CreateQueue(&queueDesc, IID_PPV_ARGS(&queue));
-        
-        // 🎯 Инициализируем Fence только один раз при старте!
-        m_fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-        if (FAILED(d3dDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence)))) {
-            throw std::runtime_error("DirectStorage: Failed to create Fence");
-        }
+            DSTORAGE_QUEUE_DESC queueDesc = {};
+            queueDesc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+            queueDesc.Capacity = 128;
+            queueDesc.Priority = DSTORAGE_PRIORITY_NORMAL;
+            if (FAILED(factory->CreateQueue(&queueDesc, IID_PPV_ARGS(&queue)))) {
+                throw std::runtime_error("DirectStorage: Queue creation failed");
+            }
 
-        // 🎯 Выделяем закрепленную ОЗУ. Она в сотни раз быстрее VirtualAlloc при работе с CUDA!
-        if (cudaHostAlloc(&m_staging_buffer, m_staging_size, cudaHostAllocDefault) != cudaSuccess) {
-            throw std::runtime_error("DirectStorage: Failed to allocate Pinned RAM");
+            // 🎯 Инициализируем Fence только один раз при старте!
+            m_fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+            if (!m_fenceEvent) {
+                throw std::runtime_error("DirectStorage: Failed to create fence event handle");
+            }
+            if (FAILED(d3dDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence)))) {
+                throw std::runtime_error("DirectStorage: Failed to create Fence");
+            }
+
+            // 🎯 Выделяем закрепленную ОЗУ. Она в сотни раз быстрее VirtualAlloc при работе с CUDA!
+            if (cudaHostAlloc(&m_staging_buffer, m_staging_size, cudaHostAllocDefault) != cudaSuccess) {
+                throw std::runtime_error("DirectStorage: Failed to allocate Pinned RAM");
+            }
+        } catch (...) {
+            release_resources();
+            throw;
         }
     }
 
     ~DirectStorageLoader() override {
-        if (m_staging_buffer) cudaFreeHost(m_staging_buffer);
-        for (auto& [path, handle] : m_file_cache) {
-            if (handle) handle->Release();
-        }
-        if (queue) queue->Release();
-        if (factory) factory->Release();
-        if (m_fence) m_fence->Release();
-        if (m_fenceEvent) CloseHandle(m_fenceEvent);
-        if (d3dDevice) d3dDevice->Release();
+        release_resources();
     }
 
     void load_to_vram(const std::string& filepath, size_t offset, size_t size, void* d_ptr) override {
@@ -119,10 +137,16 @@ public:
                 
                 _fseeki64(f, current_offset, SEEK_SET);
                 std::vector<uint8_t> tail_buffer(chunk_data_size);
-                fread(tail_buffer.data(), 1, chunk_data_size, f);
-                
-                cudaMemcpy(current_vram_ptr, tail_buffer.data(), chunk_data_size, cudaMemcpyHostToDevice);
+                size_t bytes_read = fread(tail_buffer.data(), 1, chunk_data_size, f);
                 fclose(f);
+                // A short read would otherwise silently upload uninitialized host
+                // bytes into the weights arena.
+                if (bytes_read != chunk_data_size) {
+                    throw std::runtime_error("DirectStorage Hybrid Fallback: short read in " + filepath);
+                }
+                if (cudaMemcpy(current_vram_ptr, tail_buffer.data(), chunk_data_size, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    throw std::runtime_error("DirectStorage Hybrid Fallback: H2D copy failed for " + filepath);
+                }
                 
                 bytes_remaining -= chunk_data_size;
                 current_offset += chunk_data_size;
@@ -168,7 +192,9 @@ public:
             uint8_t* hardware_buffer_ptr = static_cast<uint8_t*>(m_staging_buffer) + shift;
             
             // 🎯 СВЕРХБЫСТРЫЙ DMA-ПЕРЕНОС (до 25 ГБ/с на PCIe 4.0)
-            cudaMemcpy(current_vram_ptr, hardware_buffer_ptr, chunk_data_size, cudaMemcpyHostToDevice);
+            if (cudaMemcpy(current_vram_ptr, hardware_buffer_ptr, chunk_data_size, cudaMemcpyHostToDevice) != cudaSuccess) {
+                throw std::runtime_error("DirectStorage: staging H2D copy failed for " + filepath);
+            }
 
             bytes_remaining -= chunk_data_size;
             current_offset += chunk_data_size;

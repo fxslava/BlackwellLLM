@@ -1,4 +1,5 @@
 #include "ops_dispatcher.h"
+#include "common.h"
 #include "kernels/fp8_linear.cuh"
 #include "kernels/awq_linear.cuh"
 #include "kernels/bf16_linear.cuh"
@@ -10,7 +11,9 @@ LinearDispatcher::LinearDispatcher(const VRAMArena& arena, const ModelConfig& co
     : m_arena(arena), m_config(config)
 {
     if (m_config.quant_strategy == QuantStrategy::ROWWISE_FP8) {
-        cudaMalloc(&d_token_scale, 2 * sizeof(float));
+        // Unchecked failure here would leave d_token_scale null and the FP8
+        // per-token quantize kernel writing through a null pointer on every step.
+        CUDA_CHECK(cudaMalloc(&d_token_scale, 2 * sizeof(float)));
     }
 }
 
