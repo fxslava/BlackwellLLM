@@ -2,6 +2,7 @@
 #include "q4_wide.h"
 #include "q4_score.cuh"
 #include "q4_long_index.cuh"
+#include "q4_radix_index.cuh"
 
 namespace blackwell::qwen4 {
 cudaError_t connected_qk(float* data, const __nv_bfloat16* norm, int heads, int position, int rows) {
@@ -33,6 +34,7 @@ cudaError_t connected_indexer(Indexer op, bool tiled) {
     {
         QSA_RANGE("QSA.select");
         if (op.capacity <= 4096) select_groups<<<op.tokens,256>>>(op);
+        else if (op.start >= 4096) select_groups_radix<<<op.tokens,256>>>(op);
         else select_groups_long<<<op.tokens,256>>>(op);
         return cudaGetLastError();
     }

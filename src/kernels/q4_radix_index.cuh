@@ -5,7 +5,8 @@
 
 namespace blackwell::qwen4 {
 
-// Visible scores are nonnegative sums of rectified dot products. Their
+// Requires >=512 complete groups per row. Visible scores are nonnegative
+// sums of rectified dot products. Their
 // unsigned bit order is their numeric order. Find the 512th score, then
 // compact winners in group order before a single stable descending sort.
 // No changes to the score matrix or arithmetic are permitted here.
