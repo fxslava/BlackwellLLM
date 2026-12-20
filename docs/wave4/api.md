@@ -68,7 +68,7 @@ public:
 | `arithmetic`, `kv` | `ArithmeticMode::bf16` defaults to `KvStorage::gpu`. `ordered` requires `legacy`. Other inherited storage values are `ram`, `gpu_int8`, `ram_int8`. Wide prefill requires original GPU BF16. |
 | `ple` | `PleStorage::hybrid` by default, also `ram` or `ssd`. |
 | `slots`, `protection` | 1–1024 physical expert slots, default request 1024. Protection depth 0, 1 or 2, default 1. |
-| `prefill_mode`, `prefill_width`, `chunk` | `PrefillMode::automatic`, `serial`, `small`, `wide`. See [execution](execution.md) for sizing and automatic selection. Width is a physical ceiling. Chunk bounds scheduler input. |
+| `prefill_mode`, `prefill_width`, `chunk` | `PrefillMode::automatic`, `serial`, `small_batch`, `wide`. See [execution](execution.md) for sizing and automatic selection. Width is a physical ceiling. Chunk bounds scheduler input. |
 | `batched_prefill` | Existing small-batch switch. Requires GPU experts and paged BF16 arithmetic. Do not combine with mode or width. |
 | `residency` | `ExpertResidency::automatic`, `exclusive`, `replicated`. Replicas require GPU scheduling. |
 | `transfer` | `ExpertTransfer::automatic`, `demand`, `eager`, `late`. Streaming requires replicated wide execution, chunk above eight and more than 512 slots. |
