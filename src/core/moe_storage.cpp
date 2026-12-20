@@ -2,7 +2,7 @@
 #include "moe_storage.h"
 #include "moe_policy.h"
 #ifdef BLACKWELL_QSA_RESEARCH
-#include "../../research/qsa_prefill/connected.h"
+#include "kernels/q4_wide.h"
 #else
 #define QSA_RANGE(label) ((void)0)
 #endif
@@ -703,9 +703,13 @@ ExpertCache::ExpertCache(const Preload& source, size_t slots, MigrationConfig co
 }
 
 void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfig* config) {
-#ifndef BLACKWELL_QSA_RESEARCH
+#ifndef BLACKWELL_Q4_DRAFTS
     if (config && config->replicate)
-        throw std::invalid_argument("MoE: replica experiment disabled");
+        throw std::invalid_argument("MoE: replicas require Qwen4 drafts");
+#endif
+#ifndef BLACKWELL_QSA_RESEARCH
+    if (config && config->serial)
+        throw std::invalid_argument("MoE: serial stream control requires research");
 #endif
     const auto stride = aligned_stride(source.raw_bytes);
     const auto budget = config ? (std::min)(kMaxMigrationBytes, config->device_budget) : kBudgetBytes;
@@ -735,7 +739,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
 ExpertCache::~ExpertCache() = default;
 
 uint64_t ExpertCache::begin_token(uint64_t sequence, size_t rows) {
-#ifdef BLACKWELL_QSA_RESEARCH
+#ifdef BLACKWELL_Q4_DRAFTS
     constexpr size_t limit = 1024;
 #else
     constexpr size_t limit = kBatch;

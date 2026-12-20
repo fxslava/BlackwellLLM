@@ -172,9 +172,7 @@ struct Step {
         project(base+"out_proj", gated, result, H, 4096,rows);
     }
 
-#ifdef BLACKWELL_QSA_RESEARCH
-#include "../../research/qsa_prefill/connected_step.inl"
-#endif
+#include "q4_attention.inl"
     void full(const float* x, float* result, Scratch tmp) const {
         QSA_RANGE("QSA.normal");
         const auto base = prefix + "self_attn.";
@@ -358,9 +356,7 @@ struct Step {
         }
     }
 
-#ifdef BLACKWELL_QSA_RESEARCH
-#include "../../research/qsa_prefill/wide_moe.inl"
-#endif
+#include "q4_wide_moe.inl"
     void ffn(const float* x, float* result, ExclusiveExperts& experts, Scratch tmp, int rows = 1, bool group = true) const {
         const auto base = prefix + "mlp.";
         auto* logits = tmp.take(rows*256);
@@ -403,11 +399,8 @@ struct Step {
         auto* routed = tmp.take(rows*H);
         if (rows > 1) {
             project_shared();
-#ifdef BLACKWELL_QSA_RESEARCH
             if (rows>8) wide_group(x,routed,scores,ids,experts,tmp,rows,group);
-            else
-#endif
-                grouped(x,routed,scores,ids,experts,tmp,rows);
+            else grouped(x,routed,scores,ids,experts,tmp,rows);
             check(cudaMemsetAsync(result,0,rows*H*sizeof(float)));
             portable::finish(routed,shared,scalar,result,true,rows);
             check(cudaGetLastError());
@@ -487,16 +480,14 @@ struct Step {
 inline const float* forward_tile(std::span<const uint32_t> tokens, int p, DecoderState& state,
         ExclusiveExperts& experts, const WeightLookup& lookup, const uint8_t* d_ple_rows, float ple_scale,
         std::span<float> d_scratch, const Trace& trace, const std::function<void()>& wait_ple,
-        Arithmetic arithmetic, std::stop_token stop, bool group = true) {
+        Arithmetic arithmetic, std::stop_token stop, bool group = true, bool native_small = false) {
     using decoder_detail::Step;
     using decoder_detail::check;
     constexpr int H = Step::H, D = Step::D;
     const bool numpy = arithmetic == Arithmetic::numpy;
     const auto t = tokens.size();
     size_t max_rows = moe::ExpertCache::kBatch;
-#ifdef BLACKWELL_QSA_RESEARCH
     if (state.path()==QsaPath::pointer) max_rows = 1024;
-#endif
     if (!t || t > max_rows || p < 0 || p >= state.capacity() ||
         t > size_t(state.capacity()-p) || (numpy && (p >= 4 || experts.stream())) ||
         (t > 1 && (arithmetic != Arithmetic::bf16 || !state.cache() || experts.hybrid() || !experts.stream())) ||
@@ -527,9 +518,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         QSA_RANGE("QSA.layer");
         if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 layer");
         step.prefix = "model.language_model.layers." + std::to_string(step.layer) + ".";
-#ifdef BLACKWELL_QSA_RESEARCH
         if (rows>8) experts.prepare_layer(step.layer,stop);
-#endif
         step.emit("input", x, t*D);
         if (step.layer == 1) {
             QSA_RANGE("QSA.ple");
@@ -544,8 +533,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         step.emit("attn_input", mixed, t*H);
         // Keep causal updates ordered within each layer, including the
         // indexer's four-row boundaries and the recurrent convolution.
-#ifdef BLACKWELL_QSA_RESEARCH
-        if (step.layer % 4 == 3 && state.path() != QsaPath::normal) {
+        if (step.layer % 4 == 3 && state.path() != QsaPath::normal && !native_small) {
             for (int i=0; i<rows; i+=64) {
                 step.position = p+i;
                 step.connected_full(mixed+i*H,block+i*H,tmp,(std::min)(64,rows-i));
@@ -553,9 +541,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         } else if (rows>8) {
             for (int i=0; i<rows; i+=64)
                 step.linear(mixed+i*H,block+i*H,tmp,(std::min)(64,rows-i));
-        } else
-#endif
-        for (int i=0; i<rows; ++i) {
+        } else for (int i=0; i<rows; ++i) {
             step.position = p+i;
             if (step.layer % 4 == 3) step.full(mixed+i*H, block+i*H, tmp);
             else step.linear(mixed+i*H, block+i*H, tmp);

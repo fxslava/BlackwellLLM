@@ -53,7 +53,7 @@ if(BLACKWELL_QSA_RESEARCH)
 endif()
 if(BLACKWELL_Q4_DRAFTS)
     target_sources(blackwell_core_obj PRIVATE q4_cpu.cpp q4_gemv.cpp q4_team.cpp q4_chat.cpp q4_inference.cpp q4_weights.cpp)
-    set_source_files_properties(q4_chat.cpp q4_inference.cpp q4_weights.cpp inference_config.cpp inference_session.cpp PROPERTIES COMPILE_DEFINITIONS BLACKWELL_Q4_DRAFTS)
+    set_source_files_properties(moe_storage.cpp q4_chat.cpp q4_inference.cpp q4_weights.cpp inference_config.cpp inference_session.cpp PROPERTIES COMPILE_DEFINITIONS BLACKWELL_Q4_DRAFTS)
     # Windows SDK ICU for the checkpoint's Unicode pre-token pattern.
     target_link_libraries(blackwell_core_obj PUBLIC icu)
     set_source_files_properties(q4_cpu.cpp q4_gemv.cpp q4_team.cpp PROPERTIES

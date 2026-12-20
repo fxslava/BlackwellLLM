@@ -34,6 +34,7 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
         auto cursor = offset;
         for (int i=start; i<end; ++i) order[cursor[selected[i]]++]=i;
         check(cudaMemcpy(permutation,order.data(),(end-start)*sizeof(int),cudaMemcpyHostToDevice));
+#ifdef BLACKWELL_QSA_RESEARCH
         // Reserve late singleton misses first so earlier GPU groups can run
         // during CPU execution. A failed layer drains every outstanding lease.
         struct Jobs {
@@ -55,7 +56,9 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
                 ++active;
             }
         }
+#endif
         for (int id=0; id<256;) {
+#ifdef BLACKWELL_QSA_RESEARCH
             if (active && jobs.ids[active-1]==id) {
                 QSA_RANGE("QSA.singleton_join");
                 auto result = jobs.pending[--active].get();
@@ -66,11 +69,14 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
                 ++id;
                 continue;
             }
+#endif
             std::array<int,batch> demand{};
             std::array<Cache::RowUse,batch> usage{};
             size_t count = 0;
             for (; id<256 && count<batch; ++id) {
+#ifdef BLACKWELL_QSA_RESEARCH
                 if (active && jobs.ids[active-1]==id) break;
+#endif
                 const auto n = offset[id+1]-offset[id];
                 if (!n) continue;
                 demand[count] = id;
