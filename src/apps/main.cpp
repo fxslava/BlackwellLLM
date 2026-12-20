@@ -59,6 +59,9 @@ void print_usage(const char* exe) {
         "  --execution first|gpu|dynamic  --schedule first|gpu|dynamic (override)\n"
         "  --teams N  --threads N  --slots N  --protection 0|1|2  --chunk N\n"
         "  --batched-prefill   experimental GPU, paged BF16 arithmetic, --chunk 2..8\n"
+        "  --prefill-mode auto|serial|small|wide  --prefill-width N (1..1024)\n"
+        "  --expert-residency auto|exclusive|replicated  --expert-transfer auto|demand|late|eager\n"
+        "  --prefill-stats     report actual width, latency and expert bytes per turn\n"
         "  --ple hybrid|ram|ssd  --kv gpu|ram|gpu_int8|ram_int8|legacy\n"
         "  --arithmetic bf16|ordered  --ram-mib N  --vram-mib N  --pinned-mib N\n"
         "\nDense models\n"
@@ -157,6 +160,20 @@ bool parse_args(int argc, char** argv, Options& opt) {
             else if (name == "--batched-prefill") {
                 if (eq != arg.npos) bad_usage("--batched-prefill takes no value");
                 q.batched_prefill = true;
+            }
+            else if (name == "--prefill-mode")
+                q.prefill_mode = choice<PrefillMode>(name, value(), {{"auto",PrefillMode::automatic},
+                    {"serial",PrefillMode::serial},{"small",PrefillMode::small},{"wide",PrefillMode::wide}});
+            else if (name == "--prefill-width") q.prefill_width = count();
+            else if (name == "--expert-residency")
+                q.residency = choice<ExpertResidency>(name, value(), {{"auto",ExpertResidency::automatic},
+                    {"exclusive",ExpertResidency::exclusive},{"replicated",ExpertResidency::replicated}});
+            else if (name == "--expert-transfer")
+                q.transfer = choice<ExpertTransfer>(name, value(), {{"auto",ExpertTransfer::automatic},
+                    {"demand",ExpertTransfer::demand},{"late",ExpertTransfer::late},{"eager",ExpertTransfer::eager}});
+            else if (name == "--prefill-stats") {
+                if (eq != arg.npos) bad_usage("--prefill-stats takes no value");
+                q.diagnostics = true;
             }
             else if (name == "--chunk") q.chunk = count();
             else if (name == "--protection") q.protection = number<unsigned>(value(),name,true);
@@ -594,6 +611,16 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
         std::cout << "[tokens]";
         for (auto id : ids) std::cout << ' ' << id;
         std::cout << '\n';
+    }
+    if (result.physical_width) {
+        std::printf("[prefill] physical_width=%zu ttft_ms=%.3f first_decode_ms=%.3f "
+                    "prefill_hits=%zu prefill_misses=%zu prefill_saved=%zu prefill_upload=%zu "
+                    "prefill_download=%zu stream_bytes=%zu stream_useful_bytes=%zu stream_wait_ns=%zu "
+                    "decode_hits=%zu decode_misses=%zu decode_upload=%zu decode_download=%zu\n",
+                    result.physical_width, result.ttft_ms, result.first_decode_ms,
+                    result.prefill_hits, result.prefill_misses, result.prefill_saved, result.prefill_upload,
+                    result.prefill_download, result.stream_bytes, result.stream_useful_bytes, result.stream_wait_ns,
+                    result.decode_hits, result.decode_misses, result.decode_upload, result.decode_download);
     }
     const auto rate = [](size_t count, double ms) {
         return ms > 0.0 ? 1000.0 * static_cast<double>(count) / ms : 0.0;

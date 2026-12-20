@@ -109,7 +109,8 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
-           o.ple || o.kv || o.arithmetic;
+           o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
+           o.residency || o.transfer || o.diagnostics;
 }
 
 void validate_text_request(const ChatOptions& o) {
@@ -131,6 +132,50 @@ void validate_text_request(const ChatOptions& o) {
 #ifdef BLACKWELL_Q4_DRAFTS
 static_assert(chat_limit == qwen4::Generation::limit);
 
+// Resolve scheduling separately from byte admission. A missing mode preserves
+// the historical CPU-first or explicitly batched path.
+void resolve_prefill(Q4Plan& plan, const Q4Overrides& p) {
+    const bool gpu=plan.schedule==Execution::gpu;
+    const bool capable=gpu && plan.kv==KvStorage::gpu && plan.arithmetic==ArithmeticMode::bf16;
+    require(!p.batched_prefill || (!p.prefill_mode && !p.prefill_width),
+            "--batched-prefill conflicts with prefill mode or width");
+    auto mode=p.prefill_mode.value_or(p.batched_prefill ? PrefillMode::small :
+        p.prefill_width ? PrefillMode::automatic : PrefillMode::serial);
+    require(mode>=PrefillMode::automatic && mode<=PrefillMode::wide,"Invalid Qwen4 prefill mode");
+    const auto width=p.prefill_width.value_or(256);
+    require(width && width<=1024,"Qwen4 prefill width must be in [1,1024]");
+    if (mode==PrefillMode::automatic) {
+        if (!capable && !p.prefill_width) {
+            mode=PrefillMode::serial;
+            plan.fallback="wide_requires_gpu_bf16";
+        } else mode=width>8 ? PrefillMode::wide : width>1 ? PrefillMode::small : PrefillMode::serial;
+    }
+    const bool wide=mode==PrefillMode::wide;
+    plan.prefill_mode=mode;
+    plan.batched_prefill=mode!=PrefillMode::serial;
+    plan.prefill_width=p.prefill_width.value_or(wide ? 256 : plan.batched_prefill ?
+        (p.batched_prefill ? p.chunk.value_or(8) : 8) : 1);
+    require(wide ? capable && plan.prefill_width>8 :
+            plan.batched_prefill ? gpu && plan.prefill_width>=2 && plan.prefill_width<=8 :
+            plan.prefill_width==1,"Wide requires GPU scheduling, GPU BF16 KV and width 9..1024. Small requires GPU and width 2..8. Serial requires width 1");
+    plan.chunk=p.chunk.value_or(plan.batched_prefill ? plan.prefill_width : qwen4::QsaCache::tile);
+    require(plan.chunk && plan.chunk<=(plan.batched_prefill ? 1024u : 64u),
+            "Qwen4 logical chunk must be 1..64 serial or 1..1024 batched");
+    plan.transfer=p.transfer.value_or(ExpertTransfer::demand);
+    if (plan.transfer==ExpertTransfer::automatic) plan.transfer=ExpertTransfer::demand;
+    require(plan.transfer>=ExpertTransfer::demand && plan.transfer<=ExpertTransfer::late,
+            "Invalid expert transfer policy");
+    const bool stream=plan.transfer!=ExpertTransfer::demand;
+    plan.residency=p.residency.value_or(wide ? ExpertResidency::automatic : ExpertResidency::exclusive);
+    if (plan.residency==ExpertResidency::automatic)
+        plan.residency=wide ? ExpertResidency::replicated : ExpertResidency::exclusive;
+    require(plan.residency==ExpertResidency::exclusive ||
+            (gpu && plan.residency==ExpertResidency::replicated),"Replicated experts require GPU scheduling");
+    require(!stream || (wide && plan.chunk>8 && plan.residency==ExpertResidency::replicated),
+            "Streaming requires wide replicated prefill and chunk > 8");
+    plan.diagnostics=p.diagnostics;
+}
+
 Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     using namespace qwen4;
     const auto& a=o.overrides;
@@ -149,8 +194,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     plan.arithmetic=p.arithmetic.value_or(ArithmeticMode::bf16);
     plan.kv=p.kv.value_or(plan.arithmetic==ArithmeticMode::ordered ? KvStorage::legacy : KvStorage::gpu);
     plan.ple=p.ple.value_or(PleStorage::hybrid);
-    plan.batched_prefill=p.batched_prefill;
-    plan.chunk=p.chunk.value_or(p.batched_prefill ? moe::ExpertCache::kBatch : QsaCache::tile);
+    resolve_prefill(plan,p);
     plan.protection=p.protection.value_or(1);
     require(plan.schedule>=Execution::cpu_first && plan.schedule<=Execution::dynamic,
             "Invalid Qwen4 scheduling policy");
@@ -162,7 +206,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     require(o.preference!=Preference::quality || (plan.arithmetic==ArithmeticMode::bf16 &&
             plan.kv!=KvStorage::ram_int8 && plan.kv!=KvStorage::gpu_int8),
             "Quality preference requires original BF16 with no INT8 decode");
-    require(plan.chunk>0 && plan.chunk<=QsaCache::tile, "Qwen4 prefill chunk must be in [1,64]");
+
     require(plan.protection<=2, "Expert protection depth must be 0, 1 or 2");
     require(!p.slots || (*p.slots && *p.slots<=moe::ExpertCache::kMaxMigrationSlots),
             "Qwen4 expert slots must be in [1,1024]");
@@ -190,11 +234,25 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     const auto requested=p.slots.value_or(moe::ExpertCache::kMaxMigrationSlots);
     const bool adaptive=o.autotune && !p.slots;
     plan.vram_budget=(std::min)(o.vram_bytes.value_or(SIZE_MAX),9216*MiB);
-    plan_chat_resources(plan,context,requested,adaptive);
+    auto admit=[&] {
+        try {
+            plan_chat_resources(plan,context,requested,adaptive);
+        } catch (const std::exception&) {
+            if (p.prefill_mode!=PrefillMode::automatic || p.prefill_width ||
+                plan.prefill_mode!=PrefillMode::wide || plan.transfer!=ExpertTransfer::demand) throw;
+            plan.prefill_mode=PrefillMode::small;
+            plan.prefill_width=8;
+            plan.fallback="wide_budget";
+            plan_chat_resources(plan,context,requested,adaptive);
+        }
+        require(plan.transfer==ExpertTransfer::demand || plan.slots>512,
+                "Streaming needs two 256-expert banks plus at least one persistent slot");
+    };
+    admit();
     size_t free=0,total=0;
     CUDA_CHECK_THROW(cudaMemGetInfo(&free,&total));
     plan.vram_budget=(std::min)(free-(std::min)(free,1536*MiB),plan.vram_budget);
-    if (plan.vram_bytes>plan.vram_budget) plan_chat_resources(plan,context,requested,adaptive);
+    if (plan.vram_bytes>plan.vram_budget) admit();
     return plan;
 }
 #endif
@@ -211,16 +269,19 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
     require(!hybrid || (plan.teams && plan.threads && plan.teams<=6/plan.threads), "Invalid Q4 worker count");
     require(!plan.batched_prefill || !hybrid, "Batched prefill requires GPU expert execution");
     const auto mode = cache_mode(plan.kv);
+    const bool wide=plan.prefill_mode==PrefillMode::wide;
+    const auto width=plan.prefill_width;
     DecoderSession::validate(static_cast<int>(context),
         plan.arithmetic==ArithmeticMode::bf16 ? Arithmetic::bf16 : Arithmetic::ordered,
-        mode,plan.chunk,plan.batched_prefill);
+        mode,plan.batched_prefill ? width : plan.chunk,plan.batched_prefill,
+        wide ? QsaPath::pointer : QsaPath::normal);
     const auto pages = mode==KvMode::legacy ? kv::Budget{0,0,0} :
-        QsaCache::estimate(static_cast<int>(context),mode);
+        QsaCache::estimate(static_cast<int>(context),mode,wide);
     const auto state = DecoderState::bytes(static_cast<int>(context),mode!=KvMode::legacy);
     plan.ple_bytes = plan.ple==PleStorage::ram ? TextWeights::ple_bytes :
                      plan.ple==PleStorage::hybrid ? 64*MiB : 0;
     const auto ple = NgramReader::resident_bytes(ple_mode(plan.ple),TextWeights::ple_bytes,plan.ple_bytes);
-    const size_t extra_pin = DecoderSession::staging_bytes + ExclusiveExperts::auxiliary_pinned(hybrid) + pages.pinned;
+    const size_t extra_pin = DecoderSession::staging_for(width) + ExclusiveExperts::auxiliary_pinned(hybrid) + pages.pinned;
     // The load-only pinned upload is gone before session construction.
     const auto migration_pin = 2*Cache::kBatch*Nvfp4Record::stride;
     plan.pinned_bytes = (std::max)(TextWeights::upload_bytes,extra_pin+migration_pin);
@@ -229,7 +290,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
 
     plan.host_workspace = NgramReader::workspace_bytes + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
                         + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
-    plan.device_workspace = DecoderSession::workspace_bytes;
+    plan.device_workspace = DecoderSession::workspace_for(width);
     // Preserve driver and metadata slack separately from known payloads.
     plan.host_allowance = 2048*MiB + 96*MiB;
     plan.device_allowance = 1024*MiB;
@@ -332,6 +393,14 @@ std::string describe(const EffectiveConfig& c) {
           << " schedule=" << (q.schedule==Execution::gpu ? "gpu" : q.schedule==Execution::dynamic ? "dynamic" : "first")
           << " teams=" << q.teams << " threads=" << q.threads << " slots=" << q.slots
           << " batched_prefill=" << q.batched_prefill
+          << " prefill_mode=" << (q.prefill_mode==PrefillMode::wide ? "wide" :
+                                    q.prefill_mode==PrefillMode::small ? "small" : "serial")
+          << " prefill_width=" << q.prefill_width
+          << " attention=" << (q.prefill_mode==PrefillMode::wide ? "intra64+pointer+native" : "native")
+          << " expert_residency=" << (q.residency==ExpertResidency::replicated ? "replicated" : "exclusive")
+          << " expert_transfer=" << (q.transfer==ExpertTransfer::late ? "late" :
+                                     q.transfer==ExpertTransfer::eager ? "eager" : "demand")
+          << " fallback=" << (q.fallback.empty() ? "none" : q.fallback)
           << " host_workspace=" << q.host_workspace << " device_workspace=" << q.device_workspace
           << " host_allowance=" << q.host_allowance << " device_allowance=" << q.device_allowance
           << " protection=" << q.protection << " chunk=" << q.chunk << " kv=" << kv
