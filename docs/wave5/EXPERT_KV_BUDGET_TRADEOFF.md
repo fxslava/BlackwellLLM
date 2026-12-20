@@ -34,4 +34,16 @@ The [prose run](../../../G/evidence/wave5/runs/prose.log) used an 8,300 MiB GPU 
 
 A 512-wide code run started with eight page slots. The second transaction required more sealed pages per layer than it could cache and used 5,120 query gathers. H2D payload reached 5.41 GB. See [trace analysis](QSA_PAGE_REUSE.md). The measured pressure heuristic can react only after faults. Start with enough pages to cover a prior tile in one layer. The long launcher reserves 128 slots. No claim is made that this is globally optimal.
 
-One-slot synchronous and asynchronous controls, a resident control and the [independent comparison](../../../G/evidence/wave5/forced-audit.json) reproduced identical visible IDs, lengths, cancellation at position 76 and reset. Both one-slot runs used 630 reference overflow queries. Predictions were absent in that configuration. These tests establish functional behavior under pressure. No matched long-context sweep of static versus adaptive splits or hybrid CPU crossover was completed.
+One-slot synchronous and asynchronous controls, a resident control and the [independent comparison](../../../G/evidence/wave5/forced-audit.json) reproduced identical visible IDs, lengths, cancellation at position 76 and reset. Both one-slot runs used 630 reference overflow queries. Predictions were absent in that configuration. These tests establish functional behavior under pressure. The matched test below covers moderate context. The CPU crossover and longer matched splits remain unmeasured.
+
+## Matched pool competition
+
+The [competition experiment](../../../G/evidence/wave5/runs/competition.json) held the GPU cap at 8,300 MiB, total capacity at 8,192, prefill width at 512, and the 1,577-token prompt and 16 generated tokens fixed. The same final binary used synchronous RAM and reference attention. All nine turns had identical token IDs, positions and prompt bytes. Each process warmed once and repeated twice following reset. Entries are medians after warmup. Expert hit rate covers decode. KV hit rate and fault service cover the full turn.
+
+| Policy | Final experts / pages | Expert hits | KV hits | KV faults | Service ms | TTFT ms | Decode tok/s | ITL p50 / P95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Fixed expert-heavy | 960 / 128 | 45.55% | 27.53% | 17,690 | 91.99 | 7,329.63 | 14.43 | 69.21 / 72.88 |
+| Fixed larger KV | 944 / 1,024 | 45.14% | 95.94% | 990 | 6.84 | 7,295.25 | 15.27 | 65.03 / 69.11 |
+| Dynamic from 960 / 128 | 944 / 1,024 | 45.14% | 95.94% | 990 | 6.92 | 7,336.73 | 15.14 | 65.74 / 70.56 |
+
+Releasing 16 expert slots freed 28,312,064 bytes. The extra 896 pages cost 29,360,128 bytes, using another 1,048,064 bytes of slack. The dynamic policy cut KV H2D from 580,128,640 to 32,903,040 bytes while increasing expert H2D by 106,170,240 bytes per turn. KV D2H stayed at 163,130,120 bytes and expert D2H stayed zero. The measured dynamic split improved decode by 4.9% relative to the expert-heavy control. It gave up a small amount of TTFT and trailed the better static split in this short screen. These two repeats do not establish that the policy is optimal or faster in general.
