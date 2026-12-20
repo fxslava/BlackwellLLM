@@ -109,22 +109,23 @@ struct Step {
         } else check(launch_hc_join({x,t*D}, {block,t*H}, {injection,t*4}, {y,t*D}, rows, H, nullptr, native));
     }
 
-    void ple(const uint8_t* rows, float scale, const float* x, float* y, Scratch tmp) const {
+    void ple(const uint8_t* rows, float scale, const float* x, float* y, Scratch tmp, int count) const {
         const auto base = prefix + "ple.";
         auto* status = tmp.take<int>(1);
-        Ple op{1, scale, {rows,H}, {x,D}, {state.ple(),9*D},
+        const size_t h = size_t(count)*H, d = size_t(count)*D;
+        Ple op{count, scale, {rows,h}, {x,d}, {state.ple(),9*D},
             weight(base+"key_proj.weight", D*H), weight(base+"value_proj.weight", H*H),
             weight(base+"norm_key.weight", D), weight(base+"norm_query.weight", D),
             weight(base+"norm_conv.weight", D), weight(base+"conv1d.weight", D*4),
-            {tmp.take(H),H}, {tmp.take(D),D}, {tmp.take(H),H}, {tmp.take(D),D},
-            {tmp.take(D),D}, {tmp.take(D),D}, {y,D}, {state.next_ple(),9*D}, {status,1}};
+            {tmp.take(h),h}, {tmp.take(d),d}, {tmp.take(h),h}, {tmp.take(d),d},
+            {tmp.take(d),d}, {tmp.take(d),d}, {y,d}, {state.next_ple(),9*D}, {status,1}};
         if (numpy) {
             check(launch_ple_decode(op.rows, op.embedding, scale, op.invalid, nullptr));
             portable::ple(op);
             check(cudaGetLastError());
         } else check(launch_ple(op, nullptr, native));
         require_success(status);
-        emit("ple", y, D);
+        for (int i=0; i<count; ++i) emit("ple", y+i*D, D);
     }
 
     void linear(const float* x, float* result, Scratch tmp, int rows = 1) const {
@@ -526,8 +527,12 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         if (step.layer == 1) {
             QSA_RANGE("QSA.ple");
             if (wait_ple) wait_ple();
-            for (int i=0; i<rows; ++i) {
-                step.ple(d_ple_rows+i*H, ple_scale, x+i*D, y+i*D, tmp);
+            // launch_ple already handles the nine-row causal history. Keep
+            // one status read per slice and advance its history exactly once.
+            // The extra wide workspace covers 64 * (2H + 4D) float words.
+            const int slice = rows >= 64 ? 64 : 1;
+            for (int i=0; i<rows; i+=slice) {
+                step.ple(d_ple_rows+i*H, ple_scale, x+i*D, y+i*D, tmp, (std::min)(slice,rows-i));
                 if (rows > 1) state.advance_ple();
             }
             std::swap(x,y);
