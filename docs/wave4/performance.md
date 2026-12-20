@@ -25,6 +25,22 @@ The ordinary path keeps CPU-first scheduling available independently of wide pre
 
 On 128 formatted prose tokens with eight generated tokens, width 128, demand replicas, GPU experts and 1024 slots, the integrated CLI measured **77.10 ± 2.24 prefill tokens/s** and **1660.37 ± 46.77 ms TTFT**. First decode took 74.02 ± 0.58 ms and visible decode ran at 13.61 ± 0.11 tokens/s. Values are median ± median absolute deviation across three empty-pool rounds. The first cold TTFT was 1782.60 ms. Plan `wide128` grouped 40,960 assignments into 5,469 demands (7.49 rows per dispatch), uploaded 9.68 GB with zero expert D2H and hit 1348 of 2560 decode assignments. These prose IDs differ from the private width sweep.
 
+### Fast decode regression screen
+
+The same 64-token counting prompt and a 16-position follow-up were sent to the pre-integration draft CLI and to the integrated CLI. Both generated exactly the same 16 visible IDs per turn. Each process ran three rounds with an empty expert pool at each initial turn and retained state during each follow-up. Both used 1024 slots, protection one, GPU BF16 KV and greedy sampling. Baseline runs had token tracing only. Integrated runs also recorded phase counters. The following tables use medians and median absolute deviations. Zero MAD may reflect rounded CLI rates.
+
+| Serial prefill schedule | Initial decode before, tokens/s | Initial decode after | Follow-up decode before | Follow-up decode after | First decoder step after, initial / follow-up ms |
+|---|---:|---:|---:|---:|---:|
+| CPU-first | 16.19 ± 0.40 | 20.19 ± 0.00 | 16.31 ± 0.09 | 20.47 ± 0.02 | 49.24 / 49.38 |
+| Dynamic | 16.66 ± 0.60 | 19.74 ± 0.11 | 17.10 ± 0.11 | 19.70 ± 0.00 | 51.06 / 49.33 |
+| GPU | 11.66 ± 0.28 | 13.84 ± 0.09 | 12.15 ± 0.11 | 14.54 ± 0.07 | 70.89 / 66.45 |
+
+There is no observed decode slowdown in this serial screen. The before and after runs occurred in separate time windows without interleaving. One baseline CPU-first sample fell to 9.61 tokens/s. Within-process dispersion does not capture time-of-day, CPU contention, power state or build effects. Do not attribute the increases to prefill integration. The baseline had no first-step telemetry.
+
+The initial integrated CPU-first decoder assigned all 5120 routed rows to host teams with no expert record transfers. Dynamic dispatched 4122 rows to the CPU, hit 930 of 998 GPU demands and uploaded 120 MB with no saves. GPU-only hit 2945 of 5120 demands and moved 3.85 GB in each direction during decode. These are expert record bytes only. Hybrid execution also transports small activation vectors.
+
+The same task on integrated GPU wide demand replicas with a 256-row ceiling used physical widths 64 then 16. The initial and follow-up TTFT medians were 947.79 and 337.43 ms. First decode took 58.49 and 57.01 ms. Sustained decode reached 16.69 ± 0.01 and 17.40 ± 0.24 tokens/s respectively. GPU hits were 2937 and 3107 of 5120, close to the serial GPU counts of 2945 and 3107. No expert D2H was needed. This comparison changes both width and residency. CPU-first remains the faster decoder on this workload despite higher initial TTFT.
+
 ## Private connected evidence
 
 Public chat cannot run these long trajectories. The private connected fixtures execute real prompts through the 40-layer decoder with BF16 GPU KV. They isolate mathematical and placement alternatives without relaxing chat capacity.
@@ -46,6 +62,8 @@ Four jobs used the same private binary and 1024 total slots. Each process began 
 Late lookahead saved 975 ms cold and about 1 s on both retained runs relative to serial bank release. Exposed joins do not translate one-for-one into elapsed savings. Eager had the lowest cold bank wait yet the highest cold TTFT. The small retained difference between eager and late cannot establish a winner. Preserving prior decode residency improves hit counts on an identical repeated suffix. It can cost first-decode time when entering with an empty persistent pool.
 
 ## Profiling the bottleneck
+
+An instrumented build of the actual CLI repeated the 128-prose wide job and produced identical visible IDs. Nsight Systems measured 1621.89 ms inside the prefill range with 846.47 ms GPU idle. The owner was staging weights for 292.82 ms of that idle interval, grouping for 202.34 ms, submitting expert kernels for 193.66 ms and in PLE for 146.40 ms. The 5469 expert uploads sustained 26.87 GB/s during 360.18 ms of DMA, of which only 7.20 ms overlapped kernels. Peak submission depth reached three. The Max-Plus chain included 244.66 ms routed expert GPU work, 155.47 ms expert DMA, 90.36 ms GDN, 17.98 ms QSA and 864.32 ms residual device gaps. These gaps include unmodeled release delays. The fixed-schedule model attributed 65.80 ms of removable time to expert DMA alone. Investigate host staging, launch overhead and PLE waits together. The original CLI timings above exclude instrumentation.
 
 In the 1024-code late trace, prefill took 3667 ms. The reconstructed chain contained 1166 ms routed GPU kernels, 749 ms ordered GDN, 167 ms QSA and 1142 ms device release gaps. GPU inactivity overlapped 414 ms of expert grouping, including 339 ms during synchronization. Investigate launch count and status joins before relaxing any recurrence or selection constraints. The overlap intervals cannot be added to chain contributions.
 
