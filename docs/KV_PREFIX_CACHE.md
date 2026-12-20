@@ -35,7 +35,7 @@ page ids). Companion code:
         └──────────────┘  └────────────────┘  └────────────────────┘
 ```
 
-The GPU contract is unchanged: kernels see only the bf16 pools + a per-sequence
+The attention kernels read the FP32 pools through a per-sequence
 block table. **Prefix sharing and persistence are pure control-plane features**
 — a reused or deserialized page is indistinguishable from a freshly prefilled
 one at kernel level. No CUDA kernel changes are required for either objective.
@@ -74,11 +74,14 @@ append via the existing `reserve_append_slot` path.
 
 ## 4. `.bkv` disk format (zero-prefill restore)
 
+The [precision contract](KV_PRECISION.md) requires FP32 dtype 1. Regenerate
+old BF16 branches from tokens before reuse.
+
 ```
 [0,      4096)   BkvHeader     magic/version/dtype, geometry, model_hash,
                                token FNV hash, section offsets
 [4096,   …   )   int32 tokens  zero-padded to a 4 KiB multiple
-[payload,…   )   for page: for layer: { K blob, V blob }   (bf16, page-major)
+[payload,…   )   for page: for layer: { K blob, V blob }   (FP32, page-major)
 ```
 
 * **Page-major payload** ⇒ a file *prefix* is itself a valid shorter branch
@@ -92,9 +95,9 @@ append via the existing `reserve_append_slot` path.
 * Offload-aware: `read_page`/`write_page` route resident layers through
   device↔pinned-host DMA and offloaded layers straight to the pinned mirror.
 
-Typical branch size: `tokens/16 pages × layers × 2(K,V) × kv_heads·16·head_dim·2B`
+Typical branch size: `tokens/16 pages × layers × 2(K,V) × kv_heads·16·head_dim·4B`
 — e.g. a 2048-token system prompt on a 36-layer, 8-KV-head, 128-dim model is
-128 pages × 36 × 64 KiB ≈ **288 MB**, a ~0.1 s sequential NVMe read at 3 GB/s
+128 pages × 36 × 128 KiB = **576 MiB**, about 0.2 s of sequential NVMe reads at 3 GB/s
 versus a full prefill pass.
 
 ## 5. Engine integration plan (remaining work)

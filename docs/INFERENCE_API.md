@@ -154,16 +154,16 @@ property of the mode, not of this entry point.
 The `forward()`-per-token loop remains the simple, always-available path. On the Paged-mode prefix-cache path
 (dense full-attention models; `has_prefix_cache()`), `prefill_driver()` restores
 the longest cached prefix and prefills the remaining delta in **batched
-Tensor-Core chunks** instead of one token at a time: embedding, RMSNorm,
+chunks** instead of one token at a time: embedding, RMSNorm,
 projections, paged-flash attention and the MLP are all widened to the chunk
 width in a single pass. The linear projections route on
 `InferenceConfig::batched_gemm_threshold` (default 16) — a small chunk (a few
 tokens of live typing) loops the low-latency batch=1 GEMV, a wide chunk launches
-the high-throughput batched GEMM (BF16, AWQ int4, and FP8 E4M3 each have a
-Tensor-Core batched kernel). Both routes land on the same logits as the
-token-by-token sweep, so callers see identical results — just fewer kernel
-launches. Hybrid SSM checkpoints are excluded: their recurrent state advances
-one position at a time and cannot be batched (`max_batch_size > 1` is rejected
+a batched kernel. BF16 weights use FP32 GEMV across rows to preserve input
+precision. AWQ int4 and FP8 E4M3 have Tensor-Core batched kernels.
+The [KV precision contract](KV_PRECISION.md) also covers one-token tails
+and subsequent prefill. Hybrid SSM checkpoints support chunked prefill in
+paged mode but cannot batch independent sequences (`max_batch_size > 1` is rejected
 for them, and they never get a prefix-cache coordinator).
 
 ---
@@ -179,7 +179,7 @@ checkpoints) recurrent SSM state.
 enum class KVCacheMode { Continuous, Paged };
 ```
 - `Continuous` (default): legacy FP32 contiguous KV cache + layer offloading.
-- `Paged`: bf16 paged KV cache with Copy-on-Write fork/rewind (agent
+- `Paged`: FP32 paged KV cache with Copy-on-Write fork/rewind (agent
   tree-search). Requires a model whose attention state is snapshot-able —
   see `ModelCapabilities::supports_cow_branching`.
 

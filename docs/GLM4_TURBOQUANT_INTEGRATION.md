@@ -1,5 +1,8 @@
 # GLM-4-9B + TurboQuant/QJL compressed KV — reconnaissance & integration blueprint
 
+> Historical design notes. The [mandatory precision contract](KV_PRECISION.md)
+> supersedes the BF16 storage and eager compression proposals below.
+
 Status: **Phase 1 complete and verified end-to-end against the real checkpoint
 (2026-09-24). Phase 2 (the TurboQuant primitives) and a retargeted Phase 3 landed 2026-10 —
 see [`TURBOQUANT_KV.md`](TURBOQUANT_KV.md), which supersedes §2.4–§3 below for anything

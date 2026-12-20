@@ -52,6 +52,7 @@ These predate the Atlas and cover specific subsystems in depth — read before t
 matching code:
 
 - [INFERENCE_API.md](INFERENCE_API.md) — the engine's public API philosophy, DirectStorage cold start.
+- [KV_PRECISION.md](KV_PRECISION.md) covers mandatory original-history reads, publication, continuation and deferred compression.
 - [KV_PREFIX_CACHE.md](KV_PREFIX_CACHE.md) — Phase 1: radix tree, prefix sharing, `.bkv` serialization.
 - [TIERED_KV_AND_AOT.md](TIERED_KV_AND_AOT.md) — Phase 2: VRAM⇄RAM⇄NVMe paging, AOT context compiler.
 - [TRANSLATION_AGENT.md](TRANSLATION_AGENT.md) — the translation-agent product design.

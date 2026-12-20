@@ -1,5 +1,10 @@
 # TurboQuant compressed KV — format spec and engine integration
 
+> **Historical integration and codec measurements.** The current engine
+> rejects the legacy replacement-only cache at construction. The
+> [KV precision contract](KV_PRECISION.md) governs future integration.
+> Compression must publish a separate verified decode representation.
+
 Status: **landed and verified end to end (2026-10-31)** — against CPU/fp64 references in the
 `validation` suite, and on the real `Qwen3.5-9B-AWQ-4bit` checkpoint, where the shipping
 configuration tracks the uncompressed fp32 cache at mean logit cosine **0.999886** over 192

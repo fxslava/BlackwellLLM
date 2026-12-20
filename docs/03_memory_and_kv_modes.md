@@ -79,13 +79,17 @@ Every check is `CUDA_CHECK_THROW`: construction/allocation failures unwind via t
 
 ## Continuous KV vs Paged KV
 
+Both modes follow the [mandatory KV precision contract](KV_PRECISION.md).
+Each prefill chunk reads the complete original causal history. Paged capacity
+estimates must use four bytes per K or V element.
+
 The KV-cache strategy is chosen once at construction (`KVCacheMode`) and hides behind
 `IKVCacheManager` ([`src/core/kv_cache/`](../src/core/kv_cache/)). `step_attention_math`
 issues a single monomorphic virtual call per layer — free relative to the kernels it wraps.
 
 | | **Continuous** (default) | **Paged** |
 |---|---|---|
-| Storage | Legacy FP32 contiguous cache + layer offloading | bf16 paged cache, page pool + block table |
+| Storage | Legacy FP32 contiguous cache + layer offloading | FP32 paged cache, page pool + block table |
 | Kernel | Fused RoPE+append → decode attention | paged-flash attention over the block table |
 | Branching | ✗ — `fork`/`rewind` throw | ✓ — Copy-on-Write `fork` / `rewind` |
 | Prefix cache | ✗ | ✓ (dense uniform full-attention models only) |
