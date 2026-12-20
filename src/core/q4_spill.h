@@ -56,6 +56,7 @@ class SpillStore {
         // Reserve metadata for the maximum physical pool once. Resizing
         // changes only whole device blocks, never the pinned or host charge.
         const size_t host = sizeof(SpillStore)+sealed+count*(sizeof(Page)+sizeof(int))+
+            ((n+block-1)/block)*sizeof(std::unique_ptr<unsigned char[]>)+
             n*(sizeof(int)+1)+ranks*sizeof(int)+max_slots*sizeof(Replica)+
             (1+max_slots/block)*sizeof(DeviceBuffer<unsigned char>);
         return {capacity,n,stride,chunk,dirty,sealed,descriptor,upload,
@@ -65,7 +66,24 @@ class SpillStore {
 
     Layout l_;
     bool async_;
-    std::unique_ptr<unsigned char[]> backing_;
+    // Admission charges the entire logical store. Commit host blocks on
+    // demand, before starting a transaction. Each block contains the same
+    // range for all layers. Its final layer may end at a clipped boundary.
+    std::vector<std::unique_ptr<unsigned char[]>> backing_;
+    int backed_pages_ = 0;
+    void ensure_backing(int pages) {
+        while (backed_pages_<pages) {
+            const int span = (std::min)(block,l_.pages-backed_pages_);
+            backing_.emplace_back(new unsigned char[size_t(span)*layers*bytes]);
+            backed_pages_ += span;
+        }
+    }
+    unsigned char* original(int key) {
+        const int page = key%l_.pages, layer = key/l_.pages;
+        if (page>=backed_pages_) throw std::logic_error("Uncommitted QSA page");
+        const int span = (std::min)(block,l_.pages-page/block*block);
+        return backing_[page/block].get()+size_t(layer*span+page%block)*bytes;
+    }
     DeviceBuffer<unsigned char> ring_, fallback_;
     DeviceBuffer<float> scratch_{8720/sizeof(float)};
     PinnedHostPool dirty_, upload_, packed_, table_, ids_;
@@ -168,7 +186,7 @@ class SpillStore {
         }
         auto* src = static_cast<unsigned char*>(upload_.base())+cursor_;
         cursor_ += bytes;
-        std::memcpy(src,backing_.get()+size_t(key)*bytes,bytes);
+        std::memcpy(src,original(key),bytes);
         t_.payload_h2d += bytes;
         t_.h2d += bytes;
         if (predicted) ++t_.prefetches;
@@ -266,7 +284,7 @@ class SpillStore {
                 if (!views[page].data) {
                     int key = layer*l_.pages+page;
                     if (!pages_[key].generation) throw std::logic_error("Missing QSA host original");
-                    std::memcpy(dst+rank*row_bytes,backing_.get()+size_t(key)*bytes+(id%16)*row_bytes,row_bytes);
+                    std::memcpy(dst+rank*row_bytes,original(key)+(id%16)*row_bytes,row_bytes);
                     first = (std::min)(first,rank);
                     end = rank+1;
                 }
@@ -294,10 +312,11 @@ class SpillStore {
 public:
     static kv::Budget estimate(int capacity, size_t slots) { return plan(capacity,slots).budget; }
     SpillStore(int capacity, size_t slots, bool async)
-        : l_(plan(capacity,slots)),async_(async),backing_(new unsigned char[l_.sealed]),
+        : l_(plan(capacity,slots)),async_(async),
           ring_(l_.dirty),fallback_(support),dirty_(l_.dirty),upload_(l_.upload),
           packed_(support),table_(l_.descriptor),ids_(size_t(slice)*ranks*sizeof(int)),
           pages_(layers*l_.pages),selected_(l_.pages) {
+        backing_.reserve((l_.pages+block-1)/block);
         blocks_.reserve(1+max_slots/block);
         demand_.reserve(l_.pages);
         trace_pages_.reserve(ranks);
@@ -341,6 +360,7 @@ public:
         l_ = next;
     }
     size_t slots() const { return slots_; }
+    size_t committed_bytes() const { return size_t(backed_pages_)*layers*bytes; }
     kv::Traffic stats() const {
         auto result = t_;
         result.live_device = size_t(used_)*bytes + l_.dirty;
@@ -353,6 +373,7 @@ public:
     void begin(size_t start, size_t count) {
         if (active_ || !healthy_ || start!=size_t(position_) || !count || count>1024 ||
             count>size_t(l_.capacity-position_)) throw std::logic_error("Invalid RAM KV transaction");
+        ensure_backing((position_+int(count))/page_rows);
         end_ = position_+int(count);
         next_.fill(position_);
         active_ = true;
@@ -445,7 +466,7 @@ public:
                 if (views[p].data) continue;
                 const int key = layer*l_.pages+p;
                 if (!pages_[key].generation) throw std::logic_error("Missing sealed page");
-                std::memcpy(dst+used,backing_.get()+size_t(key)*bytes,bytes);
+                std::memcpy(dst+used,original(key),bytes);
                 views[p].data = fallback_.get()+used;
                 used += bytes;
             }
@@ -503,7 +524,7 @@ public:
                 const auto* src = static_cast<const unsigned char*>(dirty_.base())+
                     (i*l_.stride+p%l_.stride)*bytes;
                 const int key = i*l_.pages+p;
-                std::memcpy(backing_.get()+size_t(key)*bytes,src,bytes);
+                std::memcpy(original(key),src,bytes);
                 pages_[key].generation = ++generation_;
             }
         if (trace_.is_open()) trace_.flush();
