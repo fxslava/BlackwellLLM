@@ -228,6 +228,9 @@ TEST_F(InferenceChat, DenseRejectsEvenAutomaticQ4Options) {
     options.q4.transfer = ExpertTransfer::automatic;
     EXPECT_THROW(resolve_chat(options),std::invalid_argument);
     options.q4 = {};
+    options.q4.attention_backend = AttentionBackend::automatic;
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+    options.q4 = {};
     options.q4.diagnostics = true;
     EXPECT_THROW(resolve_chat(options),std::invalid_argument);
 }
@@ -295,6 +298,33 @@ TEST_F(InferenceChat, RejectsInconsistentWidePlansBeforeDeviceAdmission) {
 }
 
 using Q4WideChat = InferenceChat;
+TEST_F(Q4WideChat, ExplicitTensorOnlyAndOrderedOverflow) {
+    write(q4_metadata());
+    options.execution=Execution::gpu;
+    options.q4.slots=16;
+    options.q4.prefill_mode=PrefillMode::wide;
+    options.q4.kv=KvStorage::ram;
+    using A = AttentionBackend;
+    for (auto selection : {A::automatic,A::reference,A::simt,A::tensor_core}) {
+        options.q4.attention_backend=selection;
+        const auto config=resolve_chat(options);
+        ASSERT_TRUE(config.q4);
+        EXPECT_EQ(config.q4->tensor,selection==A::tensor_core);
+        EXPECT_EQ(config.q4->attention_backend,selection==A::automatic ? A::reference : selection);
+        EXPECT_NE(describe(config).find("overflow_attention=reference"),std::string::npos);
+    }
+    options.q4.attention_backend=static_cast<A>(99);
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+    options.q4.tensor=true;
+    options.q4.attention_backend=A::reference;
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+    options.q4.attention_backend.reset();
+    EXPECT_TRUE(resolve_chat(options).q4->tensor);
+    options.q4.kv=KvStorage::gpu;
+    options.q4.prefill_mode=PrefillMode::serial;
+    EXPECT_THROW(resolve_chat(options),std::invalid_argument);
+}
+
 TEST_F(Q4WideChat, AutomaticFallbackAndExplicitWidthUseSyntheticMetadata) {
     // Successful resolve_chat checks current RAM and VRAM availability.
     // No model, tokenizer, session or driver allocation is requested.

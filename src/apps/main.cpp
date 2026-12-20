@@ -60,7 +60,8 @@ void print_usage(const char* exe) {
         "  --trace-tokens         show visible token IDs after each response\n"
         "\nLocal Qwen4 chat (requires a draft-enabled build)\n"
         "  --reasoning-effort off|low|high|xhigh\n"
-        "  --attention reference|tensor   tensor is experimental, changes arithmetic\n"
+        "  --attention-backend auto|reference|simt|tensor-core  (tensor-core is experimental)\n"
+        "  --attention reference|tensor   Wave 5 aliases, auto keeps reference math\n"
         "  --kv-slots N --kv-transfer sync|async --residency fixed|dynamic --reserve-mib N\n"
         "  --execution first|gpu|dynamic  --schedule first|gpu|dynamic (override)\n"
         "  --teams N  --threads N  --slots N  --protection 0|1|2  --chunk N\n"
@@ -162,7 +163,12 @@ bool parse_args(int argc, char** argv, Options& opt) {
             else if (name == "--reserve-mib") q.reserve_mib = count();
             else if (name == "--kv-transfer") q.kv_async = choice<bool>(name,value(),{{"sync",false},{"async",true}});
             else if (name == "--residency") q.dynamic_budget = choice<bool>(name,value(),{{"fixed",false},{"dynamic",true}});
-            else if (name == "--attention") q.tensor = choice<bool>(name,value(),{{"reference",false},{"tensor",true}});
+            else if (name == "--attention" || name == "--attention-backend") {
+                using A = AttentionBackend;
+                q.attention_backend = choice<A>(name,value(),{{"auto",A::automatic},
+                    {"reference",A::reference},{"simt",A::simt},
+                    {"tensor-core",A::tensor_core},{"tensor",A::tensor_core}});
+            }
             else if (name == "--temperature") chat.request.temperature = number<float>(value(),name,true);
             else if (name == "--top-p") chat.request.top_p = number<float>(value(), name);
             else if (name == "--top-k") chat.top_k = count();

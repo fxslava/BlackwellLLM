@@ -10,6 +10,8 @@ enum class ArithmeticMode { bf16, ordered };
 enum class KvStorage { gpu, ram, gpu_int8, ram_int8, legacy };
 enum class PleStorage { hybrid, ram, ssd };
 
+// Reference and SIMT both retain the ordered BF16 reduction contract.
+enum class AttentionBackend { automatic, reference, simt, tensor_core };
 enum class PrefillMode { automatic, serial, small_batch, wide };
 enum class ExpertResidency { automatic, exclusive, replicated };
 enum class ExpertTransfer { automatic, demand, eager, late };
@@ -31,6 +33,8 @@ struct Q4Overrides {
     bool kv_async = false, dynamic_budget = false, tensor = false;
     size_t kv_slots = 0, reserve_mib = 1536;
     std::string reasoning_effort = "off";
+    // The Wave 5 tensor flag is retained for existing callers.
+    std::optional<AttentionBackend> attention_backend;
 };
 
 struct ChatOptions {
@@ -87,6 +91,7 @@ struct Q4Plan {
     size_t commit_estimate = 0, commit_budget = 0;
     size_t kv_device = 0, kv_host = 0, expert_device = 0, state_device = 0, model_device = 0;
     std::string fallback;
+    AttentionBackend attention_backend = AttentionBackend::reference;
 };
 
 struct EffectiveConfig {

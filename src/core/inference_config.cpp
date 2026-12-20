@@ -112,7 +112,7 @@ bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
            o.residency || o.transfer || o.diagnostics || o.reasoning_effort!="off" ||
-           o.kv_slots || o.kv_async || o.dynamic_budget || o.tensor || o.reserve_mib!=1536;
+           o.kv_slots || o.kv_async || o.dynamic_budget || o.attention_backend || o.tensor || o.reserve_mib!=1536;
 }
 
 void validate_text_request(const ChatOptions& o) {
@@ -215,14 +215,20 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
             "KV slots, async transfers and dynamic residency require --kv ram --execution gpu --prefill-mode wide");
     require(!p.dynamic_budget || (plan.residency==ExpertResidency::replicated && plan.transfer==ExpertTransfer::demand),
             "Dynamic budgets require replicated experts and demand transfers");
-    require(!p.tensor || plan.prefill_mode==PrefillMode::wide, "Tensor attention requires wide prefill");
+    using A = AttentionBackend;
+    const auto requested=p.attention_backend.value_or(p.tensor ? A::tensor_core : A::automatic);
+    require(requested>=A::automatic && requested<=A::tensor_core,"Invalid Qwen4 attention backend");
+    require(!p.tensor || requested==A::tensor_core,"Conflicting Qwen4 attention overrides");
+    // There is no admitted automatic MMA crossover. Preserve small native transactions.
+    plan.attention_backend=requested==A::automatic ? A::reference : requested;
+    plan.tensor=plan.attention_backend==A::tensor_core;
+    require(!plan.tensor || plan.prefill_mode==PrefillMode::wide, "Tensor attention requires wide prefill");
     require(p.reserve_mib>0 && p.reserve_mib<=65536,"Invalid GPU reserve");
     plan.reserve_mib=p.reserve_mib;
     plan.kv_slots=managed ? (p.kv_slots ? p.kv_slots : (std::min)(size_t{128},10*((context+15)/16))) : 0;
     require(plan.kv_slots<=10*((context+15)/16),"More KV slots than logical pages");
     plan.kv_async=p.kv_async;
     plan.dynamic_budget=p.dynamic_budget;
-    plan.tensor=p.tensor;
     plan.protection=p.protection.value_or(1);
     require(plan.schedule>=Execution::cpu_first && plan.schedule<=Execution::dynamic,
             "Invalid Qwen4 scheduling policy");
@@ -449,6 +455,9 @@ std::string describe(const EffectiveConfig& c) {
           << " residency=" << (q.dynamic_budget ? "dynamic" : "fixed") << " reserve_mib=" << q.reserve_mib
           << " model_device=" << q.model_device << " state_device=" << q.state_device
           << " expert_device=" << q.expert_device << " kv_device=" << q.kv_device << " kv_host=" << q.kv_host
+          << " attention_backend=" << (q.tensor ? "tensor-core" :
+                  q.attention_backend==AttentionBackend::simt ? "simt" : "reference")
+          << " overflow_attention=" << (q.kv_slots ? "reference" : "none")
           << " attention=" << (q.tensor ? "experimental_tensor+reference" : q.prefill_mode==PrefillMode::wide ? "intra64+pointer+native" : "native")
           << " expert_residency=" << (q.residency==ExpertResidency::replicated ? "replicated" : "exclusive")
           << " expert_transfer=" << (q.transfer==ExpertTransfer::late ? "late" :
