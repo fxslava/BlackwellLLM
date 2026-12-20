@@ -65,6 +65,29 @@ def reset_visits(db, start, end, last):
         visits[f"{phase}/{chunk+1}/{layer}"].update(calls=1, api_ns=ns, reset_bytes=size, gpu_ns=gpu)
     return visits
 
+def memory_events(db, start, end, last):
+    """Nsight memory audit. Track live API-managed bytes, excluding static device symbols."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='CUDA_GPU_MEMORY_USAGE_EVENTS'").fetchone():
+        return None
+    data = defaultdict(Counter)
+    for t, kind, op, size in db.execute("""
+        SELECT start,memKind,memoryOperationType,bytes FROM CUDA_GPU_MEMORY_USAGE_EVENTS
+        WHERE memKind IN (1,2) ORDER BY start,rowid"""):
+        if op not in (0,1):
+            raise ValueError(f"Unknown memory operation {op}")
+        row = data[{1:"pinned",2:"device"}[kind]]
+        phase = "init" if t<start else "prefill" if t<end else "decode" if t<=last else "teardown"
+        verb = "alloc" if not op else "free"
+        row[phase+"_"+verb+"_calls"] += 1
+        row[phase+"_"+verb+"_bytes"] += size
+        row["live_bytes"] += -size if op else size
+        if row["live_bytes"] < 0:
+            raise ValueError("Incomplete memory capture")
+        row["peak_bytes"] = max(row["peak_bytes"], row["live_bytes"])
+        if t < start:
+            row["prefill_entry_bytes"] = row["live_bytes"]
+    return data
+
 def cuda(path):
     with sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True) as db:
         if any('CUPTI dropped' in str(row) for row in db.execute("SELECT * FROM DIAGNOSTIC_EVENT")):
@@ -84,6 +107,9 @@ def cuda(path):
                OR s.value LIKE '%reate%' OR s.value LIKE '%estroy%' OR s.value LIKE '%emset%'
             GROUP BY period,s.value""", (start,end,last)):
             totals[t][api] = dict(calls=n, ns=ns, reset_bytes=size, gpu_ns=gpu)
+        events = memory_events(db,start,end,last)
+        if events is not None:
+            totals["memory_events"] = events
         totals["reset_visits"] = reset_visits(db,start,end,last)
     return totals
 
