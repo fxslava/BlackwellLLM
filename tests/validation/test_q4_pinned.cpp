@@ -1,0 +1,187 @@
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "common/cuda_test_utils.h"
+#include "core/operation_cancelled.h"
+#include "core/q4_tuning.h"
+#include "core/q4_weights.h"
+
+namespace {
+using namespace blackwell;
+using namespace blackwell::qwen4;
+using moe::ExpertCache;
+using Q4CudaPinned = test_utils::CudaStreamTest;
+
+TEST(Q4CpuPinned, FullBankAndAuxiliaryAdmissionIsAtomic) {
+    constexpr size_t MiB = 1ull<<20;
+    Q4Plan p;
+    p.schedule = Execution::gpu;
+    p.batched_prefill = true;
+    p.prefill_mode = PrefillMode::wide;
+    p.chunk = p.prefill_width = 1024;
+    p.residency = ExpertResidency::replicated;
+    p.transfer = ExpertTransfer::late;
+    p.kv = KvStorage::ram;
+    p.kv_slots = 2048;
+    p.kv_async = true;
+    p.ram_budget = 44000*MiB;
+    p.vram_budget = 9216*MiB;
+    p.pinned_budget = 96*MiB;
+    plan_chat_resources(p,12320,768,false);
+    const auto staged = p;
+    EXPECT_EQ(p.expert_pin,16*Nvfp4Record::stride);
+    p.pinned_experts = true;
+    EXPECT_THROW(plan_chat_resources(p,12320,768,false),std::invalid_argument);
+    EXPECT_EQ(p.expert_pin,staged.expert_pin);
+    EXPECT_EQ(p.pinned_bytes,staged.pinned_bytes);
+    const auto required = TextWeights::bank + staged.kv_pin + staged.workspace_pin + staged.other_pin;
+    p.pinned_budget = required-1;
+    EXPECT_THROW(plan_chat_resources(p,12320,768,false),std::invalid_argument);
+    p.pinned_budget = required;
+    plan_chat_resources(p,12320,768,false);
+    EXPECT_EQ(p.pinned_bytes,required);
+    EXPECT_EQ(p.expert_pin,TextWeights::bank);
+    EXPECT_EQ(p.vram_bytes,staged.vram_bytes);
+    EXPECT_LE(p.ram_bytes,staged.ram_bytes);
+    p.ram_budget = p.ram_bytes-1;
+    EXPECT_THROW(plan_chat_resources(p,12320,768,false),std::runtime_error);
+    p.ram_budget = 44000*MiB;
+    p.residency = ExpertResidency::exclusive;
+    EXPECT_THROW(plan_chat_resources(p,12320,768,false),std::invalid_argument);
+}
+
+constexpr size_t per_layer = 9, layers = 3, records = layers*per_layer;
+constexpr size_t raw = 120, stride = ExpertCache::aligned_stride(raw);
+constexpr size_t bytes = records*stride;
+constexpr std::array<int,3> route{8,3,0}; // includes the one-record tail of a layer upload
+
+void check_pinned(const uint8_t* src) {
+    cudaPointerAttributes a{};
+    ASSERT_EQ(cudaSuccess,cudaPointerGetAttributes(&a,src));
+    EXPECT_EQ(a.type,cudaMemoryTypeHost);
+    EXPECT_EQ(a.hostPointer,src);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(src)%16,0u);
+}
+
+struct Bank {
+    std::array<const uint8_t*,records> destinations{};
+    size_t reads = 0;
+    ExpertCache::Preload source(size_t fail = records) {
+        return {records,per_layer,raw,bytes,[this,fail](size_t key,std::span<uint8_t> dst) {
+            ++reads;
+            check_pinned(dst.data());
+            if (key == fail) throw std::runtime_error("injected partial checkpoint read");
+            EXPECT_EQ(dst.size(),raw);
+            if (key%per_layer) EXPECT_EQ(destinations[key-1]+stride,dst.data());
+            destinations[key] = dst.data();
+            std::fill(dst.begin(),dst.end(),uint8_t(key+1));
+        }};
+    }
+};
+
+TEST_F(Q4CudaPinned, RejectBeforePreloadAndRecoverPartialConstruction) {
+    Bank bank;
+    ExpertCache::MigrationConfig cfg{};
+    cfg.direct_budget = bytes;
+    EXPECT_THROW(ExpertCache(bank.source(),1,cfg),std::invalid_argument);
+    cfg.replicate = true;
+    --cfg.direct_budget;
+    EXPECT_THROW(ExpertCache(bank.source(),1,cfg),std::invalid_argument);
+    EXPECT_EQ(bank.reads,0u);
+    ++cfg.direct_budget;
+    EXPECT_THROW(ExpertCache(bank.source(per_layer+1),1,cfg),std::runtime_error);
+    ASSERT_EQ(bank.reads,per_layer+2);
+    bank.reads = 0;
+    moe::HostLease last;
+    {
+        ExpertCache cache(bank.source(),1,cfg);
+        EXPECT_EQ(cache.pinned_bytes(),bytes);
+        EXPECT_EQ(cache.stats().verified_records,records);
+        EXPECT_EQ(bank.reads,records);
+        last = cache.lease_host(1,8);
+        EXPECT_EQ(last.bytes().data(),bank.destinations[per_layer+8]);
+    }
+    // A surviving lease retains the page-locked layer even after teardown.
+    check_pinned(last.bytes().data());
+    EXPECT_EQ(last.bytes().back(),per_layer+9);
+}
+
+TEST_F(Q4CudaPinned, DirectEvictionFailedUploadCancellationAndRetry) {
+    Bank bank;
+    ExpertCache::MigrationConfig cfg{};
+    cfg.replicate = true;
+    cfg.direct_budget = bytes;
+    bool fail = true;
+    cfg.inject = [&](ExpertCache::FaultPoint point,size_t rank) {
+        if (fail && rank==1 && point==ExpertCache::FaultPoint::Uploaded)
+            throw std::runtime_error("injected after direct enqueue");
+    };
+    CudaVector<uint8_t> result(route.size()*stride);
+    ExpertCache cache(bank.source(),1,cfg);
+    const auto copy = [&](size_t rank,const uint8_t* ptr) {
+        EXPECT_EQ(cudaSuccess,cudaMemcpyAsync(result.d_ptr+rank*stride,ptr,stride,
+                                              cudaMemcpyDeviceToDevice,stream));
+    };
+    cache.begin_token(1);
+    EXPECT_THROW(cache.migrate(1,route,stream,copy),std::runtime_error);
+    EXPECT_EQ(cache.stats().direct_bytes,2*stride);
+    EXPECT_EQ(cache.free_slots(),1u);
+    fail = false;
+    cache.begin_token(1);
+    std::stop_source stop;
+    EXPECT_THROW(cache.migrate(1,route,stream,[&](size_t rank,const uint8_t* ptr) {
+        copy(rank,ptr);
+        stop.request_stop();
+    },stop.get_token()),OperationCancelled);
+    EXPECT_EQ(cache.stats().cancellations,2u);
+    EXPECT_EQ(cache.free_slots(),1u);
+    cache.begin_token(2);
+    cache.migrate(1,route,stream,copy);
+    const auto uploaded = cache.stats().upload_bytes;
+    EXPECT_EQ(uploaded,cache.stats().direct_bytes);
+    EXPECT_EQ(cache.stats().evictions,2u);
+    cache.begin_token(2);
+    cache.migrate(1,std::array<int,1>{route.back()},stream,[](size_t,const uint8_t*) {});
+    EXPECT_EQ(cache.stats().hits,1u);
+    EXPECT_EQ(cache.stats().upload_bytes,uploaded);
+    cache.clear();
+    EXPECT_EQ(cache.stats().download_bytes,0u);
+    EXPECT_EQ(cache.stats().writebacks,0u);
+    EXPECT_EQ(cache.stats().staged_bytes,0u);
+    EXPECT_EQ(bank.reads,records);
+    for (int id : route) {
+        const auto lease = cache.lease_host(1,id);
+        EXPECT_EQ(lease.bytes().data(),bank.destinations[per_layer+size_t(id)]);
+        check_pinned(lease.bytes().data());
+    }
+    std::vector<uint8_t> data;
+    result.download(data);
+    for (size_t i=0;i<data.size();++i)
+        ASSERT_EQ(data[i],i%stride<raw ? int(per_layer)+route[i/stride]+1 : 0);
+}
+
+TEST_F(Q4CudaPinned, DirectLayerTailAndOutstandingUploadAtTeardown) {
+    Bank bank;
+    ExpertCache::MigrationConfig cfg{};
+    cfg.replicate = cfg.stream_layers = true;
+    cfg.direct_budget = bytes;
+    CudaVector<uint8_t> result(route.size()*stride);
+    {
+        ExpertCache cache(bank.source(),2*per_layer+1,cfg);
+        cache.begin_token(1);
+        cache.prepare_layer(0);
+        cache.migrate(0,route,stream,[&](size_t rank,const uint8_t* ptr) {
+            EXPECT_EQ(cudaSuccess,cudaMemcpyAsync(result.d_ptr+rank*stride,ptr,stride,
+                                                  cudaMemcpyDeviceToDevice,stream));
+        });
+        EXPECT_EQ(cache.stats().stream_bytes,per_layer*stride);
+        EXPECT_EQ(cache.stats().download_bytes,0u);
+        EXPECT_EQ(cache.pinned_bytes(),bytes);
+        // No explicit drain. The next layer's worker and the consuming
+        // stream must finish before the pinned layers and slots are freed.
+    }
+    std::vector<uint8_t> data;
+    result.download(data);
+    for (size_t i=0;i<data.size();++i)
+        ASSERT_EQ(data[i],i%stride<raw ? route[i/stride]+1 : 0);
+}
+} // namespace
+#endif
