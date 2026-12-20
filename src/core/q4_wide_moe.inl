@@ -22,6 +22,26 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
     auto* input = tmp.take(rows*H);
     auto* down = tmp.take(rows*H);
     const auto compute = experts.stream();
+    // Only streamed banks keep every record alive through the last callback.
+    // Demand migration can retire a slot immediately after each callback.
+    bool banked = group && experts.stream_layers();
+#ifdef BLACKWELL_QSA_RESEARCH
+    banked = banked && !experts.singleton_teams()[0];
+#endif
+    BankGroup bank{};
+    if (banked) {
+        static_assert(batch==BankGroup::capacity && H==BankGroup::hidden && I==BankGroup::inner);
+        static_assert(Nvfp4Record::scales==BankGroup::scale_count && Nvfp4Record::packed==3*H*I/2);
+        bank.input = x;
+        bank.down = down;
+        bank.invalid = flags;
+        auto work = tmp;
+        if (uintptr_t(work.free.data())%alignof(float2)) work.take(1);
+        bank.restored = work.take(2*rows*H);
+        bank.gate_up = work.take(2*rows*I);
+        bank.scales = work.take(batch*Nvfp4Record::scales);
+        check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
+    }
     const int window = group ? assignments : 64;
     for (int start=0; start<assignments; start+=window) {
         const int end = (std::min)(start+window,assignments);
@@ -72,6 +92,7 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
 #endif
             std::array<int,batch> demand{};
             std::array<Cache::RowUse,batch> usage{};
+            int packed = 0;
             size_t count = 0;
             for (; id<256 && count<batch; ++id) {
 #ifdef BLACKWELL_QSA_RESEARCH
@@ -79,15 +100,39 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
 #endif
                 const auto n = offset[id+1]-offset[id];
                 if (!n) continue;
+                // Bound the provisional batch by the existing tile workspace.
+                if (banked && packed+n>rows) break;
+                packed += n;
                 demand[count] = id;
                 usage[count++] = {unsigned(n),unsigned(order[offset[id+1]-1]/8)};
             }
             if (!count) continue;
-            check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
+            if (!banked) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
             experts.dispatch_wide(layer,{demand.data(),count},{usage.data(),count},
                 [&](size_t j,const uint8_t* record) {
                     const int m = usage[j].count;
                     auto* ranks = permutation+offset[demand[j]];
+                    if (banked) {
+                        auto& entry = bank.experts[j];
+                        entry.record = record;
+                        std::copy_n(experts.factors(layer,demand[j]),6,entry.factors);
+                        entry.end = offset[demand[j]+1]-offset[demand[0]];
+                        if (j+1 != count) return;
+                        QSA_RANGE("QSA.expert_gpu");
+                        bank.count = int(count);
+                        bank.ranks = permutation+offset[demand[0]];
+                        check(launch_bank_group(bank,compute));
+                        // One stream preserves BF16 index_add order for tokens
+                        // that route to several experts in this batch.
+                        int begin = 0;
+                        for (size_t i=0;i<count;++i) {
+                            portable::scatter_rows(down+begin*H,routed,scores,bank.ranks+begin,
+                                                   int(usage[i].count),compute);
+                            check(cudaGetLastError());
+                            begin = bank.experts[i].end;
+                        }
+                        return;
+                    }
                     portable::gather_rows(x,input,ranks,m,compute);
                     check(cudaGetLastError());
                     // Only the last m rows adjoin the scratch region. Keep
@@ -99,7 +144,10 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
                     portable::scatter_rows(group_down,routed,scores,ranks,m,compute);
                     check(cudaGetLastError());
                 },stop);
-            experts.check_batch(flags);
+            if (!banked) experts.check_batch(flags);
         }
+        // All provisional writers run in FIFO order. Only the sticky failure
+        // flag survives scratch reuse. Join before publishing any residual.
+        if (banked) experts.check_batch(flags);
     }
 }

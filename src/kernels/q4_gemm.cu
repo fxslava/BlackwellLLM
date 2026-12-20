@@ -230,4 +230,6 @@ cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64, bool n
     return cudaGetLastError();
 }
 
+#include "q4_bank.inl"
+
 } // namespace blackwell::qwen4

@@ -63,7 +63,7 @@ public:
         : experts_(checked_count(source.experts_per_layer)), cache_(source, slots) {}
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config)
-        : experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source)),
+        : stream_layers_(config.stream_layers), experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source)),
           cache_(batch_->bind(source),slots,config) {}
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config,
@@ -194,6 +194,7 @@ public:
     auto& singleton_teams() { return singleton_; }
     void touch_singleton(size_t layer, int id) { cache_.touch_host(layer,id); }
 #endif
+    bool stream_layers() const { return stream_layers_; }
     void prepare_layer(size_t layer, std::stop_token stop) { cache_.prepare_layer(layer,stop); }
     template<class Consume>
     void dispatch_wide(size_t layer, std::span<const int> ids, std::span<const Cache::RowUse> usage,
@@ -234,6 +235,7 @@ private:
     std::array<std::unique_ptr<cpu::Team>,4> singleton_;
 #endif
     bool tile_active_ = false;
+    bool stream_layers_ = false;
     size_t experts_;
     std::unique_ptr<Batch> batch_;
     Cache cache_;

@@ -53,4 +53,26 @@ struct E2m1Gemm {
 [[nodiscard]] cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64 = false,
                                           bool native = false, bool reuse = false, StatusInit init = StatusInit::reset) noexcept;
 
+// Internal native streamed-bank launch. One descriptor per distinct expert,
+// consecutive rows in stable expert order. Outputs are provisional until the
+// caller checks the sticky flag after joining the compute stream.
+struct BankGroup {
+    static constexpr int hidden = 2048, inner = 512, capacity = 8;
+    static constexpr int scale_count = 3*hidden*inner/16;
+    struct Entry {
+        const uint8_t* record;
+        float factors[6];
+        int end;
+    } experts[capacity];
+    int count;
+    const int* ranks;
+    const float* input;
+    float* restored; // [2,rows,hidden], reused for down input
+    float* scales;   // [count,scale_count]
+    float* gate_up;  // [2,rows,inner]
+    float* down;     // [rows,hidden]
+    int* invalid;    // precleared once, only transitions from zero to one
+};
+[[nodiscard]] cudaError_t launch_bank_group(BankGroup group, cudaStream_t stream) noexcept;
+
 } // namespace blackwell::qwen4
