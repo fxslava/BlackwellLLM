@@ -87,7 +87,7 @@ public:
     QsaCache(int capacity, KvMode mode, QsaPath path, size_t kv_slots = 128, bool kv_async = false)
         : QsaCache(geometry(capacity,mode,qsa_wide_path(path,mode)),kv_slots,kv_async) {}
     static kv::Budget estimate(int capacity, KvMode mode, bool research,
-                               size_t kv_slots = 128, bool kv_async = false) {
+                               size_t kv_slots = 128, bool /*kv_async*/ = false) {
         return estimate(geometry(capacity, mode, research),kv_slots);
     }
     void resize(size_t slots) {

@@ -12,6 +12,7 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "q4_generation.h"
 #include "q4_tuning.h"
+#include "q4_budget.h"
 #include "q4_weights.h"
 #include <windows.h>
 #endif
@@ -110,7 +111,8 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
-           o.residency || o.transfer || o.diagnostics || o.reasoning_effort!="off";
+           o.residency || o.transfer || o.diagnostics || o.reasoning_effort!="off" ||
+           o.kv_slots || o.kv_async || o.dynamic_budget || o.tensor || o.reserve_mib!=1536;
 }
 
 void validate_text_request(const ChatOptions& o) {
@@ -136,7 +138,7 @@ static_assert(chat_limit == qwen4::Generation::limit);
 // the historical CPU-first or explicitly batched path.
 void resolve_prefill(Q4Plan& plan, const Q4Overrides& p, size_t prompt_capacity) {
     const bool gpu=plan.schedule==Execution::gpu;
-    const bool capable=gpu && plan.kv==KvStorage::gpu && plan.arithmetic==ArithmeticMode::bf16;
+    const bool capable=gpu && (plan.kv==KvStorage::gpu || plan.kv==KvStorage::ram) && plan.arithmetic==ArithmeticMode::bf16;
     require(!p.batched_prefill || (!p.prefill_mode && !p.prefill_width),
             "--batched-prefill conflicts with prefill mode or width");
     auto mode=p.prefill_mode.value_or(p.batched_prefill ? PrefillMode::small_batch :
@@ -164,7 +166,7 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p, size_t prompt_capacity)
     plan.prefill_width=p.prefill_width.value_or(ceiling);
     require(wide ? capable && plan.prefill_width>8 :
             plan.batched_prefill ? gpu && plan.prefill_width>=2 && plan.prefill_width<=8 :
-            plan.prefill_width==1,"Wide requires GPU scheduling, GPU BF16 KV and width 9..1024. Small requires GPU and width 2..8. Serial requires width 1");
+            plan.prefill_width==1,"Wide requires GPU scheduling, original BF16 KV and width 9..1024. Small requires GPU and width 2..8. Serial requires width 1");
     plan.chunk=p.chunk.value_or(plan.batched_prefill ? plan.prefill_width : qwen4::QsaCache::tile);
     require(plan.chunk && plan.chunk<=(plan.batched_prefill ? 1024u : 64u),
             "Qwen4 logical chunk must be 1..64 serial or 1..1024 batched");
@@ -208,6 +210,19 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     resolve_prefill(plan,p,context-(plan.fit_generation ? 1 : o.max_new_tokens));
     require(context<=4096 || (plan.prefill_mode==PrefillMode::wide && context<=wide_capacity),
             "Contexts over 4096 require --execution gpu --prefill-mode wide and fit the QSA position range");
+    const bool managed=plan.prefill_mode==PrefillMode::wide && plan.kv==KvStorage::ram;
+    require(managed || !(p.kv_slots || p.kv_async || p.dynamic_budget),
+            "KV slots, async transfers and dynamic residency require --kv ram --execution gpu --prefill-mode wide");
+    require(!p.dynamic_budget || (plan.residency==ExpertResidency::replicated && plan.transfer==ExpertTransfer::demand),
+            "Dynamic budgets require replicated experts and demand transfers");
+    require(!p.tensor || plan.prefill_mode==PrefillMode::wide, "Tensor attention requires wide prefill");
+    require(p.reserve_mib>0 && p.reserve_mib<=65536,"Invalid GPU reserve");
+    plan.reserve_mib=p.reserve_mib;
+    plan.kv_slots=managed ? (p.kv_slots ? p.kv_slots : (std::min)(size_t{128},10*((context+15)/16))) : 0;
+    require(plan.kv_slots<=10*((context+15)/16),"More KV slots than logical pages");
+    plan.kv_async=p.kv_async;
+    plan.dynamic_budget=p.dynamic_budget;
+    plan.tensor=p.tensor;
     plan.protection=p.protection.value_or(1);
     require(plan.schedule>=Execution::cpu_first && plan.schedule<=Execution::dynamic,
             "Invalid Qwen4 scheduling policy");
@@ -252,7 +267,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
             plan_chat_resources(plan,context,requested,adaptive);
         } catch (const std::exception&) {
             if (p.prefill_mode!=PrefillMode::automatic || p.prefill_width ||
-                context>4096 || plan.prefill_mode!=PrefillMode::wide || plan.transfer!=ExpertTransfer::demand) throw;
+                managed || plan.tensor || context>4096 || plan.prefill_mode!=PrefillMode::wide || plan.transfer!=ExpertTransfer::demand) throw;
             plan.prefill_mode=PrefillMode::small_batch;
             plan.prefill_width=8;
             if (p.residency.value_or(ExpertResidency::automatic)==ExpertResidency::automatic)
@@ -266,7 +281,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     admit();
     size_t free=0,total=0;
     CUDA_CHECK_THROW(cudaMemGetInfo(&free,&total));
-    plan.vram_budget=(std::min)(free-(std::min)(free,1536*MiB),plan.vram_budget);
+    plan.vram_budget=(std::min)(free-(std::min)(free,plan.reserve_mib*MiB),plan.vram_budget);
     if (plan.vram_bytes>plan.vram_budget) admit();
     return plan;
 }
@@ -291,7 +306,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
         mode,plan.batched_prefill ? width : plan.chunk,plan.batched_prefill,
         wide ? QsaPath::pointer : QsaPath::normal);
     const auto pages = mode==KvMode::legacy ? kv::Budget{0,0,0} :
-        QsaCache::estimate(static_cast<int>(context),mode,wide);
+        QsaCache::estimate(static_cast<int>(context),mode,wide,plan.kv_slots,plan.kv_async);
     const auto state = DecoderState::bytes(static_cast<int>(context),mode!=KvMode::legacy,wide);
     plan.ple_bytes = plan.ple==PleStorage::ram ? TextWeights::ple_bytes :
                      plan.ple==PleStorage::hybrid ? 64*MiB : 0;
@@ -320,6 +335,14 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
     plan.slots=prefix.slots;
     plan.ram_bytes=prefix.peak_host_bytes;
     plan.vram_bytes=prefix.device_bytes;
+    plan.expert_device=plan.slots*Nvfp4Record::stride;
+    plan.kv_device=pages.device;
+    plan.kv_host=pages.host;
+    plan.model_device=TextWeights::dense_bytes();
+    plan.state_device=state;
+    ResidencyBudget(plan.vram_budget,plan.vram_bytes,plan.ram_bytes,plan.ram_budget,
+                    plan.pinned_bytes,plan.pinned_budget,Nvfp4Record::stride,plan.slots,
+                    plan.kv_slots,10*((context+15)/16));
     target=plan;
 }
 #endif
@@ -413,7 +436,11 @@ std::string describe(const EffectiveConfig& c) {
           << " prefill_mode=" << (q.prefill_mode==PrefillMode::wide ? "wide" :
                                     q.prefill_mode==PrefillMode::small_batch ? "small" : "serial")
           << " prefill_width=" << q.prefill_width
-          << " attention=" << (q.prefill_mode==PrefillMode::wide ? "intra64+pointer+native" : "native")
+          << " kv_slots=" << q.kv_slots << " kv_transfer=" << (q.kv_async ? "async" : "sync")
+          << " residency=" << (q.dynamic_budget ? "dynamic" : "fixed") << " reserve_mib=" << q.reserve_mib
+          << " model_device=" << q.model_device << " state_device=" << q.state_device
+          << " expert_device=" << q.expert_device << " kv_device=" << q.kv_device << " kv_host=" << q.kv_host
+          << " attention=" << (q.tensor ? "experimental_tensor+reference" : q.prefill_mode==PrefillMode::wide ? "intra64+pointer+native" : "native")
           << " expert_residency=" << (q.residency==ExpertResidency::replicated ? "replicated" : "exclusive")
           << " expert_transfer=" << (q.transfer==ExpertTransfer::late ? "late" :
                                      q.transfer==ExpertTransfer::eager ? "eager" : "demand")

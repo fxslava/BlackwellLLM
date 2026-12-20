@@ -3,6 +3,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -59,6 +60,8 @@ void print_usage(const char* exe) {
         "\nLocal Qwen4 chat (requires a draft-enabled build)\n"
         "  --lazy    wait for first input before reserving GPU and loading weights\n"
         "  --reasoning-effort off|low|high|xhigh\n"
+        "  --attention reference|tensor   tensor is experimental, changes arithmetic\n"
+        "  --kv-slots N --kv-transfer sync|async --residency fixed|dynamic --reserve-mib N\n"
         "  --execution first|gpu|dynamic  --schedule first|gpu|dynamic (override)\n"
         "  --teams N  --threads N  --slots N  --protection 0|1|2  --chunk N\n"
         "  --batched-prefill   experimental GPU, paged BF16 arithmetic, --chunk 2..8\n"
@@ -159,6 +162,11 @@ bool parse_args(int argc, char** argv, Options& opt) {
                 opt.lazy = true;
             }
             else if (name == "--reasoning-effort") q.reasoning_effort = value();
+            else if (name == "--kv-slots") q.kv_slots = count();
+            else if (name == "--reserve-mib") q.reserve_mib = count();
+            else if (name == "--kv-transfer") q.kv_async = choice<bool>(name,value(),{{"sync",false},{"async",true}});
+            else if (name == "--residency") q.dynamic_budget = choice<bool>(name,value(),{{"fixed",false},{"dynamic",true}});
+            else if (name == "--attention") q.tensor = choice<bool>(name,value(),{{"reference",false},{"tensor",true}});
             else if (name == "--temperature") chat.request.temperature = number<float>(value(),name,true);
             else if (name == "--top-p") chat.request.top_p = number<float>(value(), name);
             else if (name == "--top-k") chat.top_k = count();
@@ -613,8 +621,17 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
     ResponseWriter writer;
     std::vector<uint32_t> ids;
     size_t visible = 0;
+    using Clock = std::chrono::steady_clock;
+    const bool timed = session.effective().q4 && session.effective().q4->diagnostics;
+    auto previous = Clock::now();
+    std::vector<double> intervals;
     RequestScope request;
     const blackwell::TokenStream stream = [&](uint32_t token, std::string_view bytes) {
+        if (timed) {
+            auto now=Clock::now();
+            if (visible) intervals.push_back(std::chrono::duration<double,std::milli>(now-previous).count());
+            previous=now;
+        }
         writer.write(bytes);
         if (trace) ids.push_back(token);
         if (++visible == cancel_after) request.stop->request_stop();
@@ -633,6 +650,16 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
         std::cout << '\n';
     }
     if (result.physical_width || (session.effective().q4 && session.effective().q4->diagnostics)) {
+        std::sort(intervals.begin(),intervals.end());
+        auto quantile=[&](size_t pct) {
+            return intervals.empty() ? 0. : intervals[(intervals.size()*pct+99)/100-1];
+        };
+        std::printf("[residency] itl_p50=%.3f itl_p95=%.3f kv_requests=%zu kv_hits=%zu kv_faults=%zu kv_ns=%zu "
+            "kv_h2d=%zu kv_d2h=%zu kv_payload=%zu predicted=%zu useful=%zu tiled=%zu "
+            "kv_device=%zu expert_device=%zu changes=%zu failures=%zu expert_wait_ns=%zu\n",
+            quantile(50),quantile(95),result.kv_requests,result.kv_hits,result.kv_faults,result.kv_ns,
+            result.kv_h2d,result.kv_d2h,result.kv_payload,result.predicted,result.useful,result.tiled,
+            result.kv_device,result.expert_device,result.changes,result.failures,result.expert_wait_ns);
         std::printf("[prefill] physical_width=%zu ttft_ms=%.3f first_decode_ms=%.3f "
                     "prefill_hits=%zu prefill_misses=%zu prefill_saved=%zu prefill_upload=%zu "
                     "prefill_download=%zu stream_bytes=%zu stream_useful_bytes=%zu stream_wait_ns=%zu "

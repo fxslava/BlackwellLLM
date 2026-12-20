@@ -3,6 +3,8 @@
 #include "q4_generation.h"
 #include "q4_weights.h"
 #include "q4_tuning.h"
+#include "q4_budget.h"
+#include <cstdio>
 #include <chrono>
 #include <windows.h>
 
@@ -40,6 +42,30 @@ class Q4Backend final : public Backend {
     std::unique_ptr<ExclusiveExperts> experts_;
     std::unique_ptr<Generation> generation_;
     bool closed_ = false;
+    std::optional<ResidencyBudget> budget_;
+    moe::CacheStats epoch_experts_{};
+    kv::Traffic epoch_kv_{};
+
+    void balance(size_t position, size_t upcoming) {
+        auto& b=*budget_;
+        if (position && position<b.last+64) return;
+        auto k=session_.kv_stats();
+        auto e=experts_->stats();
+        try {
+            b.adjust(position,upcoming,{k.faults-epoch_kv_.faults,k.fault_ns-epoch_kv_.fault_ns,
+                e.misses-epoch_experts_.misses,e.demand_wait_ns-epoch_experts_.demand_wait_ns},
+                [&](size_t n){experts_->resize_replicas(n);},[&](size_t n){session_.resize_kv(n);});
+        } catch (const cuda_error& error) {
+            if (error.code()!=cudaErrorMemoryAllocation) throw;
+            cudaGetLastError();
+            std::fprintf(stderr,"[pressure] Growth failed, retaining smaller working set at %zu\n",position);
+        }
+        epoch_experts_=e;
+        epoch_kv_=k;
+        if (b.used()>b.limit || b.experts*b.stride!=experts_->device_bytes() ||
+            session_.kv_budget().device!=config_.q4->kv_device+(b.pages-b.min_pages)*b.page)
+            throw std::logic_error("Q4 residency accounting mismatch");
+    }
 public:
     explicit Q4Backend(const EffectiveConfig& config)
         : config_(config),
@@ -51,8 +77,8 @@ public:
                    cache_mode(config.q4->kv),
                    config.q4->batched_prefill ? config.q4->prefill_width : config.q4->chunk,
                    config.q4->batched_prefill,
-                   config.q4->prefill_mode == PrefillMode::wide ? QsaPath::pointer : QsaPath::normal,
-                   true,config.q4->chunk) {
+                   config.q4->tensor ? QsaPath::tensor : config.q4->prefill_mode == PrefillMode::wide ? QsaPath::pointer : QsaPath::normal,
+                   true,config.q4->chunk,config.q4->kv_slots,config.q4->kv_async) {
         const auto& p = *config.q4;
         reader_.configure(weights_.parts,ple_mode(p.ple),p.ple_bytes);
         MEMORYSTATUSEX host{};
@@ -64,6 +90,10 @@ public:
         Cache::Preload source{TextWeights::records,256,Nvfp4Record::raw,TextWeights::bank,
             [this](size_t i,std::span<uint8_t> dst) { weights_.preload(i,dst); }};
         Cache::MigrationConfig migration{p.protection,p.slots*Nvfp4Record::stride};
+        migration.elastic = p.dynamic_budget;
+        budget_.emplace(p.vram_budget,p.vram_bytes,p.ram_bytes,p.ram_budget,p.pinned_bytes,p.pinned_budget,
+                        Nvfp4Record::stride,p.slots,p.kv_slots,10*((config.max_context_length+15)/16));
+        if (p.dynamic_budget) session_.on_boundary=[this](size_t pos,size_t rows){ balance(pos,rows); };
         migration.replicate = p.residency == ExpertResidency::replicated;
         migration.stream_layers = p.transfer == ExpertTransfer::eager || p.transfer == ExpertTransfer::late;
         migration.eager = p.transfer == ExpertTransfer::eager;
@@ -80,12 +110,16 @@ public:
             throw std::runtime_error("Qwen4 allocation differs from planned staging or expert residency");
         size_t free = 0, total = 0;
         CUDA_CHECK_THROW(cudaMemGetInfo(&free,&total));
-        if (free < 1536*MiB)
+        if (free < p.reserve_mib*MiB)
             throw std::runtime_error("Qwen4 VRAM reserve exhausted. Reduce expert slots or close other GPU workloads");
     }
 
     size_t position() const noexcept override { return generation_->position(); }
-    void reset() override { generation_->reset(); closed_ = false; }
+    void reset() override {
+        generation_->reset();
+        if (config_.q4->dynamic_budget) balance(0,0);
+        closed_=false;
+    }
 
     GenerationResult generate(std::string_view user,const TokenStream& stream,std::stop_token stop) override {
         const bool resume = user.empty();
@@ -107,6 +141,7 @@ public:
         const auto& plan = *config_.q4;
         Generation::Timing timing{plan.diagnostics};
         const auto before = plan.diagnostics ? experts_->stats() : moe::CacheStats{};
+        const auto initial_kv = session_.kv_stats();
         const auto start = Clock::now();
         try {
             check();
@@ -131,6 +166,22 @@ public:
         if (plan.diagnostics) {
             const auto& mid = timing.prefilled;
             const auto after = experts_->stats();
+            const auto k=session_.kv_stats();
+            turn.kv_requests=k.requests-initial_kv.requests;
+            turn.kv_hits=k.hits-initial_kv.hits;
+            turn.kv_faults=k.faults-initial_kv.faults;
+            turn.kv_ns=k.fault_ns-initial_kv.fault_ns;
+            turn.kv_h2d=k.h2d-initial_kv.h2d;
+            turn.kv_d2h=k.d2h-initial_kv.d2h;
+            turn.kv_payload=k.payload_h2d-initial_kv.payload_h2d;
+            turn.predicted=k.prefetches-initial_kv.prefetches;
+            turn.useful=k.useful-initial_kv.useful;
+            turn.tiled=k.tiled_queries-initial_kv.tiled_queries;
+            turn.kv_device=session_.kv_budget().device;
+            turn.expert_device=experts_->device_bytes();
+            turn.changes=budget_->changes;
+            turn.failures=budget_->failures;
+            turn.expert_wait_ns=after.demand_wait_ns-before.demand_wait_ns;
             turn.physical_width = (std::min)({ids.size(),plan.chunk,plan.prefill_width});
             turn.ttft_ms = Ms(timing.selected-start).count();
             turn.first_decode_ms = timing.first_decode_ms;

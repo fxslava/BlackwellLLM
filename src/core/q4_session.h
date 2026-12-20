@@ -94,6 +94,7 @@ public:
         state_.reset();
         sequence_ = next_sequence();
     }
+    std::function<void(size_t,size_t)> on_boundary;
     void resize_kv(size_t slots) {
         if (running_ || !healthy_ || !state_.cache()) throw std::logic_error("Unavailable Q4 session");
         state_.cache()->resize(slots);
@@ -143,6 +144,7 @@ public:
         if (phase != kv::Phase::prefill && !(phase == kv::Phase::decode && ids.size() == 1))
             throw std::invalid_argument("Q4 decode requires one token");
         if (running_ || experts.tile_active_) throw std::logic_error("Active Q4 session");
+        if (on_boundary) on_boundary(position(),ids.size());
         struct Guard {
             bool& active;
             bool& tile_active;
