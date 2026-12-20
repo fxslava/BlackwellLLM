@@ -538,14 +538,49 @@ void launch_sigmoid_rmsnorm_per_head(const float* d_x, const float* d_z, const f
 }
 
 #ifdef BLACKWELL_Q4_DRAFTS
-// Keep the exact original generated recurrence. A register-resident
-// reformulation changed both state and output bytes on SM120.
+// One warp owns 32 independent value columns across all rows. Keep
+// the ordered FP32 contractions and SM120 release FMA boundaries of
+// selective_scan_update_kernel, including the rounded correction term.
+// Reusing the rounded decay product from the first pass changes state.
+__global__ void ordered_columns(const float* __restrict__ q, const float* __restrict__ k,
+                                const float* __restrict__ v, const float* __restrict__ dt,
+                                const float* __restrict__ bias, const float* __restrict__ log_a,
+                                const float* __restrict__ beta, float* __restrict__ state,
+                                float* __restrict__ out, int rows) {
+    const int h = blockIdx.x;
+    const int d = blockIdx.y * 32 + threadIdx.x;
+    state += h * 128 * 128 + d;
+    float column[128];
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) column[i] = state[i * 128];
+    for (int row = 0; row < rows; ++row) {
+        const int head = row * 32 + h;
+        const int base = head * 128;
+        const float a = __expf(softplus_stable(dt[head] + bias[h]) * (-__expf(log_a[h])));
+        float dot = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 128; ++i)
+            dot = __fmaf_rn(__fmul_rn(a, column[i]), k[base + i], dot);
+        const float corr = beta[head] * (v[base + d] - dot);
+        float acc = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 128; ++i) {
+            column[i] = __fmaf_rn(a, column[i], __fmul_rn(corr, k[base + i]));
+            acc = __fmaf_rn(q[base + i], column[i], acc);
+        }
+        out[base + d] = acc;
+    }
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) state[i * 128] = column[i];
+}
+
 void launch_q4_columns(const float* q, const float* k, const float* v,
                        const float* dt, const float* bias, const float* log_a,
                        const float* beta, float* state, float* out, int rows) {
-    for (int i=0; i<rows; ++i)
-        launch_selective_scan_update(q+i*4096,k+i*4096,v+i*4096,nullptr,
-            dt+i*32,bias,log_a,beta+i*32,state,out+i*4096,32,128,128,false);
+    if (rows > 1)
+        ordered_columns<<<dim3(32, 4), 32>>>(q, k, v, dt, bias, log_a, beta, state, out, rows);
+    else if (rows == 1)
+        launch_selective_scan_update(q, k, v, nullptr, dt, bias, log_a, beta, state, out, 32, 128, 128, false);
 }
 
 void launch_q4_gdn_inputs(const float* raw, float* history, const float* conv,
