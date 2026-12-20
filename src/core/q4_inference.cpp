@@ -52,10 +52,23 @@ class Q4Backend final : public Backend {
         if (position && position<b.last+64) return;
         auto k=session_.kv_stats();
         auto e=experts_->stats();
+        auto growth=[&](size_t bytes){
+            if (!bytes) return;
+            size_t free=0,total=0;
+            CUDA_CHECK_THROW(cudaMemGetInfo(&free,&total));
+            if (free<bytes+config_.q4->reserve_mib*MiB)
+                throw cuda_error(cudaErrorMemoryAllocation,"Q4 growth would consume the safety reserve");
+        };
         try {
             b.adjust(position,upcoming,{k.faults-epoch_kv_.faults,k.fault_ns-epoch_kv_.fault_ns,
                 e.misses-epoch_experts_.misses,e.demand_wait_ns-epoch_experts_.demand_wait_ns},
-                [&](size_t n){experts_->resize_replicas(n);},[&](size_t n){session_.resize_kv(n);});
+                [&](size_t n){
+                    if (n>b.experts) growth((n-b.experts)*b.stride);
+                    experts_->resize_replicas(n);
+                },[&](size_t n){
+                    if (n>b.pages) growth((n-b.pages)*b.page);
+                    session_.resize_kv(n);
+                });
         } catch (const cuda_error& error) {
             if (error.code()!=cudaErrorMemoryAllocation) throw;
             cudaGetLastError();
@@ -111,9 +124,12 @@ public:
             throw std::runtime_error("Qwen4 allocation differs from planned staging or expert residency");
         size_t free = 0, total = 0;
         CUDA_CHECK_THROW(cudaMemGetInfo(&free,&total));
+        PROCESS_MEMORY_COUNTERS_EX pm{};
+        if (!K32GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm),sizeof(pm)))
+            throw std::runtime_error("Cannot verify Qwen4 process commit");
+        if (pm.PrivateUsage>p.commit_budget)
+            throw std::runtime_error("Qwen4 Windows commit exceeded. Lower --ctx or raise --ram-mib");
         if (p.diagnostics) {
-            PROCESS_MEMORY_COUNTERS_EX pm{};
-            if (K32GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm),sizeof(pm)))
                 std::printf("[memory] gpu_total=%zu gpu_free=%zu process_rss=%zu process_commit=%zu\n",
                             total,free,pm.WorkingSetSize,pm.PrivateUsage);
         }

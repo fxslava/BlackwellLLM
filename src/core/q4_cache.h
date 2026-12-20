@@ -10,7 +10,7 @@
 
 namespace blackwell::qwen4 {
 
-// Internal opt-in only. A RAM mode keeps sealed originals in pinned memory.
+// Wide RAM sessions keep sealed originals in pageable backing. Legacy RAM uses pinned originals.
 // The compressed copy, if requested, is always a separate device allocation.
 enum class KvMode { legacy, gpu, ram, gpu_int8, ram_int8 };
 

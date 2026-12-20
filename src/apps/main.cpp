@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
+#include <cstdlib>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -618,12 +620,27 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
     using Clock = std::chrono::steady_clock;
     const bool timed = session.effective().q4 && session.effective().q4->diagnostics;
     auto previous = Clock::now();
+    const auto started = previous;
+    std::ofstream progress;
+    if (timed && trace) {
+        if (const char* path=std::getenv("BW_Q4_PROGRESS"); path && *path) {
+            progress.open(path,std::ios::app);
+            if (!progress) throw std::runtime_error("Cannot append BW_Q4_PROGRESS");
+            progress << "visible,token,elapsed_ms,interval_ms\n";
+        }
+    }
     std::vector<double> intervals;
     RequestScope request;
     const blackwell::TokenStream stream = [&](uint32_t token, std::string_view bytes) {
         if (timed) {
             auto now=Clock::now();
             if (visible) intervals.push_back(std::chrono::duration<double,std::milli>(now-previous).count());
+            if (progress.is_open()) {
+                progress << visible+1 << ',' << token << ','
+                         << std::chrono::duration<double,std::milli>(now-started).count() << ','
+                         << (visible ? intervals.back() : 0.) << '\n';
+                if ((visible+1)%64==0) progress.flush();
+            }
             previous=now;
         }
         writer.write(bytes);

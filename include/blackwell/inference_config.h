@@ -84,6 +84,7 @@ struct Q4Plan {
     bool kv_async = false, dynamic_budget = false, tensor = false;
     size_t kv_slots = 0, reserve_mib = 1536;
     std::string reasoning_effort = "off";
+    size_t commit_estimate = 0, commit_budget = 0;
     size_t kv_device = 0, kv_host = 0, expert_device = 0, state_device = 0, model_device = 0;
     std::string fallback;
 };

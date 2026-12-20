@@ -258,6 +258,10 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     const size_t available=(std::min)(host.ullAvailPhys,host.ullAvailPageFile);
     plan.ram_budget=(std::min)({available-(std::min)(available,8192*MiB),
                                 o.ram_bytes.value_or(SIZE_MAX),65536*MiB});
+    // WDDM charges a second reservation against system commit. Keep
+    // managed RAM and virtual commit separate even on a large pagefile.
+    const size_t commit=host.ullAvailPageFile;
+    plan.commit_budget=(std::min)(commit-(std::min)(commit,2048*MiB),o.ram_bytes.value_or(SIZE_MAX));
     // Reject invalid fixed constraints without initializing CUDA.
     const auto requested=p.slots.value_or(moe::ExpertCache::kMaxMigrationSlots);
     const bool adaptive=o.autotune && !p.slots;
@@ -283,6 +287,11 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     CUDA_CHECK_THROW(cudaMemGetInfo(&free,&total));
     plan.vram_budget=(std::min)(free-(std::min)(free,plan.reserve_mib*MiB),plan.vram_budget);
     if (plan.vram_bytes>plan.vram_budget) admit();
+    plan.commit_estimate=plan.ram_bytes+
+        (plan.dynamic_budget ? plan.vram_budget : plan.vram_bytes)-plan.device_allowance;
+    require(plan.commit_estimate<=plan.commit_budget,
+            "Qwen4 needs " + std::to_string(plan.commit_estimate) +
+            " bytes of Windows commit including GPU mappings. Reduce --ctx or increase --ram-mib and available commit");
     return plan;
 }
 #endif
@@ -450,6 +459,7 @@ std::string describe(const EffectiveConfig& c) {
           << " protection=" << q.protection << " chunk=" << q.chunk << " kv=" << kv
           << " ple=" << (q.ple==PleStorage::ram ? "ram" : q.ple==PleStorage::ssd ? "ssd" : "hybrid")
           << " ple_bytes=" << q.ple_bytes << " ram_bytes=" << q.ram_bytes << "/" << q.ram_budget
+          << " commit_bytes=" << q.commit_estimate << "/" << q.commit_budget
           << " vram_bytes=" << q.vram_bytes << "/" << q.vram_budget
           << " pinned_bytes=" << q.pinned_bytes << "/" << q.pinned_budget;
     } else if (c.dense) {
