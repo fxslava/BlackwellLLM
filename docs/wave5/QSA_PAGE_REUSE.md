@@ -44,3 +44,29 @@ python -B scripts/q4_wave5_reuse.py out/trace.csv --slots 128 512 2048 --out out
 ~~~
 
 For new traces use one uninterrupted session per file. CSV columns are layer, start (zero-based query position), pages (space-separated distinct logical page IDs), chunk (transaction start) and phase (prefill or decode). Keep rows in execution order. Tests cover identity, causality failures, conservation of hits and misses and exhaustive short-trace comparison against an independent optimum.
+
+## Wave 5 two-turn prose trace
+
+[Golden 2504ed8](../../../G/evidence/wave5/reuse-prose.json) cross-checks all 42,880 trace rows against the actual console transcript. Each ordinal layer 0–9 corresponds to model layer 3, 7, …, 39. The repeated train report used 4,249 prompt positions, then 12 reply tokens, a 15-position follow-up and 12 further reply tokens. The session ran with 8192 logical positions, wide 1024, reference BF16, dynamic residency, 128 initial KV slots and asynchronous transfers. This was one instrumented observation. Trace writing and selection readback are included.
+
+| Turn | Sealed page requests / hits / faults | Predicted / useful | Recorded fault service | KV H2D / D2H bytes | Payload H2D bytes |
+|---|---|---|---:|---|---:|
+| Initial | 97,681 / 95,021 / 2,660 | 3,712 / 3,712 | 25.0634 ms | 210,766,816 / 436,735,388 | 208,797,696 |
+| Follow-up | 31,004 / 30,994 / 10 | 0 / 0 | 0.4076 ms | 885,120 / 2,870,492 | 327,680 |
+
+The measured counts include predicted hits. Fault service aggregates the host-side demand path, excluding prefetch waits at the read fence. It cannot establish hidden transfer time. No overflow fallback fired. The first turn transferred exactly (2660 + 3712) × 32768 payload bytes. Eight pool changes grew KV device allocation from 29,710,868 to 113,596,948 bytes and reduced expert allocation from 1,626,174,176 to 1,528,851,456 bytes. No growth failed.
+
+Each full prefill transaction has multiple attention slices of at most 64 queries. Reconstructing sealed-page unions per slice reproduces both observed request counts. Perfect deduplication across an entire transaction would reduce first-turn requests to 34,961. Most savings would remove lookups on hits. The second turn already fits one slice per layer transaction.
+
+| First prefill suffix | Mean adjacent page Jaccard | Mean occupancy | Touches / distinct layer-pages |
+|---:|---:|---:|---:|
+|128|.9163|.9267|315,534 / 2,660|
+|256|.9213|.9155|623,422 / 2,660|
+|512|.9300|.8932|1,216,530 / 2,660|
+|1024|.9447|.8455|2,302,949 / 2,660|
+
+Mean adjacent page Jaccard across the ten layers was .8980 then .8911 on the two decode runs. Full-page requests before caching consumed 1.866× and 1.852× the selected row bytes. Active page traffic depends on the evolving pool size. In the separate transaction-level offline replay with 2048 retained slots, only 9 of 56,907 decode requests hit LRU, against 41,804 for LFU, 18,983 for hybrid and 49,152 for the oracle. The replay uses fixed retention and idealized bypass. The real system grew to 2688 slots. This large sensitivity to capacity warrants a matched hardware comparison before changing eviction policy.
+
+~~~powershell
+python -B scripts/q4_wave5_reuse.py D:/Projects/w5/prose.csv --slots 128 1024 2048 2688 --log D:/Projects/w5/prose.log --out out/prose.json
+~~~
