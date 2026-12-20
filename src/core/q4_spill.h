@@ -186,6 +186,7 @@ class SpillStore {
         }
         auto* src = static_cast<unsigned char*>(upload_.base())+cursor_;
         cursor_ += bytes;
+        QSA_RANGE("QSA.kv_pack");
         std::memcpy(src,original(key),bytes);
         t_.payload_h2d += bytes;
         t_.h2d += bytes;
@@ -206,6 +207,7 @@ class SpillStore {
         // any replicas it leased, and joins a possible prediction transfer.
         read_.record(nullptr);
         read_.sync();
+        QSA_RANGE("QSA.kv_lookup");
         cursor_ = 0;
         const auto* ids = static_cast<const int*>(ids_.base());
         auto* views = static_cast<kv::PageView*>(table_.base());
@@ -388,6 +390,7 @@ public:
     // Called before the projections, on the decoder's single owner thread.
     // Only earlier observed selections can predict a future working set.
     void prefetch(int layer) {
+        QSA_RANGE("QSA.kv_predict");
         if (!active_ || sealed_ || layer<0 || layer>=layers || pending_>=0)
             throw std::logic_error("QSA RAM prefetch ordering");
         if (!async_ || last_[layer].empty() || last_[layer].size()>size_t(slots_)) return;
@@ -426,6 +429,7 @@ public:
             pending_ = -1;
         }
         select(layer,op);
+        QSA_RANGE("QSA.kv_service");
         const auto faults = t_.faults;
         const auto start = Clock::now();
         auto* views = static_cast<kv::PageView*>(table_.base());
@@ -498,6 +502,7 @@ public:
         launch(op,scratch_.get());
     }
     void seal() {
+        QSA_RANGE("QSA.kv_persist");
         if (!active_ || sealed_ || pending_>=0 || !std::all_of(next_.begin(),next_.end(),
                 [&](int n){return n==end_;})) throw std::logic_error("Incomplete QSA RAM tile");
         // Preserve the tail in the ring. Even the largest unaligned tile
@@ -515,6 +520,7 @@ public:
         sealed_ = true;
     }
     void commit(const int* status) {
+        QSA_RANGE("QSA.kv_publish");
         if (!sealed_) throw std::logic_error("Unsealed QSA RAM tile");
         CUDA_CHECK_THROW(cudaEventQuery(consumed_.value));
         if (*status) throw std::runtime_error("Invalid QSA RAM consumer");

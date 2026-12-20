@@ -417,8 +417,11 @@ struct ExpertCache::Impl {
                 auto* src = static_cast<uint8_t*>(pinned.base()) + half*kBatch*stride;
                 const auto copied_event = stream.copied[half].value;
                 CUDA_CHECK_THROW(cudaEventSynchronize(copied_event));
-                for (size_t j = 0; j < n; ++j)
-                    std::memcpy(src+j*stride,host[layer*count+i+j]->data.get(),stride);
+                {
+                    QSA_RANGE("QSA.bank_pack");
+                    for (size_t j = 0; j < n; ++j)
+                        std::memcpy(src+j*stride,host[layer*count+i+j]->data.get(),stride);
+                }
                 CUDA_CHECK_THROW(cudaMemcpyAsync(bank(layer)+i*stride,src,n*stride,
                                                cudaMemcpyHostToDevice,transfer));
                 CUDA_CHECK_THROW(cudaEventRecord(copied_event,transfer));
