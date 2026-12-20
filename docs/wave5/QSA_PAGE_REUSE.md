@@ -70,3 +70,23 @@ Mean adjacent page Jaccard across the ten layers was .8980 then .8911 on the two
 ~~~powershell
 python -B scripts/q4_wave5_reuse.py D:/Projects/w5/prose.csv --slots 128 1024 2048 2688 --log D:/Projects/w5/prose.log --out out/prose.json
 ~~~
+
+## Wave 5 code and forced overflow
+
+[Golden 1faf47d](../../../G/evidence/wave5/reuse-code.json) covers all ten layers on repeated integer-addition code. This session used a 512-row prefill width, an 8300 MiB VRAM budget and eight initial slots with dynamic asynchronous RAM backing. The two prompts consumed 2010 and 16 positions, with two 12-token replies. At position 2050 the last two rows are a raw indexer tail. No completed group has yet been excluded. Use the longer prose trace and historical code masks for sparse locality.
+
+| Turn | Sealed requests / hits / faults | Predicted / useful | Recorded fault service | KV H2D / D2H bytes | Payload H2D bytes |
+|---|---|---|---:|---|---:|
+| Initial | 30,420 / 26,920 / 3,500 | 440 / 440 | 1000.6175 ms | 5,414,509,440 / 207,172,624 | 5,413,928,960 |
+| Follow-up | 16,520 / 16,500 / 20 | 0 / 0 | 0.5667 ms | 921,920 / 2,952,532 | 655,360 |
+
+With only eight slots, the second prefill transaction needed all 32 sealed pages of its preceding 512 tokens in every layer. The bounded overflow path gathered the 512 prior rows for each of 512 queries across ten layers. That explains 5,120 tiled queries and 5,368,709,120 bytes, plus 1,380 ordinary 32 KiB transfers. Actual payload was 41.93× a hypothetical single page load per recorded fault and prediction. A separate working set of at least 32 slots would have covered that slice's demand. The measured controller grew to 1,288 slots and 944 experts by the end of the first turn. This evidence supports reserving enough slots for the preceding chunk before prefill growth, subject to the shared budget. Previous-query overlap alone cannot overcome insufficient capacity.
+
+Mean adjacent page Jaccard was .99928 and .99930 for the two replies. Mean prefill occupancy on 128, 256, 512 and 1024 suffix queries was .9692, .9375, .8740 and .7470. Position growth explains the drop. The physical-slice reconstruction matched every request count and the independent transcript audit checked positions, stop conditions and budgets.
+
+~~~powershell
+python -B scripts/q4_wave5_reuse.py evidence/wave5/code.csv.gz --log D:/Projects/w5/bench/code.log --slots 8 128 1024 2048 --out out/code-recheck.json
+python -B scripts/q4_wave5_reuse.py evidence/wave5/prose.csv.gz --log D:/Projects/w5/prose.log --slots 128 1024 2048 2688 --out out/prose-recheck.json
+~~~
+
+Both traces are archived as gzip. Source hashes cover decompressed bytes. The paired log option also accepts gzip.
