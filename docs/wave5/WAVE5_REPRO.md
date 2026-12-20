@@ -11,7 +11,7 @@ Set-Location D:/Projects/w5/main/E
 .\scripts\wave5\long.cmd
 ~~~
 
-Both scripts resolve their executable relative to the script directory. The interactive launcher uses out/interactive/blackwell_llm.exe. Long uses out/final/blackwell_llm.exe. Use the same script with appended options for a smaller context or different reply allowance. Start a console with Start-Process -FilePath $env:ComSpec -ArgumentList '/c D:\Projects\w5\main\E\scripts\wave5\interactive.cmd' -WindowStyle Normal. The console owns keyboard input. Support requires pwsh.exe on PATH for the launch scripts. The executables themselves are native.
+Both scripts resolve their executable relative to the script directory. Interactive and Long use out/final/blackwell_llm.exe. The optional baseline.cmd preserves out/interactive/blackwell_llm.exe at 4,096 positions. Use the same script with appended options for a smaller context or different reply allowance. Start a console with Start-Process -FilePath $env:ComSpec -ArgumentList '/c D:\Projects\w5\main\E\scripts\wave5\interactive.cmd' -WindowStyle Normal. The console owns keyboard input. Support requires pwsh.exe on PATH for the launch scripts. The executables themselves are native.
 
 ## Clean build
 

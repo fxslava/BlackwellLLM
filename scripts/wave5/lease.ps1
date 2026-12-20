@@ -1,8 +1,8 @@
 # Keep console input attached directly to the chat executable.
 $ErrorActionPreference = 'Stop'
 $profileName = $args[0]
-if ($profileName -notin 'interactive','long') { throw 'Unknown Qwen4 profile' }
-$folder = if ($profileName -eq 'interactive') { 'interactive' } else { 'final' }
+if ($profileName -notin 'interactive','long','baseline') { throw 'Unknown Qwen4 profile' }
+$folder = if ($profileName -eq 'baseline') { 'interactive' } else { 'final' }
 $exe = Join-Path $PSScriptRoot "../../out/$folder/blackwell_llm.exe"
 $flags = $args[1..($args.Length-1)]
 if ($flags -contains '--lazy') { throw 'Profiles load weights before prompting.' }

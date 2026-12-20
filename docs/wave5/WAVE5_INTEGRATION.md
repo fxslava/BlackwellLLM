@@ -4,7 +4,7 @@ The local Windows pair lives in D:/Projects/w5/main/E and D:/Projects/w5/main/G 
 
 ## Running chat
 
-Use [interactive.cmd](../../scripts/wave5/interactive.cmd) for the preserved GPU baseline or [long.cmd](../../scripts/wave5/long.cmd) for dynamic RAM-backed QSA. Both wait for exclusive GPU ownership and load the weights before reading input. Model loading includes creation of a full 18.12 GB expert bank. Use a single visible console. Running both at once leaves the second waiting until the first exits.
+Use [interactive.cmd](../../scripts/wave5/interactive.cmd) for the integrated resident GPU path or [long.cmd](../../scripts/wave5/long.cmd) for dynamic RAM-backed QSA. The original Stage A executable remains available at [baseline.cmd](../../scripts/wave5/baseline.cmd) with its tested 4,096-position settings. The launchers wait for exclusive GPU ownership and load the weights before reading input. Model loading includes creation of a full 18.12 GB expert bank. Use a single visible console. Running both at once leaves the second waiting until the first exits.
 
 | Profile | Total positions | Per-reply ceiling | Wide tile | KV | Backend |
 |---|---:|---:|---:|---|---|
@@ -15,7 +15,7 @@ The checkpoint declares 1,048,576 text positions and default RoPE. Total capacit
 
 Enter a single line of UTF-8 text. The template supports --reasoning-effort off, low, high or xhigh. The default is off. Ctrl+C cancels the current turn. /cancel-after 1 tests this after the next visible token. Cancellation discards provisional output and replays previously committed history, which can take substantial time in a deep conversation. /continue resumes a length-limited reply with retained logits and RNG. It refuses to override EOS. /reset clears history and cache ownership. Type exit to release the GPU.
 
-Use --ctx and --max-new-tokens for runtime limits. Set --vram-mib, --ram-mib, --pinned-mib and --reserve-mib for resource limits in the integrated build. If the machine cannot admit the largest profile, append --ctx 65536 --max-new-tokens 65535 to the long launcher. Valued flags use last occurrence. The preserved interactive binary predates the new allocator flags. To use the integrated binary with resident KV, run out/final/blackwell_llm.exe with --execution gpu --prefill-mode wide --kv gpu --ctx 4096 --max-new-tokens 1024 --prefill-stats under the shared GPU lease.
+Use --ctx and --max-new-tokens for runtime limits. Set --vram-mib, --ram-mib, --pinned-mib and --reserve-mib for resource limits in the integrated build. If the machine cannot admit the largest profile, append --ctx 65536 --max-new-tokens 65535 to the long launcher. Valued flags use last occurrence. Both normal profiles use out/final/blackwell_llm.exe. The preserved baseline predates the new allocator flags. Keep it at the tested settings.
 
 ## Implementation and evidence
 
