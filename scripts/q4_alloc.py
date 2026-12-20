@@ -11,6 +11,8 @@ def host(path):
     chunks = defaultdict(Counter)
     layers = defaultdict(Counter)
     sites = defaultdict(Counter)
+    visits = defaultdict(Counter)
+    visit_sites = defaultdict(Counter)
     with path.open(encoding="utf-8") as file:
         if next(file).strip() != "lost=0":
             raise ValueError("Heap table overflow")
@@ -31,8 +33,15 @@ def host(path):
                 chunks[f"{name}/{chunk}"].update(row)
             if layer:
                 layers[f"{name}/{layer-1}"].update(row)
-            sites[f"{name}/{r['file']}:{r['line']}"].update(row)
-    return dict(phases=phases, chunks=chunks, layers=layers, sites=sites)
+            site = f"{r['file']}:{r['line']}"
+            sites[f"{name}/{site}"].update(row)
+            if name in ("prefill", "decode"):
+                bucket = str(layer-1) if layer else "outside"
+                visit = f"{name}/{chunk}/{bucket}"
+                visits[visit].update(row)
+                visit_sites[f"{visit}/{site}/{r['rva']}"].update(row)
+    return dict(phases=phases, chunks=chunks, layers=layers, sites=sites,
+                visits=visits, visit_sites=visit_sites)
 
 def cuda(path):
     with sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True) as db:
