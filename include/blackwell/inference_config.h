@@ -10,6 +10,10 @@ enum class ArithmeticMode { bf16, ordered };
 enum class KvStorage { gpu, ram, gpu_int8, ram_int8, legacy };
 enum class PleStorage { hybrid, ram, ssd };
 
+enum class PrefillMode { automatic, serial, small, wide };
+enum class ExpertResidency { automatic, exclusive, replicated };
+enum class ExpertTransfer { automatic, demand, eager, late };
+
 struct Q4Overrides {
     std::optional<Execution> schedule;
     std::optional<size_t> teams, threads, slots, chunk;
@@ -18,6 +22,11 @@ struct Q4Overrides {
     std::optional<KvStorage> kv;
     std::optional<ArithmeticMode> arithmetic;
     bool batched_prefill = false;
+    std::optional<PrefillMode> prefill_mode;
+    std::optional<size_t> prefill_width;
+    std::optional<ExpertResidency> residency;
+    std::optional<ExpertTransfer> transfer;
+    bool diagnostics = false;
 };
 
 struct ChatOptions {
@@ -62,6 +71,12 @@ struct Q4Plan {
     bool batched_prefill = false;
     size_t device_workspace = 0, host_workspace = 0;
     size_t host_allowance = 0, device_allowance = 0;
+    PrefillMode prefill_mode = PrefillMode::serial;
+    size_t prefill_width = 1;
+    ExpertResidency residency = ExpertResidency::exclusive;
+    ExpertTransfer transfer = ExpertTransfer::demand;
+    bool diagnostics = false;
+    std::string fallback;
 };
 
 struct EffectiveConfig {
