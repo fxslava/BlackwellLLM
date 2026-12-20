@@ -12,7 +12,7 @@ Select GPU wide prefill, original RAM-backed KV and ordered arithmetic with the 
 --prefill-stats --trace-tokens
 ~~~
 
-The example reserves 64 MiB in clean KV pages. Choose a context of at least 3,277 positions for this slot count. Use --residency dynamic for the existing elastic policy with replicated demand experts. The driver reports the admitted and effective pools separately. Context limit includes the chat template, reply, EOS and history.
+The example reserves 64 MiB in clean KV pages. Choose a context of at least 3,265 positions for this slot count. Use --residency dynamic for the existing elastic policy with replicated demand experts. The driver reports the admitted and effective pools separately. Context limit includes the chat template, reply, EOS and history.
 
 ## Reader leases and transfer order
 
@@ -37,6 +37,12 @@ Normal restoration packs 32 KiB originals into the existing bounded pinned lane 
 The 4,200,448-byte rank workspace can hold 128 complete pages without another allocation. If a slice exceeds the clean pool and at least eight queries require at most 128 missing pages in total, a single transient upload covers those missing pages. The descriptor table references resident hits, live append rows and transient pages together. The normal slice scratch supports ordered pointer dispatch on this path. All other oversized slices retain the one-row ordered gather. Decode keeps the rank fallback. Both overflow paths count in tiled_queries, including explicit tensor plans, and neither promotes transient contents into the cache. Dirty page persistence now splits contiguous D2H runs only at ring wrap and layer boundaries.
 
 kv_ns measures owner time including any blocking lane drains. In async mode it ends at the queued wait for normal and shared restores. It excludes later device waits. Single-row rank uploads still synchronize. Do not compare this counter as exposed latency or infer overlap from predicted hits. The existing dynamic controller consumes this service proxy, so measure dynamic plans independently.
+
+## Host backing
+
+Admission still charges the full unquantized context. The store reserves a vector of host allocation handles. Before publishing an active transaction it allocates enough pageable blocks to cover every newly sealed page. A block covers 128 page numbers in all ten layers, or 40 MiB, clipped at capacity. Allocation failure leaves the prior transaction inactive, its bytes intact and any successful allocations retained for retry. A partial tail needs no host original. The high-water mark persists across cancellation and reset. Reset clears generations so no old bytes are reachable. Destruction frees the blocks after both streams drain.
+
+SpillStore::committed_bytes() counts backing payload on allocated blocks. The CLI kv_host field remains the full host plan, including metadata. Neither figure measures process RSS or Windows private commit. Continue sampling both on long runs. In particular, lazy allocation does not guarantee future physical RAM or commit availability.
 
 ## Exact selection and tracing
 
