@@ -4,6 +4,7 @@
 
 | Question | Maintained reference |
 |---|---|
+| What limits single-session decode? | [Wave 9 measurements, replay and implementation priorities](wave9.md) |
 | Which plan can I run? | [CLI](../wave4/cli.md), [API](../wave4/api.md), [build and verification](verification.md) |
 | What executes on each stream? | [Decoder and grouping](../wave4/execution.md), [expert banks](../wave4/residency.md), [KV transactions](../workspace/WAVE6_EXECUTION.md) |
 | What must match exactly? | [Attention dispatch](../workspace/TENSOR_CORE_ATTENTION.md), [frozen numerical gate](../workspace/NUMERICAL_ACCEPTANCE.md) |
