@@ -157,7 +157,11 @@ class SpillStore {
         else ++t_.faults;
     }
     void select(int layer, const PagedAttention& op) {
-        if (layer<0 || layer>=layers || op.start+op.tokens != next_[layer])
+        if (!active_ || sealed_ || layer<0 || layer>=layers || op.capacity!=l_.capacity ||
+            op.start<position_ || op.tokens<1 || op.tokens>slice ||
+            op.start!=next_[layer]-op.tokens || op.page_rows!=page_rows ||
+            !op.pages.data || op.pages.count!=size_t((next_[layer]+page_rows-1)/page_rows) ||
+            !op.ids.data || op.ids.count!=size_t(op.tokens)*ranks)
             throw std::logic_error("QSA RAM coverage");
         const size_t n = size_t(op.tokens)*ranks*sizeof(int);
         CUDA_CHECK_THROW(cudaMemcpyAsync(ids_.base(),op.ids.data,n,cudaMemcpyDeviceToHost,nullptr));
@@ -321,6 +325,8 @@ public:
     // Called before the projections, on the decoder's single owner thread.
     // Only earlier observed selections can predict a future working set.
     void prefetch(int layer) {
+        if (!active_ || sealed_ || layer<0 || layer>=layers || pending_>=0)
+            throw std::logic_error("QSA RAM prefetch ordering");
         if (!async_ || last_[layer].empty() || last_[layer].size()>size_t(slots_)) return;
         bool started = false;
         for (int p:last_[layer]) {
@@ -342,14 +348,16 @@ public:
             restore(key,true);
         }
         if (started) ready_.record(transfer_);
-        pending_ = started;
+        pending_ = started ? layer : -1;
     }
 
     template<class Launch>
     void attend(int layer, PagedAttention op, kv::PageView* table, Launch launch) {
-        if (pending_) {
+        if (table!=op.pages.data || (pending_>=0 && pending_!=layer))
+            throw std::logic_error("QSA RAM mismatched prediction or table");
+        if (pending_>=0) {
             ready_.wait(nullptr);
-            pending_ = false;
+            pending_ = -1;
         }
         select(layer,op);
         const auto faults = t_.faults;
@@ -396,7 +404,7 @@ public:
         launch(op,scratch_.get());
     }
     void seal() {
-        if (!active_ || sealed_ || !std::all_of(next_.begin(),next_.end(),
+        if (!active_ || sealed_ || pending_>=0 || !std::all_of(next_.begin(),next_.end(),
                 [&](int n){return n==end_;})) throw std::logic_error("Incomplete QSA RAM tile");
         // Preserve the tail in the ring. Even the largest unaligned tile
         // touches at most 65 distinct pages. Cancel never changes visible rows.
@@ -433,7 +441,8 @@ public:
             if (transfer_ && cudaStreamSynchronize(transfer_)!=cudaSuccess) healthy_=false;
             clear_replicas();
             for (auto& v:last_) v.clear();
-            pending_=active_=sealed_=false;
+            pending_=-1;
+            active_=sealed_=false;
             cursor_=0;
         }
         return healthy_;
@@ -447,7 +456,7 @@ public:
         cursor_=0;
     }
 private:
-    bool pending_ = false;
+    int pending_ = -1;
 };
 } // namespace blackwell::qwen4
 #endif

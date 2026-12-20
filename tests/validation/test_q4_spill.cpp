@@ -91,8 +91,11 @@ TEST_F(Q4Spill, DirtyAppendRepeatedCleanEvictionAndRollback) {
             }
             EXPECT_GT(store.stats().evictions,prior.evictions);
             EXPECT_EQ(store.stats().d2h-written.d2h,60*2051*sizeof(int));
+            EXPECT_THROW(store.prefetch(0),std::logic_error);
             store.begin(start,1);
+            EXPECT_THROW(store.prefetch(10),std::logic_error);
             store.prefetch(0);
+            if (async) EXPECT_THROW(store.prefetch(1),std::logic_error);
             EXPECT_TRUE(store.cancel());
             store.begin(start,1);
             EXPECT_TRUE(store.cancel());
@@ -180,7 +183,7 @@ TEST_F(Q4Spill, HighPositionBitsPreserveResiduesAndGather) {
             if (row==2) continue;
             const int j=(i*107)%total;
             const int token=(row==1 && j>700) ? 0 : j;
-            const int id=token+(high ? (token%16+token/16*16)/144*65536 : 0);
+            const int id=token+(high ? token/144*65536 : 0);
             selection[row*total+i]=id;
             pages[id/16]={data.d_ptr+(token/16)*16384,16,kv::Format::bf16};
         }
