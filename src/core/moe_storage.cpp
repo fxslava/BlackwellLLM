@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #include <chrono>
 #include <future>
 #include <cstring>
@@ -278,6 +279,23 @@ struct Migration {
         }
         return best;
     }
+
+    using Reserved = std::bitset<ExpertCache::kMaxMigrationSlots>;
+    size_t select_victim(const Reserved& reserved) const {
+        size_t best = keys.size();
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (reserved[i]) continue;
+            if (keys[i] == empty_key) return i;
+            if (best == keys.size() || policy.prefer_victim(keys[i],keys[best])) best = i;
+        }
+        if (best == keys.size()) throw std::logic_error("MoE: no unleased demand slot");
+        return best;
+    }
+
+    size_t lookup(size_t key) const {
+        return size_t(std::find(keys.begin(),keys.end(),key) - keys.begin());
+    }
+    void assign_slot(size_t slot, size_t key) { keys[slot] = key; }
 };
 
 } // namespace
@@ -550,7 +568,9 @@ struct ExpertCache::Impl {
             CUDA_CHECK_THROW(cudaMemcpyAsync(dst,src,stride,cudaMemcpyHostToDevice,transfer));
         counters.upload_bytes += stride;
         CUDA_CHECK_THROW(cudaEventRecord(move.ready.value,transfer));
-        CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,move.ready.value,0));
+        // An early queue installs this edge only when the corresponding
+        // rank reaches the compute stream, after all misses have been issued.
+        if (compute) CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,move.ready.value,0));
         if (m.config.inject) m.config.inject(FaultPoint::Uploaded,rank);
     }
 
@@ -848,7 +868,8 @@ void ExpertCache::prepare_layer(size_t layer, std::stop_token stop) {
 void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                           const std::function<void(size_t, const uint8_t*)>& consume,
                           std::stop_token stop, std::span<const uint8_t> row_masks,
-                          std::span<const RowUse> usage) {
+                          std::span<const RowUse> usage,
+                          const std::function<void()>& after_submit) {
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active || !c.migration->generation)
         throw std::logic_error("MoE: begin a token before migration");
@@ -870,6 +891,10 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         for (auto mask : row_masks)
             if (!mask || (mask >> m.rows)) throw std::invalid_argument("MoE: invalid row mask");
     }
+    const bool early = m.config.early_demand && m.rows == 1 && usage.empty() && row_masks.empty()
+                       && (!c.pipeline || c.pipeline->requested == empty_key);
+    if ((after_submit && !early) || (early && (!m.config.replicate || ids.size() > m.keys.size())))
+        throw std::invalid_argument("MoE: early demand needs a replicated slot per rank");
     size_t saved = 0;
     std::array<MigrationQueue::Handle,kBatch> handles{};
     // Validate the entire route before scheduling anything. A duplicate
@@ -908,9 +933,44 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             c.ensure_layer(layer,stop);
             CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,pipeline->last_use[layer%2].value,0));
         }
+        if (early) {
+            // Reserve every hit before the first eviction, including later
+            // ranks. Each miss has a distinct destination and can therefore
+            // wait for its previous generation without waiting on this one.
+            Migration::Reserved reserved;
+            for (size_t r = 0; r < ids.size(); ++r) {
+                check_cancel();
+                if (m.queue.next() != handles[r]) throw std::logic_error("MoE: unordered demand");
+                auto& move = m.moves[r];
+                QSA_RANGE("QSA.route_lookup");
+                move.slot = m.lookup(move.key);
+                if (move.slot == m.keys.size()) continue;
+                reserved.set(move.slot);
+                hit_mask |= uint64_t{1} << r;
+                move.victim = move.key;
+            }
+            for (size_t r = 0; r < ids.size(); ++r) {
+                if (hit_mask & (uint64_t{1} << r)) continue;
+                check_cancel();
+                auto& move = m.moves[r];
+                {
+                    QSA_RANGE("QSA.victim");
+                    move.slot = m.select_victim(reserved);
+                    reserved.set(move.slot);
+                    move.victim = m.keys[move.slot];
+                    if (move.victim != empty_key && m.policy.protected_now(move.victim)) ++soft;
+                    m.assign_slot(move.slot,move.key);
+                }
+                QSA_RANGE("QSA.submit");
+                c.enqueue_move(r,move,c.slots[move.slot],nullptr);
+                terminal = move.ready.value;
+            }
+            check_cancel();
+            if (after_submit) after_submit();
+        }
         for (size_t r = 0; r < ids.size(); ++r) {
             check_cancel();
-            if (m.queue.next() != handles[r]) throw std::logic_error("MoE: unordered demand");
+            if (!early && m.queue.next() != handles[r]) throw std::logic_error("MoE: unordered demand");
             auto& move = m.moves[r];
             if (pipeline) {
                 consume(r,c.bank(layer)+ids[r]*c.stride);
@@ -919,23 +979,33 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 else if (!row_masks.empty()) saved += std::popcount(unsigned(row_masks[r])) - 1;
                 continue;
             }
-            move.slot = m.select(move.key);
-            move.victim = m.keys[move.slot];
+            if (!early) {
+                QSA_RANGE("QSA.route_lookup");
+                move.slot = m.select(move.key);
+                move.victim = m.keys[move.slot];
+            }
             auto& slot = c.slots[move.slot];
-            if (move.victim == move.key) {
-                hit_mask |= uint64_t{1} << r;
-                // Chain readers across caller streams for the next retirement.
-                CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,slot.last_use.value,0));
-            } else {
+            if (!early && move.victim != move.key) {
                 if (move.victim != empty_key && m.policy.protected_now(move.victim)) ++soft;
+                QSA_RANGE("QSA.submit");
                 c.enqueue_move(r,move,slot,compute);
                 terminal = move.ready.value;
             }
             check_cancel();
-            consume(r,c.address(slot));
-            CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,compute));
+            {
+                QSA_RANGE("QSA.consume");
+                if (move.victim == move.key) {
+                    hit_mask |= uint64_t{1} << r;
+                    // Chain readers across caller streams for the next retirement.
+                    CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,slot.last_use.value,0));
+                } else if (early) {
+                    CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,move.ready.value,0));
+                }
+                consume(r,c.address(slot));
+                CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,compute));
+            }
             if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
-            m.keys[move.slot] = move.key;
+            if (!early) m.assign_slot(move.slot,move.key);
             if (!usage.empty()) {
                 auto u = usage[r];
                 m.policy.touch(move.key, unsigned(m.rows-1-u.last), u.count);
@@ -1010,6 +1080,10 @@ void ExpertCache::touch_host(size_t layer, int expert) {
     if (!c.migration || !c.migration->generation || on_device(layer,expert))
         throw std::logic_error("MoE: expected RAM demand in an active token");
     c.migration->policy.touch(c.index(layer,expert));
+}
+
+bool ExpertCache::early_demand() const noexcept {
+    return impl_->migration && impl_->migration->config.early_demand;
 }
 
 size_t ExpertCache::free_slots() const {

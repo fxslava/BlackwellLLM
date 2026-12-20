@@ -175,7 +175,8 @@ public:
     void migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                  const std::function<void(size_t, const uint8_t*)>& consume,
                  std::stop_token stop = {}, std::span<const uint8_t> row_masks = {},
-                 std::span<const RowUse> usage = {});
+                 std::span<const RowUse> usage = {},
+                 const std::function<void()>& after_submit = {});
     static constexpr size_t aligned_stride(size_t bytes) {
         if (!bytes || bytes > kBudgetBytes / 2)
             throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");
@@ -187,6 +188,7 @@ public:
     [[nodiscard]] HostLease lease_host(size_t layer, int expert);
     size_t host_completions(size_t layer, int expert) const;
     void touch_host(size_t layer, int expert);
+    bool early_demand() const noexcept;
     size_t free_slots() const;
     static constexpr size_t slab_slots = 16;
     void resize_replicas(size_t slots);

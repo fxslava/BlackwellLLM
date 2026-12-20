@@ -328,6 +328,77 @@ TEST(Q4CpuOffload, BoundedRequestsPromotionAndBackpressure) {
     EXPECT_THROW(queue.complete(pending),std::logic_error);
 }
 
+TEST_F(Q4CudaMigration, EarlyDemandReservesHitsAndRestoresAfterInterruptedUploads) {
+    using Point = ExpertCache::FaultPoint;
+    ExpertCache::Preload source{16,16,64,16*64,
+        [](size_t key,std::span<uint8_t> dst) {
+            std::fill(dst.begin(),dst.end(),static_cast<uint8_t>(key));
+        }};
+    const std::array<int,8> seed{0,1,2,3,4,5,6,7}, mix{8,9,10,11,0,1,2,3};
+    size_t submitted = 0, consumed = 0;
+    bool fail = false;
+    ExpertCache::MigrationConfig cfg{};
+    cfg.replicate = cfg.early_demand = true;
+    cfg.inject = [&](Point point,size_t) {
+        if (point == Point::Uploaded) {
+            EXPECT_EQ(consumed,0u);
+            ++submitted;
+            if (fail && submitted==2) throw std::runtime_error("interrupted upload");
+        }
+        if (point == Point::Consumed) ++consumed;
+    };
+    ExpertCache cache(source,8,cfg);
+    const auto noop = [](size_t,const uint8_t*) {};
+    cache.begin_token(1);
+    cache.migrate(0,seed,stream,noop);
+    EXPECT_EQ(submitted,8u);
+    EXPECT_EQ(consumed,8u);
+
+    CudaVector<uint8_t> captured(8*64);
+    auto run = [&](size_t misses) {
+        submitted = consumed = 0;
+        cache.begin_token(1);
+        bool prepared = false;
+        cache.migrate(0,mix,stream,[&](size_t rank,const uint8_t* src) {
+            EXPECT_TRUE(prepared);
+            EXPECT_EQ(rank,consumed);
+            EXPECT_EQ(cudaMemcpyAsync(captured.d_ptr+rank*64,src,64,
+                                      cudaMemcpyDeviceToDevice,stream),cudaSuccess);
+        },{},{},{},[&] {
+            EXPECT_EQ(submitted,misses);
+            EXPECT_EQ(consumed,0u);
+            prepared = true;
+        });
+        EXPECT_EQ(consumed,8u);
+        ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+        std::vector<uint8_t> data;
+        captured.download(data);
+        for (size_t i = 0; i < data.size(); ++i) ASSERT_EQ(data[i],mix[i/64]);
+    };
+    run(4); // 0..3 would be the first eviction candidates under LRU.
+    EXPECT_EQ(cache.stats().last_hit_mask,0xf0u);
+    run(0);
+    submitted = consumed = 0;
+    cache.begin_token(1);
+    fail = true;
+    EXPECT_THROW(cache.migrate(0,seed,stream,noop),std::runtime_error);
+    EXPECT_EQ(consumed,0u);
+    EXPECT_EQ(cache.free_slots(),8u);
+    fail = false;
+    run(8);
+
+    cache.begin_token(1);
+    std::stop_source stop;
+    submitted = consumed = 0;
+    EXPECT_THROW(cache.migrate(0,seed,stream,noop,stop.get_token(),{},{},
+        [&] { stop.request_stop(); }),blackwell::OperationCancelled);
+    EXPECT_EQ(consumed,0u);
+    EXPECT_EQ(cache.free_slots(),8u);
+    run(8);
+    EXPECT_EQ(cache.stats().download_bytes,0u);
+    EXPECT_EQ(cache.stats().writebacks,0u);
+}
+
 TEST_F(Q4CudaMigration, ReplicaRollbackAndOneSlotReuse) {
     ExpertCache::MigrationConfig cfg{1};
     cfg.replicate = true;

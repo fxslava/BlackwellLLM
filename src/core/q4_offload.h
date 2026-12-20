@@ -106,6 +106,7 @@ public:
         return batch_flags*sizeof(int) + (hybrid ? HybridTransport::staging_bytes : 0);
     }
     HybridStats worker_stats() const { return hybrid_ ? hybrid_->stats() : HybridStats{}; }
+    bool early_demand() const { return cache_.early_demand(); }
     size_t free_slots() const { return cache_.free_slots(); }
     cudaStream_t stream() const { return batch_ ? batch_->compute : nullptr; }
     void begin_token(uint64_t sequence, size_t rows = 1) {
@@ -144,13 +145,23 @@ public:
     // out the first lease. The callback enqueues only on stream().
     template<class Consume>
     void dispatch(size_t layer, std::span<const int> ids, std::span<const float> scores,
-                  Consume&& consume, std::stop_token stop = {}) {
+                  Consume&& consume, std::stop_token stop = {},
+                  const std::function<void()>& deferred = {}) {
         validate(ids,scores);
+        if (deferred && !early_demand()) throw std::logic_error("Q4: unexpected deferred setup");
         if (batch_) {
-            fence_inputs();
-            cache_.migrate(layer,ids,stream(),[&](size_t i,const uint8_t* record) {
+            // Callbacks are invoked inline. Reference wrappers keep large
+            // captures out of std::function's heap allocation path.
+            auto issue = [&](size_t i,const uint8_t* record) {
                 consume(ids[i],scores[i],record);
-            },stop);
+            };
+            if (deferred) {
+                auto setup = [&] { deferred(); fence_inputs(); };
+                cache_.migrate(layer,ids,stream(),std::ref(issue),stop,{},{},std::ref(setup));
+            } else {
+                fence_inputs();
+                cache_.migrate(layer,ids,stream(),std::ref(issue),stop);
+            }
             return;
         }
         for (size_t i = 0; i < ids.size(); ++i) {

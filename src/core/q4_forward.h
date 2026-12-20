@@ -397,7 +397,10 @@ struct Step {
             std::array<float,8> scores;
         } route{};
         static_assert(std::is_trivially_copyable_v<Route> && sizeof(Route) == 16*sizeof(float));
-        if (rows == 1) check(cudaMemcpy(&route, ids, sizeof(route), cudaMemcpyDeviceToHost));
+        if (rows == 1) {
+            QSA_RANGE("QSA.route_d2h");
+            check(cudaMemcpy(&route, ids, sizeof(route), cudaMemcpyDeviceToHost));
+        }
         auto* gate = tmp.take(rows*I);
         auto* up = tmp.take(rows*I);
         auto* mid = tmp.take(rows*I);
@@ -426,12 +429,18 @@ struct Step {
             emit("shared",shared,rows*H);
             return;
         }
-        if (native) {
-            portable::round_scores(scores);
-            check(cudaGetLastError());
-        }
-        emit("scores", scores, 8);
-        if (!hybrid) project_shared();
+        // The CPU validates the downloaded scores before any rank issues.
+        // Device rounding and shared projections do not feed cache selection.
+        const bool early = !hybrid && experts.early_demand();
+        const auto prepare_scores = [&] {
+            if (native) {
+                portable::round_scores(scores);
+                check(cudaGetLastError());
+            }
+            emit("scores", scores, 8);
+            if (!hybrid) project_shared();
+        };
+        if (!early) prepare_scores();
 
         // Visit experts in ascending ID order. Keep the original route rank
         // for scatter_add so its score stays paired with the right expert.
@@ -473,13 +482,19 @@ struct Step {
                 add(down + offsets[j]*H, j, nullptr);
             }
         } else {
-            prepare();
             size_t j = 0;
-            experts.dispatch(layer, ordered, weights, [&](int id, float, const uint8_t* record) {
+            const auto issue = [&](int id, float, const uint8_t* record) {
                 expert(record, x, down, tmp, compute, experts.factors(layer,id),
                        flags ? flags+ExclusiveExperts::flags_per_expert*j : nullptr);
                 add(down, j++, compute);
-            },stop);
+            };
+            if (early) {
+                const auto setup = [&] { prepare_scores(); prepare(); };
+                experts.dispatch(layer,ordered,weights,issue,stop,std::cref(setup));
+            } else {
+                prepare();
+                experts.dispatch(layer,ordered,weights,issue,stop);
+            }
             if (flags) experts.check_batch(flags);
         }
         check(cudaMemsetAsync(result, 0, H*sizeof(float)));
