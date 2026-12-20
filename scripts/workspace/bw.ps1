@@ -66,6 +66,9 @@ function Get-BwGpu {
 function Get-BwTreePath($ticket,$name) { Join-Path $Root "Slots/$($ticket.Id)/$name" }
 function Get-BwStatePath($key) { Join-Path $locks "$key.json" }
 function Save-BwState($ticket) {
+    if ($ticket.Contains('BuildDirectory') -and $ticket.BuildDirectory) {
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Root $ticket.BuildDirectory))
+    }
     $ticket.Heartbeat = Get-BwUtc
     Write-BwFile (Get-BwStatePath $ticket.Id) $ticket
 }
@@ -136,18 +139,25 @@ function Get-BwTree($ticket,$name,[switch]$Clean,[switch]$Removing) {
         throw "$path has unsaved files or local artifacts ($first). Review and commit changes or preserve files outside this worktree."
     }
     if ($Removing) {
+        $flags = Invoke-BwGit $path @('ls-files','-v')
+        if ($flags -cmatch '(?m)^([a-z]|S) ') {
+            throw "Check assume-unchanged or skip-worktree files before releasing $path."
+        }
         if ((Get-Location).Path.StartsWith("$path\",[StringComparison]::OrdinalIgnoreCase) -or
             (Get-Location).Path -eq $path) { throw "Leave $path before release." }
         $prefix = "$path\"
+        $buildPrefix = (Join-Path $Root "Builds/$($ticket.Id)") + '\'
         if ($IsWindows) {
             $processes = Get-CimInstance Win32_Process -Property ProcessId,ExecutablePath
             foreach ($proc in $processes) {
-                if ($proc.ExecutablePath -and $proc.ExecutablePath.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+                if ($proc.ExecutablePath -and (
+                    $proc.ExecutablePath.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or
+                    $proc.ExecutablePath.StartsWith($buildPrefix,[StringComparison]::OrdinalIgnoreCase))) {
                     throw "Process $($proc.ProcessId) is using $path."
                 }
             }
         }
-        foreach ($marker in 'MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-apply','rebase-merge','BISECT_LOG','sequencer') {
+        foreach ($marker in 'locked','MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-apply','rebase-merge','BISECT_LOG','sequencer') {
             $pending = Invoke-BwGit $path @('rev-parse','--path-format=absolute','--git-path',$marker)
             if (Test-Path -LiteralPath $pending) { throw "Unfinished $marker in $path" }
         }
@@ -313,7 +323,13 @@ function Complete-BwRelease($ticket) {
     if (Get-ChildItem -LiteralPath $folder -Force | Where-Object Name -NotIn $names) {
         throw "Move unregistered artifacts outside $folder first."
     }
-    if ($DryRun) { return }
+    if ($DryRun) {
+        $ticket.Preview = [ordered]@{
+            Remove = @($names | ForEach-Object { Get-BwTreePath $ticket $_ })
+            Retain = @($ticket.Engine.Branch,$ticket.Golden.Branch,$ticket.Checkpoint.Manifest,$ticket.Evidence)
+        }
+        return
+    }
     $ticket.State = 'FINALIZING'
     $ticket.Operation = 'Release'
     Save-BwState $ticket
@@ -390,8 +406,10 @@ function Invoke-BwManager {
             throw "$key is $($prior.State). Inspect before recovery."
         }
         Assert-BwFolder (Join-Path $Root "Slots/$key")
-        if ($Action -eq 'acquire' -and $Base -eq 'develop' -and (Test-Path -LiteralPath (Join-Path $Root 'Tools/pair.json'))) {
-            Assert-BwPair (Read-BwFile (Join-Path $Root 'Tools/pair.json'))
+        if ($Action -eq 'acquire' -and $Base -eq 'develop') {
+            $pairPath = Join-Path $Root 'Tools/pair.json'
+            if (!(Test-Path -LiteralPath $pairPath)) { throw 'Install the verified Tools/pair.json before acquiring from develop.' }
+            Assert-BwPair (Read-BwFile $pairPath)
         }
         $ticket = New-BwTicket $key
         if ($DryRun) { Write-BwJson $ticket; return }
