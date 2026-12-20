@@ -260,7 +260,7 @@ TEST_F(InferenceChat, RejectsInconsistentWidePlansBeforeDeviceAdmission) {
     bad.q4.prefill_mode=PrefillMode::serial;
     bad.q4.prefill_width=2;
     reject(bad);
-    bad.q4.prefill_mode=PrefillMode::small;
+    bad.q4.prefill_mode=PrefillMode::small_batch;
     bad.q4.prefill_width=9;
     reject(bad);
     bad=options;
@@ -283,7 +283,7 @@ TEST_F(InferenceChat, RejectsInconsistentWidePlansBeforeDeviceAdmission) {
         bad.q4.slots=513;
         bad.q4.chunk=8;
         reject(bad);
-        bad.q4.prefill_mode=PrefillMode::small;
+        bad.q4.prefill_mode=PrefillMode::small_batch;
         reject(bad);
     }
 }
@@ -314,12 +314,12 @@ TEST_F(Q4WideChat, AutomaticFallbackAndExplicitWidthUseSyntheticMetadata) {
     options.q4.kv.reset();
     options.vram_bytes=wide.vram_bytes-1;
     const auto limited=resolve_chat(options);
-    const auto& small=limited.q4.value();
-    EXPECT_EQ(small.prefill_mode,PrefillMode::small);
-    EXPECT_EQ(small.prefill_width,8u);
-    EXPECT_EQ(small.slots,16u);
-    EXPECT_FALSE(small.fallback.empty());
-    EXPECT_NE(describe(limited).find(small.fallback),std::string::npos);
+    const auto& narrow=limited.q4.value();
+    EXPECT_EQ(narrow.prefill_mode,PrefillMode::small_batch);
+    EXPECT_EQ(narrow.prefill_width,8u);
+    EXPECT_EQ(narrow.slots,16u);
+    EXPECT_FALSE(narrow.fallback.empty());
+    EXPECT_NE(describe(limited).find(narrow.fallback),std::string::npos);
     options.q4.prefill_width=wide.prefill_width;
     EXPECT_THROW(resolve_chat(options),std::runtime_error);
     options.vram_bytes.reset();

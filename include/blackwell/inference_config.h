@@ -10,7 +10,7 @@ enum class ArithmeticMode { bf16, ordered };
 enum class KvStorage { gpu, ram, gpu_int8, ram_int8, legacy };
 enum class PleStorage { hybrid, ram, ssd };
 
-enum class PrefillMode { automatic, serial, small, wide };
+enum class PrefillMode { automatic, serial, small_batch, wide };
 enum class ExpertResidency { automatic, exclusive, replicated };
 enum class ExpertTransfer { automatic, demand, eager, late };
 

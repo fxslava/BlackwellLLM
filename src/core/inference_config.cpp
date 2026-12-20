@@ -139,7 +139,7 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p) {
     const bool capable=gpu && plan.kv==KvStorage::gpu && plan.arithmetic==ArithmeticMode::bf16;
     require(!p.batched_prefill || (!p.prefill_mode && !p.prefill_width),
             "--batched-prefill conflicts with prefill mode or width");
-    auto mode=p.prefill_mode.value_or(p.batched_prefill ? PrefillMode::small :
+    auto mode=p.prefill_mode.value_or(p.batched_prefill ? PrefillMode::small_batch :
         p.prefill_width ? PrefillMode::automatic : PrefillMode::serial);
     require(mode>=PrefillMode::automatic && mode<=PrefillMode::wide,"Invalid Qwen4 prefill mode");
     const auto width=p.prefill_width.value_or(256);
@@ -148,7 +148,7 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p) {
         if (!capable && !p.prefill_width) {
             mode=PrefillMode::serial;
             plan.fallback="wide_requires_gpu_bf16";
-        } else mode=width>8 ? PrefillMode::wide : width>1 ? PrefillMode::small : PrefillMode::serial;
+        } else mode=width>8 ? PrefillMode::wide : width>1 ? PrefillMode::small_batch : PrefillMode::serial;
     }
     const bool wide=mode==PrefillMode::wide;
     plan.prefill_mode=mode;
@@ -240,7 +240,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
         } catch (const std::exception&) {
             if (p.prefill_mode!=PrefillMode::automatic || p.prefill_width ||
                 plan.prefill_mode!=PrefillMode::wide || plan.transfer!=ExpertTransfer::demand) throw;
-            plan.prefill_mode=PrefillMode::small;
+            plan.prefill_mode=PrefillMode::small_batch;
             plan.prefill_width=8;
             plan.fallback="wide_budget";
             plan_chat_resources(plan,context,requested,adaptive);
@@ -394,7 +394,7 @@ std::string describe(const EffectiveConfig& c) {
           << " teams=" << q.teams << " threads=" << q.threads << " slots=" << q.slots
           << " batched_prefill=" << q.batched_prefill
           << " prefill_mode=" << (q.prefill_mode==PrefillMode::wide ? "wide" :
-                                    q.prefill_mode==PrefillMode::small ? "small" : "serial")
+                                    q.prefill_mode==PrefillMode::small_batch ? "small" : "serial")
           << " prefill_width=" << q.prefill_width
           << " attention=" << (q.prefill_mode==PrefillMode::wide ? "intra64+pointer+native" : "native")
           << " expert_residency=" << (q.residency==ExpertResidency::replicated ? "replicated" : "exclusive")

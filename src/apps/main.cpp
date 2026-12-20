@@ -163,7 +163,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
             }
             else if (name == "--prefill-mode")
                 q.prefill_mode = choice<PrefillMode>(name, value(), {{"auto",PrefillMode::automatic},
-                    {"serial",PrefillMode::serial},{"small",PrefillMode::small},{"wide",PrefillMode::wide}});
+                    {"serial",PrefillMode::serial},{"small",PrefillMode::small_batch},{"wide",PrefillMode::wide}});
             else if (name == "--prefill-width") q.prefill_width = count();
             else if (name == "--expert-residency")
                 q.residency = choice<ExpertResidency>(name, value(), {{"auto",ExpertResidency::automatic},
