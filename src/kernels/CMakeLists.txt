@@ -37,10 +37,14 @@ if(BLACKWELL_QSA_RESEARCH)
     if(NOT BLACKWELL_Q4_DRAFTS)
         message(FATAL_ERROR "BLACKWELL_QSA_RESEARCH requires BLACKWELL_Q4_DRAFTS")
     endif()
-    set_source_files_properties(q4_indexer.cu q4_paged_attention.cu bf16_linear.cu PROPERTIES
+    set_source_files_properties(q4_indexer.cu q4_paged_attention.cu PROPERTIES
         COMPILE_DEFINITIONS BLACKWELL_QSA_RESEARCH)
 endif()
 if(BLACKWELL_Q4_DRAFTS)
+    # Standalone operator studies also include these CUDA files directly.
+    # Compile the integrated entry points once in this target only.
+    set_property(SOURCE q4_indexer.cu q4_paged_attention.cu APPEND PROPERTY
+        COMPILE_DEFINITIONS BLACKWELL_Q4_WIDE_KERNELS)
     target_compile_definitions(blackwell_kernels PRIVATE BLACKWELL_Q4_DRAFTS)
     target_sources(blackwell_kernels PRIVATE q4_gemm.cu q4_mix.cu q4_ple.cu q4_indexer.cu q4_portable.cu
         kv_int8.cu q4_paged_attention.cu)

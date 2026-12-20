@@ -1,7 +1,9 @@
 #pragma once
-#include "connected.h"
-#include "index.cuh"
-#include "score.cuh"
+#include "q4_wide.h"
+#include "q4_score.cuh"
+#ifdef BLACKWELL_QSA_RESEARCH
+#include "../../research/qsa_prefill/index.cuh"
+#endif
 
 namespace blackwell::qwen4 {
 cudaError_t connected_qk(float* data, const __nv_bfloat16* norm, int heads, int position, int rows) {
@@ -14,6 +16,9 @@ cudaError_t connected_qk(float* data, const __nv_bfloat16* norm, int heads, int 
 }
 
 cudaError_t connected_indexer(Indexer op, bool tiled) {
+#ifndef BLACKWELL_QSA_RESEARCH
+    if (op.capacity > 4096 || !tiled) return cudaErrorInvalidValue;
+#endif
     if (op.capacity < 4 || op.capacity > 65536 || op.start < 0 ||
         op.tokens < 1 || op.tokens > 64 || op.start > op.capacity-op.tokens)
         return cudaErrorInvalidValue;
@@ -30,7 +35,9 @@ cudaError_t connected_indexer(Indexer op, bool tiled) {
     {
         QSA_RANGE("QSA.select");
         if (op.capacity <= 4096) select_groups<<<op.tokens,256>>>(op);
+#ifdef BLACKWELL_QSA_RESEARCH
         else select_groups_long<<<op.tokens,256>>>(op);
+#endif
         return cudaGetLastError();
     }
 }

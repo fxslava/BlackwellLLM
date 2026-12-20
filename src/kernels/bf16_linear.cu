@@ -152,13 +152,11 @@ void launch_bf16_gemv_batched(const void* w, const float* x, float* y, size_t m,
         return;
     }
     if (!m || !tokens) return;
-#ifdef BLACKWELL_QSA_RESEARCH
     if (tokens>=32 && tokens<=1024 && m>=256 && m<=8192 && !(m%2) && k<=8192) {
         native_panel<<<dim3((m+15)/16,(tokens+3)/4),256,0,stream>>>(
             static_cast<const __nv_bfloat16*>(w),x,y,int(m),int(k),int(tokens));
         return;
     }
-#endif
     dim3 grid(static_cast<unsigned>((m + 7) / 8), static_cast<unsigned>(tokens));
     half_gemv_warp_kernel<__nv_bfloat16,true><<<grid,256,0,stream>>>(
         static_cast<const __nv_bfloat16*>(w), x, y, m, k);
