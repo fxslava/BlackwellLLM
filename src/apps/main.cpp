@@ -67,6 +67,7 @@ void print_usage(const char* exe) {
         "  --teams N  --threads N  --slots N  --protection 0|1|2  --chunk N\n"
         "  --batched-prefill   experimental GPU, paged BF16 arithmetic, --chunk 2..8\n"
         "  --prefill-mode auto|serial|small|wide  --prefill-width N (1..1024)\n"
+        "  --expert-storage staged|pinned  --pinned-mib N (includes all session pools)\n"
         "  --expert-residency auto|exclusive|replicated  --expert-transfer auto|demand|late|eager\n"
         "  --prefill-stats     report actual width, latency and expert bytes per turn\n"
         "  --ple hybrid|ram|ssd  --kv gpu|ram|gpu_int8|ram_int8|legacy\n"
@@ -187,6 +188,8 @@ bool parse_args(int argc, char** argv, Options& opt) {
             else if (name == "--expert-residency")
                 q.residency = choice<ExpertResidency>(name, value(), {{"auto",ExpertResidency::automatic},
                     {"exclusive",ExpertResidency::exclusive},{"replicated",ExpertResidency::replicated}});
+            else if (name == "--expert-storage")
+                q.pinned_experts = choice<bool>(name,value(),{{"staged",false},{"pinned",true}});
             else if (name == "--expert-transfer")
                 q.transfer = choice<ExpertTransfer>(name, value(), {{"auto",ExpertTransfer::automatic},
                     {"demand",ExpertTransfer::demand},{"late",ExpertTransfer::late},{"eager",ExpertTransfer::eager}});

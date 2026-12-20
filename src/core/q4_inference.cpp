@@ -104,6 +104,7 @@ public:
         Cache::Preload source{TextWeights::records,256,Nvfp4Record::raw,TextWeights::bank,
             [this](size_t i,std::span<uint8_t> dst) { weights_.preload(i,dst); }};
         Cache::MigrationConfig migration{p.protection,p.slots*Nvfp4Record::stride};
+        migration.direct_budget = p.pinned_experts ? p.expert_pin : 0;
         migration.elastic = p.dynamic_budget;
         budget_.emplace(p.vram_budget,p.vram_bytes,p.ram_bytes,p.ram_budget,p.pinned_bytes,p.pinned_budget,
                         Nvfp4Record::stride,p.slots,p.kv_slots,10*((config.max_context_length+15)/16));
@@ -112,7 +113,9 @@ public:
         migration.stream_layers = p.transfer == ExpertTransfer::eager || p.transfer == ExpertTransfer::late;
         migration.eager = p.transfer == ExpertTransfer::eager;
         HybridConfig hybrid{mode_,8,p.teams,p.threads};
+        const auto expert_start = Clock::now();
         experts_ = std::make_unique<ExclusiveExperts>(source,p.slots,migration,hybrid);
+        const auto load_ms = std::chrono::duration<double,std::milli>(Clock::now()-expert_start).count();
         weights_.release_preload();
         generation_ = std::make_unique<Generation>(session_,reader_,weights_.hash,weights_.scale,*experts_,
             [this](const std::string& key) {
@@ -130,6 +133,14 @@ public:
         if (pm.PrivateUsage>p.commit_budget)
             throw std::runtime_error("Qwen4 Windows commit exceeded. Lower --ctx or raise --ram-mib");
         if (p.diagnostics) {
+                const auto current = session_.pinned_bytes()+experts_->pinned_bytes();
+                std::printf("[pinned] requested=%zu budget=%zu committed=%zu current=%zu peak=%zu "
+                            "expert=%zu kv=%zu workspace=%zu other=%zu load_only=%zu verified=%zu "
+                            "available_before=%llu headroom=%zu peak_rss=%zu peak_commit=%zu expert_load_ms=%.3f\n",
+                            p.pinned_bytes,p.pinned_budget,current,current,(std::max)(current,TextWeights::upload_bytes),
+                            p.expert_pin,p.kv_pin,p.workspace_pin,p.other_pin,TextWeights::upload_bytes,
+                            experts_->stats().verified_records,host.ullAvailPhys,8192*MiB,pm.PeakWorkingSetSize,
+                            pm.PeakPagefileUsage,load_ms);
                 std::printf("[memory] gpu_total=%zu gpu_free=%zu process_rss=%zu process_commit=%zu\n",
                             total,free,pm.WorkingSetSize,pm.PrivateUsage);
         }
@@ -216,6 +227,8 @@ public:
             turn.stream_bytes = mid.stream_bytes-before.stream_bytes;
             turn.stream_useful_bytes = mid.stream_useful_bytes-before.stream_useful_bytes;
             turn.stream_wait_ns = mid.stream_wait_ns-before.stream_wait_ns;
+            std::printf("[delivery] direct=%zu staged=%zu\n",
+                after.direct_bytes-mid.direct_bytes,after.staged_bytes-mid.staged_bytes);
             turn.decode_hits = after.hits-mid.hits;
             turn.decode_misses = after.misses-mid.misses;
             turn.decode_upload = after.upload_bytes-mid.upload_bytes;

@@ -111,7 +111,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
-           o.residency || o.transfer || o.diagnostics || o.reasoning_effort!="off" ||
+           o.residency || o.transfer || o.pinned_experts || o.diagnostics || o.reasoning_effort!="off" ||
            o.kv_slots || o.kv_async || o.dynamic_budget || o.attention_backend || o.tensor || o.reserve_mib!=1536;
 }
 
@@ -182,6 +182,7 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p, size_t prompt_capacity)
             (gpu && plan.residency==ExpertResidency::replicated),"Replicated experts require GPU scheduling");
     require(!stream || (wide && plan.chunk>8 && plan.residency==ExpertResidency::replicated),
             "Streaming requires wide replicated prefill and chunk > 8");
+    plan.pinned_experts=p.pinned_experts;
     plan.diagnostics=p.diagnostics;
 }
 
@@ -276,7 +277,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
         try {
             plan_chat_resources(plan,context,requested,adaptive);
         } catch (const std::exception&) {
-            if (p.prefill_mode!=PrefillMode::automatic || p.prefill_width ||
+            if (p.pinned_experts || p.prefill_mode!=PrefillMode::automatic || p.prefill_width ||
                 managed || plan.tensor || context>4096 || plan.prefill_mode!=PrefillMode::wide || plan.transfer!=ExpertTransfer::demand) throw;
             plan.prefill_mode=PrefillMode::small_batch;
             plan.prefill_width=8;
@@ -326,12 +327,19 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
     plan.ple_bytes = plan.ple==PleStorage::ram ? TextWeights::ple_bytes :
                      plan.ple==PleStorage::hybrid ? 64*MiB : 0;
     const auto ple = NgramReader::resident_bytes(ple_mode(plan.ple),TextWeights::ple_bytes,plan.ple_bytes);
-    const size_t extra_pin = DecoderSession::staging_for(width) + ExclusiveExperts::auxiliary_pinned(hybrid) + pages.pinned;
+    require(!plan.pinned_experts || (!hybrid && plan.residency==ExpertResidency::replicated),
+            "Pinned expert storage requires replicated GPU experts");
+    plan.workspace_pin = DecoderSession::staging_for(width);
+    plan.other_pin = ExclusiveExperts::auxiliary_pinned(hybrid);
+    plan.kv_pin = pages.pinned;
+    const size_t extra_pin = plan.workspace_pin + plan.other_pin + plan.kv_pin;
     // The load-only pinned upload is gone before session construction.
     const auto migration_pin = 2*Cache::kBatch*Nvfp4Record::stride;
-    plan.pinned_bytes = (std::max)(TextWeights::upload_bytes,extra_pin+migration_pin);
-    require(plan.pinned_budget>=plan.pinned_bytes, "Qwen4 needs at least " +
-            std::to_string(plan.pinned_bytes) + " bytes of pinned staging");
+    plan.expert_pin = plan.pinned_experts ? TextWeights::bank : migration_pin;
+    plan.pinned_bytes = (std::max)(TextWeights::upload_bytes,extra_pin+plan.expert_pin);
+    require(plan.pinned_budget>=plan.pinned_bytes, "Qwen4 pinned admission failed. Requested " +
+            std::to_string(plan.pinned_bytes) + " bytes, budget " + std::to_string(plan.pinned_budget) +
+            ". Increase --pinned-mib or select --expert-storage staged");
 
     plan.host_workspace = NgramReader::workspace_bytes + sizeof(ExclusiveExperts::Routes)
                         + DecoderSession::lookup_bytes(plan.batched_prefill ? width : plan.chunk)
@@ -464,6 +472,7 @@ std::string describe(const EffectiveConfig& c) {
           << " expert_residency=" << (q.residency==ExpertResidency::replicated ? "replicated" : "exclusive")
           << " expert_transfer=" << (q.transfer==ExpertTransfer::late ? "late" :
                                      q.transfer==ExpertTransfer::eager ? "eager" : "demand")
+          << " expert_storage=" << (q.pinned_experts ? "pinned" : "staged")
           << " fallback=" << (q.fallback.empty() ? "none" : q.fallback)
           << " host_workspace=" << q.host_workspace << " device_workspace=" << q.device_workspace
           << " host_allowance=" << q.host_allowance << " device_allowance=" << q.device_allowance

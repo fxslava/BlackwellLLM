@@ -35,6 +35,7 @@ struct Q4Overrides {
     std::string reasoning_effort = "off";
     // The Wave 5 tensor flag is retained for existing callers.
     std::optional<AttentionBackend> attention_backend;
+    bool pinned_experts = false;
 };
 
 struct ChatOptions {
@@ -92,6 +93,8 @@ struct Q4Plan {
     size_t kv_device = 0, kv_host = 0, expert_device = 0, state_device = 0, model_device = 0;
     std::string fallback;
     AttentionBackend attention_backend = AttentionBackend::reference;
+    bool pinned_experts = false;
+    size_t expert_pin = 0, kv_pin = 0, workspace_pin = 0, other_pin = 0;
 };
 
 struct EffectiveConfig {

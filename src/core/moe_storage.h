@@ -29,6 +29,7 @@ struct CacheStats {
     size_t host_experts = 0;
     size_t device_experts = 0;
     size_t writebacks = 0;
+    size_t direct_bytes = 0, staged_bytes = 0, verified_records = 0;
     size_t batches = 0, upload_bytes = 0, download_bytes = 0;
     size_t soft_evictions = 0, cancellations = 0;
     uint64_t last_hit_mask = 0;
@@ -49,7 +50,10 @@ class HostLease {
     friend class ExpertCache;
     struct Block {
         std::atomic<size_t> readers{0};
-        std::unique_ptr<uint8_t[]> data;
+        // Aliases a final page-locked layer in direct mode. The shared
+        // owner keeps that allocation alive even for an outstanding CPU lease.
+        std::shared_ptr<uint8_t[]> data;
+        explicit Block(std::shared_ptr<uint8_t[]> payload) : data(std::move(payload)) {}
         explicit Block(size_t stride)
             : data(std::make_unique_for_overwrite<uint8_t[]>(stride)) {}
     };
@@ -155,6 +159,7 @@ public:
         bool eager = false; // opportunistic lookahead before current layer compute
         bool serial = false; // control: issue and join at the first real layer demand
         bool elastic = false;  // Demand replicas only. Tail slabs can be returned to CUDA.
+        size_t direct_budget = 0; // zero selects the original staged path
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
     uint64_t begin_token(uint64_t sequence, size_t rows = 1);

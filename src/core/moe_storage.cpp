@@ -305,6 +305,9 @@ struct ExpertCache::Impl {
     const size_t stride;
     DeviceBuffer<uint8_t> device;
     std::vector<DeviceBuffer<uint8_t>> slabs;
+    // Direct replicas have no staging arena. HostLease blocks share their
+    // layer's page-locked allocation and own its release after DMA drains.
+    const size_t direct_bytes = 0;
     PinnedHostPool pinned;
     std::vector<Slot> slots;
     // Two host buffers, up to 8 expert ranges each. Alternate halves on
@@ -331,7 +334,9 @@ struct ExpertCache::Impl {
         : count(source.experts_per_layer), host(source.records),
           completions(std::make_shared<std::atomic<size_t>[]>(source.records)), raw(source.raw_bytes),
           stride(aligned_stride(source.raw_bytes)),
-          device(config && config->elastic ? 0 : capacity * stride), pinned(2 * (config ? kBatch : 1) * stride),
+          device(config && config->elastic ? 0 : capacity * stride),
+          direct_bytes(config && config->direct_budget ? source.records * stride : 0),
+          pinned(direct_bytes ? 0 : 2 * (config ? kBatch : 1) * stride),
           slots(capacity - (config && config->stream_layers ? 2 * count : 0)) {
         if (config && config->elastic) {
             slabs.reserve((capacity+slab_slots-1)/slab_slots);
@@ -343,8 +348,38 @@ struct ExpertCache::Impl {
             pipeline = std::make_unique<LayerStream>(count);
             counters.transient_slots = 2 * count;
         }
+        std::shared_ptr<PinnedHostPool> layer;
         for (size_t n = 0; n < host.size(); ++n) {
-            host[n] = std::make_shared<HostLease::Block>(stride);
+            if (direct_bytes) {
+                if (n % count == 0) {
+#ifdef _WIN32
+                    MEMORYSTATUSEX available{};
+                    available.dwLength = sizeof(available);
+                    if (!GlobalMemoryStatusEx(&available) ||
+                        (std::min)(available.ullAvailPhys,available.ullAvailPageFile) <
+                            (host.size()-n)*stride + (8ull<<30))
+                        throw std::runtime_error("MoE: expert pinning stopped to preserve 8 GiB headroom");
+#endif
+                    layer = std::make_shared<PinnedHostPool>();
+                    // Every allocation is owned before the first potentially
+                    // failing read. No pageable fallback on registration failure.
+                    try {
+                        layer->reserve(count*stride);
+                    } catch (const std::exception& ex) {
+                        throw std::runtime_error("MoE: expert pinning failed, requested=" +
+                            std::to_string(direct_bytes) + " committed=" + std::to_string(n*stride) +
+                            ". Retry with staged expert storage. " + ex.what());
+                    }
+                }
+                auto* ptr = static_cast<uint8_t*>(layer->base()) + n%count*stride;
+                cudaPointerAttributes attrs{};
+                CUDA_CHECK_THROW(cudaPointerGetAttributes(&attrs,ptr));
+                if (attrs.type != cudaMemoryTypeHost || attrs.hostPointer != ptr ||
+                    reinterpret_cast<uintptr_t>(ptr)%16)
+                    throw std::runtime_error("MoE: unverified pinned expert source");
+                host[n] = std::make_shared<HostLease::Block>(std::shared_ptr<uint8_t[]>(layer,ptr));
+                ++counters.verified_records;
+            } else host[n] = std::make_shared<HostLease::Block>(stride);
             source.read(n, {host[n]->data.get(), source.raw_bytes});
             std::memset(host[n]->data.get() + source.raw_bytes, 0, stride - source.raw_bytes);
             ++counters.host_experts;
@@ -414,6 +449,14 @@ struct ExpertCache::Impl {
             for (size_t i = 0; i < count && !stop.stop_requested(); i += kBatch) {
                 const size_t half = (i / kBatch) % 2;
                 const size_t n = (std::min)(count-i,kBatch);
+                if (direct_bytes) {
+                    // A layer is contiguous by construction. Keep batch sizing
+                    // and cancellation points identical to the staged baseline.
+                    CUDA_CHECK_THROW(cudaMemcpyAsync(bank(layer)+i*stride,
+                        host[layer*count+i]->data.get(),n*stride,cudaMemcpyHostToDevice,transfer));
+                    uploaded += n*stride;
+                    continue;
+                }
                 auto* src = static_cast<uint8_t*>(pinned.base()) + half*kBatch*stride;
                 const auto copied_event = stream.copied[half].value;
                 CUDA_CHECK_THROW(cudaEventSynchronize(copied_event));
@@ -475,7 +518,7 @@ struct ExpertCache::Impl {
     void enqueue_move(size_t rank, Migration::Move& move, Slot& slot, cudaStream_t compute) {
         auto& m = *migration;
         auto* dst = address(slot);
-        auto* src = staging(rank,false);
+        auto* src = direct_bytes ? host[move.key]->data.get() : staging(rank,false);
         if (m.config.replicate) {
             // A prior consumer (including an earlier rank in this batch)
             // can still be reading the victim. Only the save is redundant.
@@ -489,8 +532,13 @@ struct ExpertCache::Impl {
             CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,move.downloaded.value,0));
             if (m.config.inject) m.config.inject(FaultPoint::Saved,rank);
         }
-        if (host[move.key]) {
+        if (direct_bytes) {
+            QSA_RANGE("QSA.direct");
+            CUDA_CHECK_THROW(cudaMemcpyAsync(dst,src,stride,cudaMemcpyHostToDevice,transfer));
+            counters.direct_bytes += stride;
+        } else if (host[move.key]) {
             QSA_RANGE("QSA.stage");
+            counters.staged_bytes += stride;
             std::memcpy(src,host[move.key]->data.get(),stride);
         } else {
             size_t earlier = 0;
@@ -498,7 +546,8 @@ struct ExpertCache::Impl {
             if (earlier == rank) throw std::logic_error("MoE: missing migration source");
             src = staging(earlier,true);
         }
-        CUDA_CHECK_THROW(cudaMemcpyAsync(dst,src,stride,cudaMemcpyHostToDevice,transfer));
+        if (!direct_bytes)
+            CUDA_CHECK_THROW(cudaMemcpyAsync(dst,src,stride,cudaMemcpyHostToDevice,transfer));
         counters.upload_bytes += stride;
         CUDA_CHECK_THROW(cudaEventRecord(move.ready.value,transfer));
         CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,move.ready.value,0));
@@ -729,6 +778,8 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         source.experts_per_layer > INT_MAX || source.records % source.experts_per_layer ||
         !slots || slots > (config ? kMaxMigrationSlots : kDefaultSlots) ||
         slots > source.records || slots > budget / stride || ranges > kBudgetBytes / stride ||
+        (config && config->direct_budget && (!config->replicate ||
+            source.records > config->direct_budget / stride)) ||
         (config && config->elastic && (!config->replicate || config->stream_layers)) ||
         (config && config->protection > 2) ||
         (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
@@ -984,7 +1035,7 @@ bool ExpertCache::on_device(size_t layer, int expert) const {
     return owners == 1;
 }
 
-size_t ExpertCache::pinned_bytes() const { return impl_->pinned.capacity(); }
+size_t ExpertCache::pinned_bytes() const { return impl_->pinned.capacity() + impl_->direct_bytes; }
 size_t ExpertCache::device_bytes() const {
     size_t bytes = impl_->device.size_bytes();
     for (const auto& slab : impl_->slabs) bytes += slab.size_bytes();
