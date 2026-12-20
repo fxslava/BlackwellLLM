@@ -112,6 +112,12 @@ public:
         state_.cache()->resize(slots);
     }
     size_t position() const { return state_.position(); }
+#ifdef BLACKWELL_QSA_RESEARCH
+    void copy_ple_history(std::span<float> output) const {
+        if (running_ || !healthy_) throw std::logic_error("Unavailable Q4 session");
+        state_.copy_ple_history(output);
+    }
+#endif
     int capacity() const { return state_.capacity(); }
     kv::Traffic kv_stats() const {
         return state_.cache() ? state_.cache()->stats() : kv::Traffic{};

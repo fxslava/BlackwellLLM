@@ -92,6 +92,15 @@ public:
     float* tail(int layer) { return pending_.get() + tails + full(layer) * 384; }
     float* ple() { return pending_.get() + history + phase_ * ple_size; }
     float* next_ple() { return pending_.get() + history + (1 - phase_) * ple_size; }
+#ifdef BLACKWELL_QSA_RESEARCH
+    // transaction() normalizes the committed history to the first plane.
+    void copy_ple_history(std::span<float> output) const {
+        if (!valid_ || active_ || output.size()!=ple_size)
+            throw std::logic_error("Invalid committed PLE snapshot");
+        CUDA_CHECK_THROW(cudaMemcpy(output.data(), live_.get()+history,
+                                    output.size_bytes(), cudaMemcpyDeviceToHost));
+    }
+#endif
 
     // One callback runs all layers of one token. A throw rolls back the
     // entire chunk, including earlier tokens. No partial position is exposed.
