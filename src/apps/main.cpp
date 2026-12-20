@@ -778,7 +778,11 @@ int serve_dense(const Options& options) {
 
 } // namespace
 
+#include "core/q4_alloc_probe.h"
 int main(int argc, char** argv) {
+#ifdef BLACKWELL_Q4_ALLOC_PROFILE
+    blackwell::alloc_probe::Dump allocation_dump;
+#endif
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     Options opt;
