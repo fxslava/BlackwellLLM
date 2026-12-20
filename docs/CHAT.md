@@ -14,6 +14,8 @@ INT8 p16 result. A completed chat does not establish parity, quality or
 performance approval. See the [chat handoff](handoffs/develop-chat.md)
 and the paired Golden `CLI_RESULTS.md` for runtime evidence.
 
+See the [draft prefill CLI reference](wave4/cli.md) for automatic selection, physical width and expert storage controls.
+
 ## Build and launch
 
 Use the [develop Release configuration](handoffs/develop-verification.md#reproduce-the-build)
@@ -203,7 +205,7 @@ chat autotune setting controls only Qwen4 resource sizing. Dense chat rejects ma
 | `--protection N` | 1, allowed 0–2 | Fixed expert protection depth |
 | `--ram-mib`, `--vram-mib`, `--pinned-mib` | Positive MiB limits, API units are bytes | Bounds checked before allocation, never increased to fit the request |
 | `--ple` | `hybrid` (64 MiB cache), `ram`, `ssd` | Explicit placement, no storage benchmark |
-| `--chunk N` | 64, allowed 1–64 | Fixed prompt tile size. Default execution processes rows sequentially. The explicit batched option uses 2–8 rows. |
+| `--chunk N` | Serial 1–64, new batched modes 1–1024 | Logical scheduler chunk. See [physical width, transfer and placement options](wave4/cli.md#options-and-precedence). |
 | `--batched-prefill` | Off. Requires GPU expert scheduling, paged KV and BF16 arithmetic. Defaults to chunk 8 when selected. | No implicit fallback for incompatible requests. A final single row uses the scalar path. |
 | `--arithmetic` | `bf16` or experimental `ordered` | Ordered requires `legacy` KV and selects it when omitted |
 | `--kv` | `gpu` (default BF16), `ram`, `gpu_int8`, `ram_int8`, `legacy` | Paged modes require BF16. Experimental INT8 is additive for decode. Original history remains available for prefill. |

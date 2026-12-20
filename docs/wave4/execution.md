@@ -18,7 +18,7 @@ Decode is a separate phase. It consumes one sampled token per call, even on a se
 1. With neither mode nor width requested, keep the existing serial default unless the legacy batched switch is set. Merely enabling drafts does not opt a session into wide execution.
 2. An explicit width without a mode implies automatic mode selection. One selects serial, two through eight select small batching, and nine through 1024 select wide. Incompatible explicit widths fail validation.
 3. For automatic mode without an explicit width, GPU scheduling with native BF16 and GPU originals selects a 256-row ceiling. Incompatible scheduling or representation falls back to serial with `wide_requires_gpu_bf16`.
-4. Demand transfer is the automatic choice. Automatic residency selects replicas for a wide plan and exclusive placement otherwise. If an automatic wide demand plan with unpinned width fails resource admission, the resolver tries eight-row small batching and reports `wide_budget`. The smaller plan must still fit. It retains the resolved placement. Explicit streaming cannot silently switch to demand.
+4. Demand transfer is the automatic choice. Automatic residency selects replicas for a wide plan and exclusive placement otherwise. If an automatic wide demand plan with unpinned width fails resource admission, the resolver tries eight-row small batching and reports `wide_budget`. The smaller plan must still fit. Implicit placement then resolves to exclusive. An explicit replica request remains pinned. Explicit streaming cannot silently switch to demand.
 5. The session checks the remaining context including generation reserve before each turn. The decoder takes the smaller of the remaining logical chunk and physical ceiling. Existing context changes causal bounds. The scheduler does not predict route hotness, resize an active pool or switch transfer policies between turns.
 
 The [resolver](../../src/core/inference_config.cpp) exposes a plan through `session.effective().q4`. Enable `options.q4.diagnostics` to see the largest actual tile in `GenerationResult::physical_width`. A planned width does not imply padding.
@@ -67,7 +67,7 @@ commit pages, recurrence, n-grams and cursor -> sample -> decode
 
 ## State and recovery
 
-The [decoder transaction](../../src/core/q4_state.h) keeps live and pending recurrence separate and publishes append-only KV pages at the committed cursor. On failure it cancels provisional pages, drains streams and restores visibility. [Generation](../../src/core/q4_generation.h) additionally repairs the whole turn by replaying the previously committed prefix if necessary. A continuation appends a new formatted suffix after the prior decode. Reset starts a fresh sequence. Persistent expert storage is session-owned and can survive the transition.
+The [decoder transaction](../../src/core/q4_state.h) keeps live and pending recurrence separate and publishes append-only KV pages at the committed cursor. On failure it cancels provisional pages, drains streams and restores visibility. [Generation](../../src/core/q4_generation.h) additionally repairs the whole turn by replaying the previously committed prefix if necessary. A continuation appends a new formatted suffix after the prior decode. Reset starts a fresh sequence and invalidates the slot contents while retaining storage allocations. Continuation without reset retains persistent residency.
 
 ## What the crossover evidence supports
 

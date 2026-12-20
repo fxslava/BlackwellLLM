@@ -2,6 +2,8 @@
 
 ## Interactive applications
 
+See [the Qwen4 draft session reference](wave4/api.md) for physical width, diagnostics, residency, transfer and lifecycle controls.
+
 The draft-only Qwen4 GPU path accepts explicit grouped prefill through the existing session API.
 
 ```cpp

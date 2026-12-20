@@ -4,6 +4,16 @@ The definitive guide to how this engine is put together, for humans and AI agent
 Read [CLAUDE.md](../CLAUDE.md) first for the working rules; this Atlas is the *why* and
 the *shape* behind them.
 
+## Qwen4 draft execution reference
+
+The [interactive CLI guide](wave4/cli.md) and [InferenceSession API](wave4/api.md)
+cover the existing local C++ tier. Start with the [C++20 example](wave4/session_example.cpp).
+For implementation details see [prefill execution and diagrams](wave4/execution.md),
+[expert placement and transfer timelines](wave4/residency.md),
+[memory planning](wave4/memory.md), [performance and tuning](wave4/performance.md)
+and [architecture decisions](wave4/decisions.md). Draft support defaults off.
+The experimental 384-position chat guard and public release gates still apply.
+
 ## The one-paragraph map
 
 BlackwellLLM is a from-scratch CUDA LLM inference engine for Blackwell GPUs
