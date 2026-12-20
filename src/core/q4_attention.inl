@@ -30,10 +30,31 @@ void connected_full(const float* x, float* result, Scratch tmp, int rows) const 
         QSA_RANGE("QSA.index_projection");
         project(base+"indexer.index_qk_proj",x,iqk,640,H,rows);
     }
+    auto* prepared = tmp.take(t*512);
     check(connected_indexer({position,rows,c,{iqk,t*640},
         weight(base+"indexer.q_layernorm.weight",128),weight(base+"indexer.k_layernorm.weight",128),
-        {tmp.take(t*512),t*512},{state.keys(layer),groups*128},{state.tail(layer),384},
+        {prepared,t*512},{state.keys(layer),groups*128},{state.tail(layer),384},
         {tmp.take(t*groups),t*groups},{ids,t*2051}},compact_path(state.path())));
+#ifdef BLACKWELL_QSA_RESEARCH
+    // Private fixture only. Save the last 1024 prepared queries in order,
+    // then the visible pooled keys once. No model bytes or control tokens.
+    if (layer==39 && position>=7168 && position<8192) {
+        if (const char* path=std::getenv("BW_Q4_INDEX_FIXTURE"); path && *path) {
+            std::ofstream file(path,std::ios::binary|std::ios::app);
+            if (rows!=64 || file.tellp()!=std::streamoff(position-7168)*512*4)
+                throw std::runtime_error("Expected fresh aligned Q4 index fixture");
+            auto save = [&](const float* ptr,size_t count) {
+                std::vector<float> values(count);
+                check(cudaMemcpy(values.data(),ptr,count*sizeof(float),cudaMemcpyDeviceToHost));
+                file.write(reinterpret_cast<const char*>(values.data()),count*sizeof(float));
+            };
+            save(prepared,t*512);
+            if (position+rows==8192) save(state.keys(layer),2048*128);
+            file.close();
+            if (!file) throw std::runtime_error("Cannot save Q4 index fixture");
+        }
+    }
+#endif
     for (int i=0; i<rows; ++i) emit("index_ids",ids+i*2051,2051);
     auto* out = tmp.take(t*4096);
     cache->connected(layer/4,position,rows,k,v,q,ids,gate,out,tmp.free,
