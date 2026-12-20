@@ -334,6 +334,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
             std::to_string(plan.pinned_bytes) + " bytes of pinned staging");
 
     plan.host_workspace = NgramReader::workspace_bytes + sizeof(ExclusiveExperts::Routes)
+                        + DecoderSession::lookup_bytes(plan.batched_prefill ? width : plan.chunk)
                         + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
                         + Generation::history_bytes(context) + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
     plan.device_workspace = DecoderSession::workspace_for(width) + sizeof(float)*DecoderSession::extra_scores(width,context);

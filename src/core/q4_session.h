@@ -33,6 +33,10 @@ public:
     static constexpr size_t staging_for(size_t width) {
         return (std::max)(tile,width)*row;
     }
+    static constexpr size_t key_capacity = 128;
+    static constexpr size_t lookup_bytes(size_t width) {
+        return (std::max)(tile,width)*sizeof(std::array<uint64_t,16>) + key_capacity + 1;
+    }
     static constexpr size_t scratch_for(size_t width) {
         return scratch_words + (width > 8 ? 40960*width : 0);
     }
@@ -65,6 +69,7 @@ public:
           scheduler_chunk_(scheduler_chunk ? scheduler_chunk : prompt_chunk),
           state_(validate(capacity,arithmetic,mode,prompt_chunk,batched,path),mode,path,kv_slots,kv_async),
           group_(group) {
+        weight_key_.reserve(key_capacity);
         CUDA_CHECK_THROW(cudaGetDevice(&device_));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
         try {
