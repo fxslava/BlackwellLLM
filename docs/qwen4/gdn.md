@@ -1,8 +1,10 @@
 # Ordered Gated DeltaNet in Q4 prefill
 
-[Critical path](critical-path.md) · [Session architecture](README.md) · [Synthetic recurrence](../../research/perf/bench_q4_ordered.cu) · [Projection sweep](../../research/perf/bench_q4_panels.cu)
+[Integrated critical path](wave8.md#primary-nsight-profile-and-max-plus-reconstruction) · [Session architecture](README.md) · [Synthetic recurrence](../../research/perf/bench_q4_ordered.cu) · [Projection sweep](../../research/perf/bench_q4_panels.cu)
 
-## Connected baseline
+Develop uses [ordered_columns](../../src/kernels/ssm_kernels.cu) for multi-row slices and [native_panel](../../src/kernels/bf16_linear.cu) for eligible BF16 projections. The connected [lifecycle comparison](wave8.md#verification-and-reproduction) checks convolution history and every recurrent layer at four commit boundaries. The chunk solver and alternate cuBLAS arithmetic remain isolated controls.
+
+## Wave 6.1 connected baseline
 
 The [Wave 6.1 capture](critical-path.md#measured-12288-position-critical-path) contains 5,760 GDN slices of 64 rows. Match owner CUDA API entries inside QSA.gdn to kernel correlation IDs and sum device durations by name and grid. The 9,274.153 ms subtotal includes QKV projection 2,767.871 ms, Z projection 1,377.335, small A/B projections 68.669, weight promotion 18.264, causal convolution 130.127, sigmoid 3.410, split and normalize 47.306, recurrence 3,562.062, gated normalization 26.562 and output projection 1,272.546. The recurrence alone issued 368,640 launches. These figures exclude gaps between kernels.
 

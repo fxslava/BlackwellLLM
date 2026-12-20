@@ -19,6 +19,8 @@ The [slot planner](../../src/core/q4_tuning.h) can reduce unpinned capacity with
 | Expert pinned staging | 16 × 1,769,504 = 28,312,064 | Two reusable halves plus 224 separate pinned status bytes |
 | CPU team activation transport | 9 × 2048 × 4 = 73,728 | Additional pinned bytes only for hybrid execution |
 | PLE reader | Hybrid 64 MiB cap, RAM 20,480,458,752, SSD zero resident table | Hybrid admits whole tagged 136-byte slots. All modes use a fixed reader workspace |
+| Owner route workspace | 98,304 | Two integer arrays and one float array for 8 × 1,024 assignments |
+| PLE hashes and lookup key | 128 × max(64, W) + 129 | Use configured width for batched prefill and prompt chunk for serial execution |
 | Generation host vectors | 248,320 × 8 = 1,986,560 | Planned FP32 logits and integer ranks. Sampling allocates ranks when needed |
 | Initial dense upload | 16 MiB | Released before runtime staging, take the larger pinned peak |
 
@@ -42,7 +44,11 @@ For configured width W, [DecoderSession](../../src/core/q4_session.h) uses 2048 
 
 Calculated for GPU-only execution at C = 384, 1024 expert slots and the device allowance above. W caps an execution tile. The 384 positions here are a worked example. For managed RAM and larger contexts see [scaling](../qwen4/scaling.md).
 
-## Interpreting process measurements
+### Allocation lifetime
+
+The [planner](../../src/core/inference_config.cpp) charges the route arrays, hash rows and lookup key to host workspace. At W = 1,024 these add 229,505 bytes. The asynchronous reader drains before reuse on all exits. The key is consumed immediately and the migration callback is borrowed only for the synchronous invocation. Queued kernels retain the device records through the bank event. The [allocation audit](../qwen4/allocations.md) separates startup, lazy KV backing, steady tasks and teardown. The initial pinned upload has a different lifetime from the bank ring.
+
+## Interpreting historical Wave 4 process measurements
 
 On the RTX 5070 host, the pre-integration CPU-first CLI control at C = 384 with 1024 slots planned 20,466,311,620 host, 8,686,559,876 device and 28,762,852 pinned bytes. Windows peak process working set measured 18.42 GB and peak process commit 26.27 GB in that run. NVML reported 9.89 GB peak system GPU use from a 2.15 GB baseline. The integrated 128-row GPU replica CLI plan reported 20,466,214,436 host, 8,707,662,468 device and 28,820,196 pinned bytes. It measured 18.42 GB working set, 26.27 GB commit and 9.92 GB system GPU peak from 2.07 GB baseline. The separate private 4096-token eager study reached 18.39 GB working set, 26.65 GB commit and 9.46 GB system GPU use. These GB values are decimal.
 

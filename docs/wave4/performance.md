@@ -1,4 +1,6 @@
-# Performance and tuning for single-session Qwen4
+# Wave 4 performance and tuning for single-session Qwen4
+
+For the integrated runtime see the [performance history](../qwen4/scaling.md) and [current connected benchmark](../qwen4/wave8.md). The controls below predate grouped streamed projections, the router wait and causal PLE slices.
 
 These measurements apply to an RTX 5070 12 GB, Ryzen 5 7500F and roughly 64 GiB RAM on Windows with CUDA 13.2. Draft builds use the established numerical and quality gates. The inherited exact-answer gate still fails two of seven cases. Performance does not authorize public release.
 

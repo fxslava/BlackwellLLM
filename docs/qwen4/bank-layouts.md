@@ -2,7 +2,7 @@
 
 [Wave 7 reference](wave7.md) · [Synthetic layout probe](../../scripts/q4_bank_layout.cu) · [Record format](../../src/core/q4_record.h) · [Storage owner](../../src/core/moe_storage.cpp)
 
-**Keep staging bounded.** Registering an entire layer yielded the best isolated upload time. A single pinned layer already exceeds the connected plan's 96 MiB cap. Contiguous pageable storage with direct cudaMemcpyAsync consumed nearly its entire wall interval inside CUDA calls. Test bounded 8 × 3 or 16 × 2 staging under concurrent compute before changing the connected defaults.
+**Keep staging bounded.** Registering an entire layer yielded the best isolated upload time. A single pinned layer already exceeds the connected plan's 96 MiB cap. Contiguous pageable storage with direct cudaMemcpyAsync consumed nearly its entire wall interval inside CUDA calls. The [pipeline probe](async-pipeline.md) tested both 8 × 3 and 16 × 2. A [connected trial](wave8.md#controlled-alternatives) retained 8 × 2 after the extra slot lost at 12K.
 
 ## Measured transfer matrix
 

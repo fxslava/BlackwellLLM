@@ -4,6 +4,8 @@
 
 [Submission diagnosis](dma-submission.md) · [Expert layouts](bank-layouts.md) · [Asynchronous pipeline](async-pipeline.md) · [CUDA Graphs](cuda-graphs.md) · [Allocations](allocations.md) · [Replay](pipeline-replay.md)
 
+The [develop reproduction](verification.md#integrated-release-results) uses fresh Release builds and the same benchmark protocol.
+
 ## Connected benchmark
 
 Natural source code formatted to exactly 12 × 1,024 rows, context 12,320. One session, greedy generation, reference attention and overflow, strict BF16 model arithmetic, replicated GPU experts, late uploads, 768 fixed slots, 2,048 asynchronous RAM-backed KV slots with 64 MiB payload. Windows WDDM, CUDA 13.2, SM120, Release, drafts enabled. Ordinary timings exclude model load and profiler. Each process owns the GPU through exit and releases its model. Times below are in seconds. Runs are in execution order after the historical control.

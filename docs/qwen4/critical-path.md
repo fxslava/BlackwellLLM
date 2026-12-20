@@ -1,6 +1,6 @@
 # Wave 6.1 critical path of connected prefill
 
-For the subsequent local candidate see [Wave 7](wave7.md) and [joint replay](joint-replay.md). The measurements below describe the baseline.
+This is the historical baseline. Follow [Wave 7](wave7.md) and [joint replay](joint-replay.md) for the shift to expert transfer delays, then [Wave 8](wave8.md#primary-nsight-profile-and-max-plus-reconstruction) for the integrated schedule and measured overlap.
 
 [Execution](README.md) · [Reproduce](verification.md) · [Scaling](scaling.md) · [Python replay](../../scripts/q4_replay.py)
 

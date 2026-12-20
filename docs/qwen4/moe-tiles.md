@@ -1,6 +1,11 @@
-# Wave 7 expert projection experiments
+# Ordered expert projections and arithmetic experiments
 
-**GO for connected testing of ordered register reuse. NO-GO for Tensor Core replacement.**
+Develop uses [ordered register tiles](../../src/kernels/q4_bank.inl) for grouped, streamed wide execution. Up to eight immutable records share five kernel launches for scale preparation, input quantization, paired gate and up projections, intermediate quantization and down projection. The owner ends a group before its packed rows would exceed the physical tile. Each warp covers eight rows by two columns, handles the last partial group and retains the original ordered FP32 dot, shuffle tree and BF16 boundary. [Ordered scatter](../../src/core/q4_wide_moe.inl) follows on the same stream. A sticky status joins once per streamed layer. Demand migration keeps the per-batch fence because its slots may be reused earlier. Single-token decode retains its specialized path.
+
+See the [Wave 7 ablation](wave7.md) and [Wave 8 connected measurements](wave8.md). Tensor Core MoE and alternate projection arithmetic are confined to standalone research fixtures. The numerical differences below preclude transparent substitution.
+
+## Synthetic projection study
+
 The existing native ModelOpt path already quantizes activations in groups of 16.
 Synthetic inputs here are directly generated E2M1 codes and positive E4M3 local
 scales with seed 193. Their product is exactly representable in BF16.
@@ -20,7 +25,7 @@ both operands. Each Tensor Core path includes returning the BF16 result as float
 
 | Kernel | M4 gate | M37 gate | M37 down | M256 gate | Changed M37 gate / down |
 |---|---:|---:|---:|---:|---:|
-| Current native dispatch |12.81|41.42|39.47|218.86|0 / 0|
+| Pre-Wave 7 native dispatch |12.81|41.42|39.47|218.86|0 / 0|
 | Ordered 4×1 |10.29|27.12|29.09|158.85|0 / 0|
 | Ordered 4×4 |19.92|23.75|23.50|119.28|0 / 0|
 | Ordered 8×2 |14.88|19.24|22.48|98.43|0 / 0|

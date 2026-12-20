@@ -2,7 +2,7 @@
 
 [Pipeline fixture](../../scripts/q4_pipeline_probe.cu) · [Overlap reader](../../scripts/q4_pipeline_probe.py) · [Wave 7](wave7.md)
 
-**Keep a single upload worker for connected evaluation.** A second submitter failed to beat the best single-worker schedule here. Test the existing two-slot ring with a stream query before spending another 14,156,032 pinned bytes on a third slot. These isolated results cannot predict decoder throughput.
+**Keep the single upload worker and two pinned halves.** A second submitter failed to beat the best single-worker schedule here. In the [connected comparison](wave8.md#controlled-alternatives) neither the stream query nor the third slot improved 12K time. These isolated results cannot predict decoder throughput.
 
 ## Conditions and measurements
 

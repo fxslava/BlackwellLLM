@@ -1,6 +1,6 @@
 # Qwen4 single-session inference
 
-**Wave 8 is a local draft candidate.** The [connected report](wave8.md) covers the 542.25 tokens/s result, safety checks and remaining release limits. Build with `BLACKWELL_Q4_DRAFTS=ON` for the C++20 InferenceSession or interactive CLI. Drafts remain off by default. Keep ordered attention and exact selection for storage and scheduling comparisons. Native upstream parity and the inherited 5/7 answer gate still block public release.
+**Develop includes the ordered Wave 7 and 8 optimizations.** The [12K benchmark](wave8.md) reached **542.25 prefill tokens/s** on one RTX 5070 with late streaming and a 64 MiB asynchronous KV pool. See [verification](verification.md) for the independent develop rerun and limits. Build with `BLACKWELL_Q4_DRAFTS=ON` for the C++20 InferenceSession or interactive CLI. Drafts remain off by default. Keep ordered attention and exact selection for storage and scheduling comparisons. Native upstream parity and the inherited 5/7 answer gate still block public release.
 
 | Question | Maintained reference |
 |---|---|
@@ -8,10 +8,10 @@
 | What executes on each stream? | [Decoder and grouping](../wave4/execution.md), [expert banks](../wave4/residency.md), [KV transactions](../workspace/WAVE6_EXECUTION.md) |
 | What must match exactly? | [Attention dispatch](../workspace/TENSOR_CORE_ATTENTION.md), [frozen numerical gate](../workspace/NUMERICAL_ACCEPTANCE.md) |
 | Which costs grow with context? | [Page accounting](../wave5/KV_PAGE_OFFLOAD.md), [scaling and decisions](scaling.md) |
-| How does Wave 7 change the schedule? | [GDN](gdn.md), [expert projections](moe-tiles.md), [scheduling](scheduling.md), [joint replay](joint-replay.md) |
+| Which projection and recurrence kernels run? | [GDN](gdn.md), [expert projections](moe-tiles.md), [scheduling](scheduling.md), [joint replay](joint-replay.md) |
 | Where did the transfer stalls go? | [Router readback](dma-submission.md), [expert layouts](bank-layouts.md), [staging](async-pipeline.md), [replay](pipeline-replay.md) |
 | What does submission cost? | [Graph experiments](cuda-graphs.md), [allocation audit](allocations.md) |
-| What limits this board? | [12K connected critical path](critical-path.md), [offline replay](../../scripts/q4_replay.py) |
+| What limits this board? | [Current 12K path](wave8.md#primary-nsight-profile-and-max-plus-reconstruction), [Wave 6.1 baseline](critical-path.md), [offline replay](../../scripts/q4_replay.py) |
 
 ## From a prompt to one token
 
@@ -39,7 +39,7 @@ flowchart TD
   O -->|one position per decode step| B
 ```
 
-One owner submits each transaction. The 30 recurrent layers carry state in causal order. The ten full layers are 3, 7, …, 39. The PLE reader prepares rows before use in layer one. Cancellation invalidates provisional work and drains borrowed storage. Decode consumes selected IDs individually, including EOS. A completed page trace cannot reconstruct recurrent state.
+One owner submits each transaction. It reuses the weight key and hash buffer and owns the stable routing permutation. See [memory admission](../wave4/memory.md) and the [allocation audit](allocations.md). The 30 recurrent layers carry state in causal order. The ten full layers are 3, 7, …, 39. The PLE reader prepares rows before use in layer one. For tiles of at least 64 rows, each causal slice produces the nine history rows for its successor. Cancellation invalidates provisional work and drains borrowed storage. Decode consumes selected IDs individually, including EOS. A completed page trace cannot reconstruct recurrent state.
 
 | Prefill mode | Physical rows | Execution |
 |---|---:|---|
@@ -61,7 +61,7 @@ Lossless page bytes and ordered rank lists require exact equality on identical i
 ## Expert and KV ownership
 
 ```text
-owner      layer i transport → route → join bank i → compute MoE i → next layer
+owner      layer i transport → router stream drain → validate routes → join bank i → MoE i
 worker                              ↳ pack eight records → H2D bank i+1 → ready
 compute    previous reader done → index → IDs D2H → exact union → wait → attention
 KV stream          ↳ predict from earlier demand → ready    ↳ misses → uploaded
@@ -74,4 +74,4 @@ A RAM page holds 16 positions in one layer. Predictions borrow prior demand. Exa
 
 The [dynamic residency controller](../../src/core/q4_budget.h) requires replicated **demand** experts with wide managed RAM. Keep fixed pools for late streaming. At drained boundaries at least 64 positions apart, it spends spare device credit first. Compare KV service per fault byte with expert wait per miss byte. Under capacity pressure a ratio above 1.25 can surrender up to 16 experts. The reverse ratio above 1.5 can recover a slab when both sides miss. KV grows in 128-page units. Shrink the donor before growing the receiver. Recheck failures and actual pool sizes. Async service can stop at wait submission, making the ratio a heuristic. Avoid interpreting it as exposed PCIe cost.
 
-The [scaling study](scaling.md) explains why there is no universal split or automatic streaming crossover.
+See [expert residency and synchronization](../wave4/residency.md) for the ordering that allows bank DMA to progress during router computation. The [scaling study](scaling.md) explains why there is no universal split or automatic streaming crossover.
