@@ -14,7 +14,7 @@ import sqlite3
 from q4_replay import PREFIX, SYNCS, classify, host_events, layers_and_ranges, load_gpu
 
 
-def attribute(db, *, transfers_only=False):
+def attribute(db, *, transfers_only=False, on_gap=None):
     (start, end, owner), = db.execute(
         "SELECT start,end,globalTid FROM NVTX_EVENTS WHERE text='wave3.prefill'")
     if any("CUPTI dropped" in str(row) for row in db.execute("SELECT * FROM DIAGNOSTIC_EVENT")):
@@ -122,6 +122,8 @@ def attribute(db, *, transfers_only=False):
     while link:
         link, a, b, returned, source, stage, name = link
         d = b-a
+        if on_gap is not None:
+            on_gap(a, b, returned, source, name)
         total += d
         counts["stage_ns"][stage] += d
         counts["job_ns"][name] += d
