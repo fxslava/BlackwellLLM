@@ -9,6 +9,9 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
     const int assignments = 8*rows;
     std::vector<int> selected(assignments), order(assignments);
     std::vector<float> probabilities(assignments);
+    // Keep the legacy stream wait outside the blocking pageable D2H call.
+    // Otherwise it may also stall the concurrent bank upload API on WDDM.
+    if (experts.stream_layers()) check(cudaStreamSynchronize(nullptr));
     check(cudaMemcpy(selected.data(),ids,assignments*sizeof(int),cudaMemcpyDeviceToHost));
     check(cudaMemcpy(probabilities.data(),scores,assignments*sizeof(float),cudaMemcpyDeviceToHost));
     for (int i=0; i<assignments; i+=8)
