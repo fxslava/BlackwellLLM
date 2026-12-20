@@ -320,6 +320,12 @@ TEST_F(Q4WideChat, AutomaticFallbackAndExplicitWidthUseSyntheticMetadata) {
     EXPECT_EQ(small.slots,16u);
     EXPECT_FALSE(small.fallback.empty());
     EXPECT_NE(describe(limited).find(small.fallback),std::string::npos);
+    EXPECT_EQ(limited.q4->residency,ExpertResidency::exclusive);
+    options.q4.residency=ExpertResidency::replicated;
+    const auto fixed_placement=resolve_chat(options).q4.value();
+    EXPECT_EQ(fixed_placement.prefill_width,8u);
+    EXPECT_EQ(fixed_placement.residency,ExpertResidency::replicated);
+    options.q4.residency.reset();
     options.q4.prefill_width=wide.prefill_width;
     EXPECT_THROW(resolve_chat(options),std::runtime_error);
     options.vram_bytes.reset();
