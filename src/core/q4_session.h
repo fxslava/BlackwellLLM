@@ -147,6 +147,8 @@ public:
         if (phase != kv::Phase::prefill && !(phase == kv::Phase::decode && ids.size() == 1))
             throw std::invalid_argument("Q4 decode requires one token");
         if (running_ || experts.tile_active_) throw std::logic_error("Active Q4 session");
+        ALLOC_MARK((phase == kv::Phase::decode ? 2000000u : 1000000u) +
+                   100u*(++blackwell::alloc_probe::chunk));
         if (on_boundary) on_boundary(position(),ids.size());
         struct Guard {
             bool& active;

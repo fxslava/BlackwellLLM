@@ -2,6 +2,7 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 
 #include "q4_offload.h"
+#include "q4_alloc_probe.h"
 #include "q4_record.h"
 #include "q4_state.h"
 #include "kernels/q4_portable.cuh"
@@ -519,6 +520,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
 
     for (; step.layer < 40; ++step.layer) {
         QSA_RANGE("QSA.layer");
+        ALLOC_MARK(blackwell::alloc_probe::scope.load()+1+step.layer);
         if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 layer");
         step.prefix = "model.language_model.layers." + std::to_string(step.layer) + ".";
         if (rows>8) experts.prepare_layer(step.layer,stop);

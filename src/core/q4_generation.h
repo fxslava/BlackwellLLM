@@ -127,9 +127,11 @@ public:
             const float* next = last_;
             if (!resume) {
                 QSA_RANGE("wave3.prefill");
+                ALLOC_MARK(1000000);
                 next = session_.run_prompt(std::span(ids_).subspan(committed_,prompt.size()),
                     reader_,hash_,scale_,experts_,weights_,trace,stop);
             }
+            ALLOC_MARK(2000000);
             if (timing) timing->ready = Clock::now();
             experts_.set_mode(decode);
             for (size_t step = 0; step < max_new; ++step) {
@@ -176,6 +178,9 @@ public:
             last_ = next;
             committed_rng_ = rng;
             resumable_ = !result.eos && stop_sequence.empty();
+#ifdef BLACKWELL_Q4_ALLOC_PROFILE
+            alloc_mark.prior=3000000;
+#endif
             return result;
         } catch (...) {
             restore();
