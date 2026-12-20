@@ -37,7 +37,7 @@ PagedKVManager::PagedKVManager(const ModelConfig& config, size_t max_seq_len,
             ? static_cast<int>(config.num_layers)
             : static_cast<int>(num_gpu_layers);
 
-    m_seqmgr = std::make_unique<paging::SequenceManager>(
+    m_seqmgr = std::make_shared<paging::SequenceManager>(
         static_cast<int>(config.num_layers), m_num_kv_heads, m_head_dim,
         total_pages, max_blocks, gpu_layers);
 
@@ -45,6 +45,45 @@ PagedKVManager::PagedKVManager(const ModelConfig& config, size_t max_seq_len,
     const paging::SeqId s0 = m_seqmgr->create_sequence();
     m_id_map[0] = s0;
     m_residency[s0] = SeqResidency::Resident;
+}
+
+kv::Page PagedKVManager::pin_original(SeqId seq, int layer, int block) {
+    if (m_config.attn_output_gate || layer < 0 || layer >= m_seqmgr->num_layers() ||
+        block < 0 || block >= decoder(seq).exact_end() / paging::PAGE_SIZE)
+        throw std::logic_error("only completed original paged KV blocks can be pinned");
+    const auto id = internal_id(seq);
+    const auto p = m_seqmgr->block_page(id, block);
+    // Extra allocator reference forces CoW on a divergent append. All copies
+    // of this lease share one ref, released on the decoder thread at retirement.
+    struct Pin {
+        std::shared_ptr<paging::SequenceManager> pool;
+        paging::PageId page;
+        cudaEvent_t ready{};
+        Pin(std::shared_ptr<paging::SequenceManager> sm, paging::PageId p)
+            : pool(std::move(sm)), page(p) {
+            CUDA_CHECK_THROW(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+            pool->retain_page(page);
+        }
+        ~Pin() {
+            cudaEventDestroy(ready);
+            pool->release_page(page);
+        }
+    };
+    auto pin = std::make_shared<Pin>(m_seqmgr, p);
+    CUDA_CHECK_THROW(cudaEventRecord(pin->ready, nullptr));
+    kv::Representation source{
+        kv::Precision::OriginalFP32,
+        m_seqmgr->layer_is_offloaded(layer) ? kv::Residency::Ram : kv::Residency::Vram,
+        pin,
+        m_seqmgr->original_k(layer, p), m_seqmgr->original_v(layer, p),
+        2 * m_seqmgr->page_elems() * sizeof(paging::kv_t), 0,
+        [pin] {
+            auto status = cudaEventQuery(pin->ready);
+            if (status == cudaErrorNotReady) return false;
+            CUDA_CHECK_THROW(status);
+            return true;
+        }};
+    return {{seq, layer, block, m_seqmgr->page_version(p)}, std::move(source)};
 }
 
 void PagedKVManager::ensure_resident(paging::SeqId internal) {
@@ -98,6 +137,7 @@ void PagedKVManager::prepare_decode_step(SeqId seq, int pos) {
     m_append_slot = slot.slot;
     m_seq_len     = m_seqmgr->length(internal);          // == pos + 1
     m_block_table = m_seqmgr->device_block_table(internal);
+    m_engine_seq  = seq;
     m_active      = internal;
     m_batch_size  = 0;   // a single-token step supersedes any latched batch
 }
@@ -107,6 +147,12 @@ void PagedKVManager::attention_decode(int layer_idx, int pos,
     if (m_active < 0)
         throw std::runtime_error(
             "PagedKVManager::attention_decode called without a preceding prepare_decode_step");
+
+    if (m_append_page < 0 || pos != m_seq_len - 1)
+        throw std::logic_error("decode range differs from reserved KV");
+    reads.original(m_seqmgr->k_pool(), m_engine_seq, layer_idx, decoder(m_engine_seq).step(),
+                   pos, 1, m_seq_len, m_seqmgr->layer_is_offloaded(layer_idx)
+                       ? kv::Residency::Ram : kv::Residency::Vram);
 
     // RoPE in place on this layer's freshly projected Q and K. GLM-4 pairs
     // adjacent channels over a partial span and takes both buffers in one launch;
@@ -143,7 +189,7 @@ void PagedKVManager::attention_decode(int layer_idx, int pos,
     m_seqmgr->spill_out_page(layer_idx, m_append_page);
 }
 
-// Batched (BLOCK_M-tile) prefill: reserve a whole chunk of append slots at once,
+// Batched prefill: reserve a whole chunk of append slots at once,
 // then RoPE + scatter-append + paged-flash-attention over all num_tokens query
 // rows in one launch each. The single-token decode path (prepare_decode_step +
 // attention_decode) is the num_tokens == 1 specialization; this is its widening
@@ -173,10 +219,12 @@ void PagedKVManager::prepare_prefill_step(SeqId seq, int start_pos, int num_toke
 
     m_seq_len     = m_seqmgr->length(internal);          // == start_pos + num_tokens
     m_block_table = m_seqmgr->device_block_table(internal);
+    m_engine_seq  = seq;
     m_active      = internal;
     m_batch_size  = 0;   // a prefill step supersedes any latched batch
     // The per-token append slot latches are meaningless for a chunk; the batched
     // append resolves each token's slot through the block table itself.
+    m_prefill_start = start_pos;
     m_append_page = -1;
     m_append_slot = -1;
 }
@@ -186,6 +234,14 @@ void PagedKVManager::attention_prefill(int layer_idx, int start_pos, int num_tok
     if (m_active < 0)
         throw std::runtime_error(
             "PagedKVManager::attention_prefill called without a preceding prepare_prefill_step");
+
+    if (m_append_page >= 0 || start_pos != m_prefill_start)
+        throw std::logic_error("prefill range differs from reserved KV");
+    const auto step = decoder(m_engine_seq).step();
+    reads.original(m_seqmgr->k_pool(), m_engine_seq, layer_idx,
+                   step == kv::Step::Decode ? kv::Step::Prefill : step,
+                   start_pos, num_tokens, m_seq_len, m_seqmgr->layer_is_offloaded(layer_idx)
+                       ? kv::Residency::Ram : kv::Residency::Vram);
 
     // Batched RoPE over all num_tokens rows: row t rotates for position start_pos+t.
     // Same pairing split as attention_decode -- prefill and decode MUST rotate
@@ -260,6 +316,7 @@ void PagedKVManager::prepare_decode_batch(const SeqId* seqs, const int* position
     m_block_table = nullptr;
 
     // (Re)size the host staging + device mirror arrays to fit this batch.
+    m_batch_sequences.assign(seqs, seqs + batch_size);
     m_batch_internal.resize(batch_size);
     m_h_batch_seq_lens.resize(batch_size);
     m_h_batch_positions.resize(batch_size);
@@ -333,6 +390,10 @@ void PagedKVManager::attention_decode_batch(int layer_idx, int batch_size,
             "PagedKVManager::attention_decode_batch called without a matching "
             "prepare_decode_batch");
 
+    for (int b = 0; b < batch_size; ++b)
+        reads.original(m_seqmgr->k_pool(), m_batch_sequences[b], layer_idx, kv::Step::Decode,
+                       m_h_batch_positions[b], 1, m_h_batch_seq_lens[b], kv::Residency::Vram);
+
     // Batched RoPE in place: each query/key row rotates for its OWN position.
     launch_batched_rope(d_Q, m_d_batch_positions, batch_size, m_num_q_heads,  m_head_dim, m_rope_theta, rope_scaling_from(m_config));
     launch_batched_rope(d_K, m_d_batch_positions, batch_size, m_num_kv_heads, m_head_dim, m_rope_theta, rope_scaling_from(m_config));
@@ -362,6 +423,7 @@ void* PagedKVManager::get_layer_v_ptr(int layer_idx) {
 
 SeqId PagedKVManager::bind_external(paging::SeqId internal) {
     const SeqId engine_seq = m_next_external--;
+    states.emplace(engine_seq, kv::DecoderState(m_seqmgr->length(internal)));
     m_id_map.emplace(engine_seq, internal);
     m_residency[internal] = SeqResidency::Resident;
     return engine_seq;
@@ -378,6 +440,7 @@ void PagedKVManager::unbind_external(SeqId engine_seq) {
         m_active      = -1;
         m_block_table = nullptr;
     }
+    states.erase(it->first);
     m_residency.erase(it->second);
     m_id_map.erase(it);
 }
@@ -391,6 +454,7 @@ void PagedKVManager::fork(SeqId parent, SeqId child) {
         throw std::runtime_error("PagedKVManager::fork: child sequence id " +
                                  std::to_string(child) + " already exists");
     const paging::SeqId child_internal = m_seqmgr->fork(internal_id(parent));
+    states.emplace(child, decoder(parent));
     m_id_map[child] = child_internal;
     m_residency[child_internal] = SeqResidency::Resident;
 }
@@ -413,6 +477,7 @@ int PagedKVManager::truncate_sequence(SeqId seq, size_t keep_tokens) {
         m_active      = -1;
         m_block_table = nullptr;
     }
+    decoder(seq).truncate(static_cast<int>(keep_tokens));
     return m_seqmgr->truncate(internal, static_cast<int>(keep_tokens));
 }
 
@@ -424,6 +489,7 @@ void PagedKVManager::rewind(SeqId seq, int target_pos) {
     }
     // rewind keeps its historical lenient contract (target >= length no-ops),
     // unlike truncate_sequence which rejects forward "truncation".
+    decoder(seq).truncate(target_pos);
     m_seqmgr->truncate(internal, target_pos);
 }
 
@@ -453,6 +519,7 @@ void PagedKVManager::release_sequence(SeqId seq) {
     // pages free; fork-/tree-shared pages just lose this ref) and erases the
     // internal sequence -- so the id is free for a future fork() into it.
     m_seqmgr->destroy_sequence(it->second);
+    states.erase(it->first);
     m_residency.erase(it->second);
     m_id_map.erase(it);
 }

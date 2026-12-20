@@ -93,7 +93,7 @@ EngineStatus EnginePrefillCoordinator::run_delta(SeqId engine_seq, const TokenId
                                                  bool want_logits) noexcept {
     try {
         // Batched path: process the delta in tiles of up to m_token_capacity tokens
-        // per forward pass (Tensor-Core GEMM projections + BLOCK_M paged-flash
+        // per forward pass (batched projections + causal paged-flash
         // prefill attention), instead of sweeping run_token one position at a time.
         // TokenId -> int for the engine's token id buffer. want_logits applies to
         // the LAST token of the whole delta, i.e. the last token of the final tile.
@@ -105,7 +105,7 @@ EngineStatus EnginePrefillCoordinator::run_delta(SeqId engine_seq, const TokenId
                 ids.assign(tokens + pos, tokens + pos + chunk);
                 const bool last_tile = (pos + chunk == n);
                 const EngineStatus st = m_impl.run_chunk(
-                    ids.data(), pos, chunk, engine_seq, want_logits && last_tile);
+                    ids.data(), pos, chunk, engine_seq, want_logits && last_tile, last_tile);
                 if (st != EngineStatus::Success) {
                     std::cerr << "[blackwell_core] run_delta: chunk [" << pos << ", "
                               << (pos + chunk) << ") failed: " << to_string(st) << "\n";
@@ -120,7 +120,8 @@ EngineStatus EnginePrefillCoordinator::run_delta(SeqId engine_seq, const TokenId
         for (int pos = start_pos; pos < n; ++pos) {
             const bool last = (pos + 1 == n);
             const EngineStatus st = m_impl.run_token(
-                static_cast<int>(tokens[pos]), pos, engine_seq, want_logits && last);
+                static_cast<int>(tokens[pos]), pos, engine_seq, want_logits && last,
+                last ? kv::Step::FinalPrefill : kv::Step::Prefill);
             if (st != EngineStatus::Success) {
                 // Graceful halt: the sweep stops at the failed token; the caller
                 // unwinds/rolls back the sequence and reports the status.

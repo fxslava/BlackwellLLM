@@ -3,7 +3,6 @@
 #include "kernels/awq_linear.cuh"
 #include "kernels/bf16_linear.cuh"
 #include "kernels/bf16_linear_residual.cuh"
-#include "kernels/batched_bf16_gemm.cuh"
 #include "kernels/sym_int4_linear.cuh"
 #include "kernels/e8w5_linear.cuh"
 #include <cuda_runtime.h>
@@ -51,8 +50,8 @@ LinearDispatcher::~LinearDispatcher() {
 //     The GEMV has near-zero fixed cost, so for small deltas (live typing:
 //     2-10 tokens) looping it beats one heavy batched GEMM launch (shared
 //     memory + wmma pipeline setup). num_tokens == 1 is this path's fast case.
-//   num_tokens >= batched_gemm_threshold -> the Tensor-Core batched GEMM (BF16
-//     / AWQ int4 / FP8 E4M3), whose throughput wins once the chunk is wide.
+//   num_tokens >= batched_gemm_threshold -> batched FP32 GEMV (BF16 weights)
+//     or Tensor-Core GEMM for packed weights.
 // E8W5_LATTICE has no batched kernel and always sweeps (structural; see below).
 // The batch=1 GEMV kernels themselves are UNCHANGED regardless of the route.
 // ============================================================================
@@ -76,15 +75,15 @@ void LinearDispatcher::forward(const std::string& base_name,
     switch (m_config.quant_strategy) {
 
     case QuantStrategy::NONE: {
-        // Unquantized BF16: one Tensor-Core GEMM over all rows. The biased q/k/v
-        // projections never reach the dispatcher (engine.cpp fast path), so only
-        // plain and residual variants are needed, matching forward_row.
+        // TF32 GEMM rounds the FP32 activations at the batch threshold,
+        // changing later layers' KV with the chunk width. Batch the same
+        // warp reduction as single-token inference across grid.y instead.
         const void* w = m_arena.get_weight_ptr(base_name + ".weight");
         if (residual)
-            launch_bf16_gemm_residual_batched(w, d_in, d_residual_accum,
+            launch_bf16_gemv_residual_kernel(w, d_in, d_residual_accum,
                                               out_features, in_features, num_tokens);
         else
-            launch_bf16_gemm_batched(w, d_in, d_out, out_features, in_features, num_tokens);
+            launch_bf16_gemv_batched(w, d_in, d_out, out_features, in_features, num_tokens);
         return;
     }
 

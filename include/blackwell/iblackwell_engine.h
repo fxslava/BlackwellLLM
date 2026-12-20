@@ -36,7 +36,7 @@
 // BlackwellEngine::KVCacheMode; values are ABI-frozen).
 enum BLACKWELL_KV_MODE : int32_t {
     BLACKWELL_KV_MODE_CONTINUOUS = 0,  // legacy FP32 contiguous cache + offloading
-    BLACKWELL_KV_MODE_PAGED      = 1,  // bf16 paged cache with CoW fork / rewind
+    BLACKWELL_KV_MODE_PAGED      = 1,  // FP32 paged cache with CoW fork / rewind
 };
 
 // num_gpu_layers sentinel: keep every layer's weights/KV resident in VRAM

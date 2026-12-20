@@ -1,29 +1,7 @@
 // ============================================================================
-// Dual-Oracle parity test: Paged Flash Attention (BF16, GPU) vs the legacy
-// continuous-cache FP32 math, at the real Qwen-2.5-14B / Llama-3-8B GQA shapes.
-// ============================================================================
-// We do NOT overwrite the FP32 goldens; they stay the absolute source of truth.
-// Two references bracket the GPU kernel:
-//
-//   Oracle 1 (FP32 GOLDEN)  : pure fp64 continuous attention, no bf16 anywhere.
-//                             The absolute truth -> measures total quant DRIFT.
-//   Oracle 2 (BF16 CPU REF) : mirrors EVERY quantization point the kernel hits
-//                             (Q,K,V -> bf16, P -> bf16, output -> bf16) with
-//                             otherwise-exact fp64 arithmetic. "Mathematically
-//                             perfect bf16 execution" -> isolates memory routing
-//                             / GQA / block-table correctness from accumulation.
-//
-//   STRICT : GPU vs Oracle 2, tight epsilon. Residual is ONLY tensor-core fp32
-//            accumulation order + the final bf16-output-grid straddle.
-//   DRIFT  : GPU vs Oracle 1, loose epsilon, logged. Tracks quantization budget.
-//
-// THE 1e-4 QUESTION: the kernel's epilogue applies trunc_bf16 to the output
-// (parity with the old engine). Comparing any two bf16-grid values floors the
-// achievable strict error at ~1 bf16 ULP (~1e-3 here), so 1e-4 is unreachable
-// by construction, not by bug. What makes the strict bound meaningful is the
-// SEPARATION: a routing bug reads wrong operands and errs by ~full magnitude
-// (~250 ULP). The NEGATIVE CONTROL below corrupts the block table and asserts
-// the error explodes past the strict bound, proving it has teeth.
+// Scattered FP32 pages at Qwen and Llama GQA shapes. Compare to a continuous
+// FP64 oracle before and after the model's BF16 output rounding. Corrupting
+// a block-table entry must produce an error larger than the rounding bound.
 //
 // Build (links the real kernel .cu):
 //   nvcc -std=c++17 -arch=sm_120 ^
@@ -53,12 +31,12 @@ using blackwell::paging::PAGE_SIZE;
                      cudaGetErrorString(_e), __FILE__, __LINE__);              \
         std::exit(2); } } while (0)
 
-// Round-trip a float through bf16 (the exact storage/operand quantization).
+// Round-trip a float through bf16 (the model output rounding).
 static inline float bf16r(float v) { return __bfloat162float(__float2bfloat16(v)); }
 
-// Tolerances (see header note for why STRICT is ~1 bf16 ULP, not 1e-4).
+// Tolerances (allow one output ULP).
 static constexpr float STRICT_EPS = 4e-3f;   // memory routing / GQA correctness
-static constexpr float DRIFT_EPS  = 5e-2f;   // FP32->BF16 quantization budget
+static constexpr float DRIFT_EPS  = 4e-3f;   // BF16 output rounding
 
 // ---------------------------------------------------------------------------
 // Oracle 1: pure FP32/FP64 continuous attention (the absolute golden truth).
@@ -93,43 +71,7 @@ static void oracle_fp32(const std::vector<float>& Q, const std::vector<float>& K
 }
 
 // ---------------------------------------------------------------------------
-// Oracle 2: mathematically perfect BF16 execution, mirroring the kernel's
-// quantization points exactly (Q,K,V -> bf16, P -> bf16, output -> bf16; l from
-// the fp p, fp64 accumulation everywhere else).
-// ---------------------------------------------------------------------------
-static void oracle_bf16(const std::vector<float>& Q, const std::vector<float>& K,
-                        const std::vector<float>& V, std::vector<float>& O,
-                        int seq_len, int q_heads, int kv_heads, int head_dim) {
-    const double scale = 1.0 / std::sqrt((double)head_dim);
-    const int gqa = q_heads / kv_heads;
-    O.assign((size_t)q_heads * head_dim, 0.0f);
-    for (int qh = 0; qh < q_heads; ++qh) {
-        const int kvh = qh / gqa;
-        const float* q = &Q[(size_t)qh * head_dim];
-        std::vector<double> s(seq_len);
-        double mx = -1e300;
-        for (int t = 0; t < seq_len; ++t) {
-            const float* k = &K[((size_t)t * kv_heads + kvh) * head_dim];
-            double dot = 0.0;
-            for (int d = 0; d < head_dim; ++d)
-                dot += (double)bf16r(q[d]) * (double)bf16r(k[d]);   // bf16 Q,K
-            s[t] = dot * scale; mx = std::max(mx, s[t]);
-        }
-        std::vector<double> p(seq_len); double l = 0.0;
-        for (int t = 0; t < seq_len; ++t) { p[t] = std::exp(s[t] - mx); l += p[t]; }
-        float* o = &O[(size_t)qh * head_dim];
-        for (int d = 0; d < head_dim; ++d) {
-            double acc = 0.0;
-            for (int t = 0; t < seq_len; ++t) {
-                const float* v = &V[((size_t)t * kv_heads + kvh) * head_dim];
-                acc += (double)bf16r((float)p[t]) * (double)bf16r(v[d]);   // bf16 P, bf16 V
-            }
-            o[d] = bf16r((float)(acc / l));   // bf16 output (kernel's trunc_bf16)
-        }
-    }
-}
-
-// Scatter logical token KV into the bf16 physical-page arena via a block table.
+// Scatter logical token KV into the FP32 physical-page arena via a block table.
 static void scatter_into_pages(const std::vector<float>& K, const std::vector<float>& V,
                                const std::vector<int32_t>& block_table, int seq_len,
                                int kv_heads, int head_dim,
@@ -140,8 +82,8 @@ static void scatter_into_pages(const std::vector<float>& K, const std::vector<fl
             for (int d = 0; d < head_dim; ++d) {
                 const size_t dst = (((size_t)page * kv_heads + h) * PAGE_SIZE + slot) * head_dim + d;
                 const size_t src = ((size_t)t * kv_heads + h) * head_dim + d;
-                kp[dst] = __float2bfloat16(K[src]);
-                vp[dst] = __float2bfloat16(V[src]);
+                kp[dst] = K[src];
+                vp[dst] = V[src];
             }
     }
 }
@@ -171,7 +113,7 @@ static bool run_model(const char* name, int q_heads, int kv_heads, int head_dim,
     // Both oracles.
     std::vector<float> O_fp32, O_bf16;
     oracle_fp32(Q, K, V, O_fp32, seq_len, q_heads, kv_heads, head_dim);
-    oracle_bf16(Q, K, V, O_bf16, seq_len, q_heads, kv_heads, head_dim);
+    for (float x : O_fp32) O_bf16.push_back(bf16r(x));
 
     // Scattered physical pages -> exercise the block-table indirection.
     const int32_t scatter[] = {7,3,11,1,9,5,13,0,14,2,10,4,12,6,15,8};
@@ -181,8 +123,8 @@ static bool run_model(const char* name, int q_heads, int kv_heads, int head_dim,
     std::vector<int32_t> bt(scatter, scatter + num_blocks);
 
     const size_t per_page = (size_t)kv_heads * PAGE_SIZE * head_dim;
-    std::vector<kv_t> hk((size_t)total_pages * per_page, __float2bfloat16(0.0f));
-    std::vector<kv_t> hv((size_t)total_pages * per_page, __float2bfloat16(0.0f));
+    std::vector<kv_t> hk((size_t)total_pages * per_page, 0.0f);
+    std::vector<kv_t> hv((size_t)total_pages * per_page, 0.0f);
     scatter_into_pages(K, V, bt, seq_len, kv_heads, head_dim, hk, hv);
 
     // Device buffers.

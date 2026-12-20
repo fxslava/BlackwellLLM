@@ -34,7 +34,7 @@
 // GRID/BLOCK MAPPING (implementation requirement, mirrors bf16_linear.cu)
 // -----------------------------------------------------------------------
 //   block = 256 threads (8 warps), 1-D
-//   grid  = ceil(M * 32 / 256), 1-D
+//   grid  = (ceil(M * 32 / 256), num_tokens), token-major X and Y
 //   row  = global_thread_id / 32   (one warp owns one output row)
 //   lane = threadIdx.x % 32        (strided K-loop: col = lane, lane+32, ...)
 //   Guard `if (row >= M) return;`. Lane 0 performs the += of the final value.
@@ -49,4 +49,4 @@ void launch_bf16_gemv_residual_kernel(const void* d_W_bf16,
                                       const float* d_X,
                                       float* d_Y_accum,
                                       size_t M,
-                                      size_t K);
+                                      size_t K, size_t num_tokens = 1);

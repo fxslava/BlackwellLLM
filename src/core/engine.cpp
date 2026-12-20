@@ -9,10 +9,6 @@
 #include "kernels/rope.cuh"
 #include "kernels/attention.cuh"
 #include "kernels/full_attention.cuh"
-#include "kernels/turboquant_attention.cuh"
-#include "kernels/turboquant_cache.cuh"
-#include "kernels/turboquant_codec.cuh"
-#include "kernels/turboquant_project.cuh"
 #include "kernels/swiglu.cuh"
 #include "kernels/sampling.cuh"
 #include "kernels/ssm_kernels.cuh"
@@ -31,6 +27,7 @@
 #include <stdexcept>
 
 using blackwell::EngineStatus;
+using blackwell::kv::Step;
 
 // RUNTIME-tier CUDA check (Hybrid error doctrine, Roadmap #2): the decode hot
 // loop never throws -- a CUDA failure is logged once and becomes an
@@ -67,6 +64,7 @@ static uint64_t compute_kv_model_hash(const std::string& index_path, const Model
     uint64_t h = 1469598103934665603ull;
     auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
     for (char ch : index_path) mix(static_cast<unsigned char>(ch));
+    mix(sizeof(blackwell::paging::kv_t));
     mix(c.num_layers);
     mix(c.num_key_value_heads);
     mix(c.head_dim);
@@ -75,13 +73,16 @@ static uint64_t compute_kv_model_hash(const std::string& index_path, const Model
     return h;
 }
 
-// Batched-forward width from the resolved plan. Batched prefill (paged + dense,
-// where the coordinator sweeps prompt deltas) processes up to kPrefillTile tokens
-// per chunk; true-batch decode needs max_sequences rows. The tile is bounded so
-// the widened activation/scratch buffers stay small — they scale linearly with
-// it. Batch=1 continuous decode (no coordinator, single sequence) stays at 1 so
-// nothing is over-allocated and the decode path is byte-for-byte as before.
-// Hybrid SSM models can never batch (recurrent state), so they stay at 1 too.
+// Keep the legacy codec planner for geometry validation. Execution requires
+// original KV even when callers feed prompts one token at a time via forward_status.
+static blackwell::RuntimeConfig engine_plan(blackwell::RuntimeConfig plan) {
+    if (plan.compressed_kv)
+        throw std::runtime_error(
+            "compress_kv requires a separate decode representation with original "
+            "KV retained for prefill and continuation. Disable compress_kv.");
+    return plan;
+}
+
 static size_t resolve_token_capacity(const ModelConfig& config,
                                      const ModelCapabilities& caps,
                                      const blackwell::RuntimeConfig& rt) {
@@ -112,7 +113,7 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
     : m_config(ConfigLoader::load_from_json(
           (std::filesystem::path(index_path).parent_path() / "config.json").string())),
       m_caps(blackwell::derive_capabilities(m_config)),
-      m_runtime(blackwell::build_and_validate_runtime(m_config, m_caps, request, overrides)),
+      m_runtime(engine_plan(blackwell::build_and_validate_runtime(m_config, m_caps, request, overrides))),
       m_token_capacity(resolve_token_capacity(m_config, m_caps, m_runtime)),
       loader(index_path),
       arena(index_path, loader, m_config, m_runtime.max_seq_len, m_runtime.num_gpu_layers,
@@ -164,7 +165,7 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
     }
 
     // KV-cache strategy from the resolved plan. Continuous (default) wraps the
-    // existing VRAMArena flow (behavior-preserving). Paged uses the bf16 CoW cache
+    // existing VRAMArena flow (behavior-preserving). Paged uses the FP32 CoW cache
     // + paged-flash kernel, with its host-mirror headroom from m_runtime.
     if (m_runtime.kv_mode == BlackwellEngine::KVCacheMode::Paged) {
         // Match the weight-offload split: layers [num_gpu_layers, num_layers) keep
@@ -186,14 +187,8 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
     // (SsmStatePool::fork_sequence) and the dedicated gated full-attention KV
     // cache, so the old "dense only" restriction is lifted. Continuous mode still
     // has no fork. derive_capabilities() filled the rest.
-    // Compressed KV is the one exception: those planes are single-sequence (no
-    // per-branch stride, no CoW), so a fork would hand the child an EMPTY
-    // full-attention history -- silently wrong rather than loudly refused. The
-    // validator already rejects require_branching/max_batch_size>1 alongside
-    // compress_kv; this closes the remaining door, where a kv_mode override alone
-    // makes the cache branching-capable.
-    m_caps.supports_cow_branching =
-        kv_mgr->supports_branching() && !m_runtime.compressed_kv;
+    m_caps.supports_cow_branching = kv_mgr->supports_branching();
+    m_caps.supports_compressed_kv = false;  // no executable deferred codec yet
 
     // Concurrent-branch capacity for the physically-snapshotted hybrid state
     // stores (the SSM recurrent/conv pool + the gated full-attention cache).
@@ -321,67 +316,10 @@ BlackwellEngine::Impl::Impl(const std::string& index_path, const blackwell::Infe
         d_QG.allocate(m_token_capacity * m_config.num_attention_heads * m_config.head_dim * 2);
         d_gate.allocate(m_token_capacity * m_config.num_attention_heads * m_config.head_dim);
 
-        if (m_runtime.compressed_kv) {
-            // TurboQuant planes INSTEAD of the fp32 slabs (docs/TURBOQUANT_KV.md).
-            // Allocated from the validated plan, once, so the decode path never
-            // allocates: codes + one fp32 scale per row + the exact window, all
-            // laid out [full-layer][kv_head][pos][...] like the cache they
-            // replace. Nothing is zeroed, unlike the fp32 cache above: the decode
-            // kernel's token loop stops at `pos`, so it never reads a slot that
-            // launch_tq_kv_append has not written.
-            using blackwell::tq::CodecMode;
-            const auto k_mode = static_cast<CodecMode>(m_runtime.tq_key_bits);
-            const auto v_mode = static_cast<CodecMode>(m_runtime.tq_value_bits);
-            const int kvh = static_cast<int>(m_config.num_key_value_heads);
-            const int dh  = static_cast<int>(m_config.head_dim);
-            const int msl = static_cast<int>(arena.get_max_seq_len());
-            const size_t layers = static_cast<size_t>(m_caps.num_full_attention_layers);
-
-            m_tq_k_code_layer_stride = blackwell::tq::code_plane_words(kvh, msl, dh, k_mode);
-            m_tq_v_code_layer_stride = blackwell::tq::code_plane_words(kvh, msl, dh, v_mode);
-            m_tq_scale_layer_stride  = blackwell::tq::scale_plane_floats(kvh, msl);
-            m_tq_exact_layer_stride  = blackwell::tq::exact_plane_floats(
-                kvh, dh, m_runtime.tq_sink_tokens, m_runtime.tq_recent_tokens);
-
-            d_tq_k_codes.allocate(layers * m_tq_k_code_layer_stride);
-            d_tq_v_codes.allocate(layers * m_tq_v_code_layer_stride);
-            d_tq_k_scale.allocate(layers * m_tq_scale_layer_stride);
-            d_tq_v_scale.allocate(layers * m_tq_scale_layer_stride);
-            if (m_tq_exact_layer_stride > 0) {
-                d_tq_exact_k.allocate(layers * m_tq_exact_layer_stride);
-                d_tq_exact_v.allocate(layers * m_tq_exact_layer_stride);
-            }
-
-            // The sign vector is cache FORMAT, not scratch: generated once from
-            // the plan's pinned seed and never regenerated.
-            std::vector<uint32_t> signs(blackwell::tq::sign_mask_words(dh));
-            blackwell::tq::fill_sign_bits(signs.data(), dh, m_runtime.tq_sign_seed);
-            d_tq_signs.allocate(signs.size());
-            CUDA_CHECK_THROW(cudaMemcpy(d_tq_signs, signs.data(),
-                                        signs.size() * sizeof(uint32_t),
-                                        cudaMemcpyHostToDevice));
-
-            d_tq_Qp.allocate(static_cast<size_t>(m_config.num_attention_heads) * dh);
-            d_tq_scratch.allocate(blackwell::tq::decode_scratch_floats(
-                m_config.num_attention_heads, m_config.head_dim,
-                blackwell::KernelLimits::kAttentionSplitKMax));
-
-            const double fp32_bytes = 2.0 * kvh * dh * sizeof(float);
-            const double tq_bytes = blackwell::tq::bytes_per_token(kvh, dh, k_mode, v_mode);
-            std::cout << "[blackwell_core] TurboQuant KV: K" << m_runtime.tq_key_bits
-                      << "/V" << m_runtime.tq_value_bits << ", exact window "
-                      << m_runtime.tq_sink_tokens << "+" << m_runtime.tq_recent_tokens
-                      << " tokens, " << tq_bytes << " B/token/layer vs " << fp32_bytes
-                      << " fp32 (" << (fp32_bytes / tq_bytes) << "x) across " << layers
-                      << " full-attention layer(s)\n";
-        } else {
-            d_full_k_cache.allocate(total);
-            d_full_v_cache.allocate(total);
-            // The KV cache is read at positions beyond what has been written yet
-            // (masked lanes) -- it must start zeroed, unlike the per-step scratch.
-            d_full_k_cache.zero();
-            d_full_v_cache.zero();
-        }
+        d_full_k_cache.allocate(total);
+        d_full_v_cache.allocate(total);
+        d_full_k_cache.zero();
+        d_full_v_cache.zero();
     }
 }
 
@@ -614,55 +552,6 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention(int layer_idx, int pos
     return EngineStatus::Success;
 }
 
-// ----------------------------------------------------------------------------
-// TurboQuant compressed full-attention for ONE token of one layer.
-// docs/TURBOQUANT_KV.md. Three launches replace the fp32 pair:
-//   append  : FWHT -> RMS -> RTN -> scatter into this layer's code planes, and
-//             refresh the exact sink/recent window
-//   project : rotate the query into the same basis (scores are exact there,
-//             because the rotation is orthogonal)
-//   decode  : online-softmax attention over the codes, with the inverse rotation
-//             folded into its reduce epilogue
-// Everything reads ctor-sized buffers; nothing here allocates. The split factor
-// comes from the same context-length ladder the uncompressed decode path uses,
-// capped by the plan.
-// ----------------------------------------------------------------------------
-void BlackwellEngine::Impl::tq_full_attention_step(int full_ord, int pos,
-                                                   const float* d_k_row,
-                                                   const float* d_v_row,
-                                                   const float* d_q_row,
-                                                   float* d_o_row) {
-    using blackwell::tq::CodecMode;
-    const auto k_codec = blackwell::tq::codec_of(static_cast<CodecMode>(m_runtime.tq_key_bits));
-    const auto v_codec = blackwell::tq::codec_of(static_cast<CodecMode>(m_runtime.tq_value_bits));
-
-    const int Hq  = (int)m_config.num_attention_heads;
-    const int Hkv = (int)m_config.num_key_value_heads;
-    const int Dh  = (int)m_config.head_dim;
-    const int msl = (int)arena.get_max_seq_len();
-    const int sink = m_runtime.tq_sink_tokens;
-    const int recent = m_runtime.tq_recent_tokens;
-    const size_t fo = (size_t)full_ord;
-
-    uint32_t* k_codes = d_tq_k_codes + fo * m_tq_k_code_layer_stride;
-    uint32_t* v_codes = d_tq_v_codes + fo * m_tq_v_code_layer_stride;
-    float* k_scale = d_tq_k_scale + fo * m_tq_scale_layer_stride;
-    float* v_scale = d_tq_v_scale + fo * m_tq_scale_layer_stride;
-    float* ex_k = m_tq_exact_layer_stride
-                  ? static_cast<float*>(d_tq_exact_k) + fo * m_tq_exact_layer_stride : nullptr;
-    float* ex_v = m_tq_exact_layer_stride
-                  ? static_cast<float*>(d_tq_exact_v) + fo * m_tq_exact_layer_stride : nullptr;
-
-    launch_tq_kv_append(d_k_row, d_v_row, k_codes, v_codes, k_scale, v_scale, ex_k, ex_v,
-                        pos, /*num_tokens=*/1, Hkv, Dh, msl, sink, recent,
-                        k_codec, v_codec, d_tq_signs);
-    launch_tq_project(d_q_row, d_tq_Qp, 1, Hq, Dh, d_tq_signs);
-    launch_tq_full_attention_decode(
-        d_tq_Qp, k_codes, v_codes, k_scale, v_scale, ex_k, ex_v, d_o_row, d_tq_scratch,
-        blackwell::attn::select_split_k(pos + 1, m_runtime.attention_split_k_max),
-        pos, Hq, Hkv, Dh, msl, sink, recent, k_codec, v_codec, d_tq_signs);
-}
-
 // ============================================================================
 // STAGE 2c: Qwen3.5 hybrid gated FULL-attention layer (head_dim 256). Periodic
 // softmax-attention layers of the hybrid stack. The generic step_attention_* path
@@ -719,15 +608,13 @@ EngineStatus BlackwellEngine::Impl::step_full_attention(int layer_idx, int pos, 
     // independent full-attention histories (the dedicated cache is NOT the paged
     // pool, so fork() snapshots it separately; see Impl::fork).
     const int fo = m_full_layer_index[layer_idx];
-    if (m_runtime.compressed_kv) {
-        // Compressed planes are single-sequence (the validator rejects branching
-        // with compress_kv), so there is no per-branch offset to apply here.
-        tq_full_attention_step(fo, pos, d_K, d_V, d_Q, d_Attn_out);
-    } else {
+    {
         const size_t seq_off = (size_t)seq_id * m_full_kv_seq_stride;
         float* d_k_cache = d_full_k_cache + seq_off + (size_t)fo * m_full_kv_layer_stride;
         float* d_v_cache = d_full_v_cache + seq_off + (size_t)fo * m_full_kv_layer_stride;
         const int msl = (int)arena.get_max_seq_len();
+        kv_mgr->reads.original(d_k_cache, seq_id, layer_idx, kv_mgr->decoder(seq_id).step(),
+                               pos, 1, pos + 1, blackwell::kv::Residency::Vram);
         launch_kv_append(d_K, d_V, d_k_cache, d_v_cache, pos, Hkv, Dh, msl);
         launch_full_attention_decode(d_Q, d_k_cache, d_v_cache, d_Attn_out, pos,
                                      Hq, Hkv, Dh, msl);
@@ -871,8 +758,7 @@ static void require_branching(const ModelCapabilities& caps, const char* op) {
             std::string("BlackwellEngine::") + op + ": the loaded model does not support "
             "CoW branching (Continuous KV mode — construct with KVCacheMode::Paged for "
             "branching; hybrid SSM models fork via physical state snapshot, but still "
-            "require Paged mode; and compressed KV (compress_kv) is single-sequence "
-            "whatever the mode — its code planes have no per-branch slice).");
+            "require Paged mode).");
 }
 
 // Clone every per-sequence state store parent owns into child. This is the single
@@ -951,6 +837,7 @@ void BlackwellEngine::reset_state(int seq_id) {
     // its branch capacity. reset() is stream-0 (the compute stream) ordered, so it
     // composes with the subsequent decode kernels without an extra device sync.
     impl->ssm_state->reset(seq_id);
+    impl->kv_mgr->decoder(seq_id).truncate(0);
 }
 
 void BlackwellEngine::release_sequence(int seq_id) {
@@ -976,7 +863,7 @@ int BlackwellEngine::branch_capacity() const noexcept { return pImpl->m_branch_c
 // only the KV appended along the way matters and the vocab-size lm_head GEMV
 // (the single largest GEMV in the model) is skipped per prompt token.
 // ============================================================================
-EngineStatus BlackwellEngine::Impl::run_token(int token_id, int pos, int seq_id, bool want_logits) {
+EngineStatus BlackwellEngine::Impl::run_token(int token_id, int pos, int seq_id, bool want_logits, Step step) {
     auto* impl = this;
     const size_t max_seq_len = impl->arena.get_max_seq_len();
     if (pos < 0 || static_cast<size_t>(pos) >= max_seq_len) {
@@ -994,7 +881,10 @@ EngineStatus BlackwellEngine::Impl::run_token(int token_id, int pos, int seq_id,
     // sequence's block table, and (groundwork) ensures it is GPU-resident -- so
     // decoding any forked branch is just forward(..., seq_id). The continuous
     // manager accepts only seq_id 0.
+    auto& history = kv_mgr->decoder(seq_id);
+    history.begin(pos, 1, step, !!ssm_state);
     impl->kv_mgr->prepare_decode_step(seq_id, pos);
+    if (ssm_state && pos == 0 && step != Step::Decode) ssm_state->reset(seq_id);
 
     const int num_layers = static_cast<int>(impl->m_config.num_layers);
     for (int i = 0; i < num_layers; ++i) {
@@ -1030,6 +920,8 @@ EngineStatus BlackwellEngine::Impl::run_token(int token_id, int pos, int seq_id,
 
     if (want_logits)
         ENGINE_TRY(impl->step_final_ops());
+    CUDA_CHECK_RETURN(cudaGetLastError());
+    history.complete();
     return EngineStatus::Success;
 }
 
@@ -1037,21 +929,13 @@ EngineStatus BlackwellEngine::Impl::run_token(int token_id, int pos, int seq_id,
 // Batched prefill: one forward pass over num_tokens prompt tokens. Mirrors
 // run_token's generic dense path but every stage is widened to num_tokens rows,
 // staged contiguously in the m_token_capacity-sized activation/scratch buffers.
-// The heavy projections run through the dispatcher's num_tokens path (Tensor-
-// Core GEMM for BF16, per-row GEMV sweep for the quantized checkpoints); the
-// paged-flash attention runs the full BLOCK_M-tile prefill kernel. Only the
-// small per-channel epilogues (QKV bias) loop over rows.
-//
-// This is the drop-in the coordinator (run_delta) calls instead of sweeping
-// run_token token-by-token; numerically it reproduces that sweep (the quantized
-// projections are the SAME GEMV per row, RoPE/append/attention the same kernels
-// per position), so a batched prompt and a single-token prompt land on the same
-// logits. Dense uniform full-attention runs the pipeline below; SSM / gated-full
-// hybrid models delegate to run_chunk_hybrid (chunked delta rule) at the top.
+// Each row uses its absolute causal position. Only the final successful tile
+// publishes the prompt for decode, independently of whether logits were requested.
+// Hybrid models delegate to run_chunk_hybrid below.
 // ============================================================================
 EngineStatus BlackwellEngine::Impl::run_chunk(const int* token_ids, int start_pos,
                                               int num_tokens, int seq_id,
-                                              bool want_logits) {
+                                              bool want_logits, bool final_chunk) {
     const size_t H   = m_config.hidden_dim;
     const size_t msl = arena.get_max_seq_len();
     if (num_tokens <= 0 || token_ids == nullptr) return EngineStatus::InvalidArgument;
@@ -1061,16 +945,24 @@ EngineStatus BlackwellEngine::Impl::run_chunk(const int* token_ids, int start_po
                   << " (caller must tile the delta)\n";
         return EngineStatus::InvalidArgument;
     }
-    if (start_pos < 0 || static_cast<size_t>(start_pos + num_tokens) > msl) {
+    if (start_pos < 0 || static_cast<size_t>(start_pos) + num_tokens > msl) {
         std::cerr << "[blackwell_core] run_chunk: positions [" << start_pos << ", "
-                  << (start_pos + num_tokens) << ") exceed KV capacity " << msl << "\n";
+                  << (int64_t(start_pos) + num_tokens) << ") exceed KV capacity " << msl << "\n";
         return EngineStatus::InvalidArgument;
     }
+    auto& history = kv_mgr->decoder(seq_id);
+    history.begin(start_pos, num_tokens, final_chunk ? Step::FinalPrefill : Step::Prefill, !!ssm_state);
+    if (ssm_state && start_pos == 0) ssm_state->reset(seq_id);
+
     // Hybrid (SSM / gated full-attention) models take the dedicated chunked path:
     // the generic dense body below cannot express the linear-attention recurrence
     // or the head_dim-256 gated cache. Dense uniform full-attention falls through.
-    if (m_caps.requires_ssm_subsystem || m_config.attn_output_gate)
-        return run_chunk_hybrid(token_ids, start_pos, num_tokens, seq_id, want_logits);
+    if (m_caps.requires_ssm_subsystem || m_config.attn_output_gate) {
+        ENGINE_TRY(run_chunk_hybrid(token_ids, start_pos, num_tokens, seq_id, want_logits));
+        CUDA_CHECK_RETURN(cudaGetLastError());
+        history.complete();
+        return EngineStatus::Success;
+    }
 
     const bool fp16_w = half_weights_are_fp16(m_config);
 
@@ -1196,6 +1088,8 @@ EngineStatus BlackwellEngine::Impl::run_chunk(const int* token_ids, int start_po
         if (fp16_w) launch_fp16_gemv_kernel(d_head_w, d_X_norm, d_logits, m_config.vocab_size, H);
         else        launch_bf16_gemv_kernel(d_head_w, d_X_norm, d_logits, m_config.vocab_size, H);
     }
+    CUDA_CHECK_RETURN(cudaGetLastError());
+    history.complete();
     return EngineStatus::Success;
 }
 
@@ -1411,9 +1305,7 @@ EngineStatus BlackwellEngine::Impl::step_linear_attention_chunk(int layer_idx, i
 // causal attention over the (head, token) grid, gate, o_proj. Each reproduces
 // step_full_attention bitwise -- the per-token sweep this used to run was not
 // expressing a dependency, only paying 8 launches a token for it (P6,
-// docs/PERF_QWEN35_HYBRID.md). The compressed-KV append is the one stage that
-// genuinely stays per token; the comment at it says why. seq_id selects the
-// branch's slice of the dedicated cache.
+// docs/PERF_QWEN35_HYBRID.md).
 // ----------------------------------------------------------------------------
 EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int start_pos,
                                                               int num_tokens, int seq_id) {
@@ -1444,16 +1336,11 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
     dispatcher.forward(sa + "v_proj", d_X_norm, d_V,  kv_dim,    hidden, nullptr, N);
     }
 
-    // Per-branch slice of the dedicated gated full-attention KV cache. Under
-    // compressed KV these stay null: the planes are single-sequence and the
-    // per-token loop below routes through tq_full_attention_step instead.
     const int fo = m_full_layer_index[layer_idx];
     const size_t seq_off = (size_t)seq_id * m_full_kv_seq_stride;
-    float* d_k_cache = m_runtime.compressed_kv ? nullptr
-                     : static_cast<float*>(d_full_k_cache) + seq_off
+    float* d_k_cache = static_cast<float*>(d_full_k_cache) + seq_off
                        + (size_t)fo * m_full_kv_layer_stride;
-    float* d_v_cache = m_runtime.compressed_kv ? nullptr
-                     : static_cast<float*>(d_full_v_cache) + seq_off
+    float* d_v_cache = static_cast<float*>(d_full_v_cache) + seq_off
                        + (size_t)fo * m_full_kv_layer_stride;
     const int msl = (int)arena.get_max_seq_len();
 
@@ -1483,24 +1370,13 @@ EngineStatus BlackwellEngine::Impl::step_full_attention_chunk(int layer_idx, int
     //    is one launch over a (head, token) grid -- which also multiplies this
     //    kernel's block count by N, and it was the chief underoccupied kernel on
     //    this path (16 blocks on 48 SMs per token).
-    //
-    //    The compressed-KV path keeps the sweep. Its append is a ring write into
-    //    an exact window plus a per-row codec, so a batched append would alias
-    //    inside the window; nothing here forces that, and compressed KV is a
-    //    decode-side feature (docs/TURBOQUANT_KV.md).
     { PROF_SCOPE("pf fa.attend");
-    if (m_runtime.compressed_kv) {
-        for (int t = 0; t < N; ++t) {
-            tq_full_attention_step(fo, start_pos + t,
-                                   d_K + (size_t)t * kv_dim, d_V + (size_t)t * kv_dim,
-                                   d_Q + (size_t)t * q_dim, d_Attn_out + (size_t)t * q_dim);
-        }
-    } else {
-        launch_kv_append_batched(d_K, d_V, d_k_cache, d_v_cache, start_pos,
-                                 Hkv, Dh, msl, N);
-        launch_full_attention_decode_batched(d_Q, d_k_cache, d_v_cache, d_Attn_out,
-                                             start_pos, Hq, Hkv, Dh, msl, N);
-    }
+    kv_mgr->reads.original(d_k_cache, seq_id, layer_idx, kv_mgr->decoder(seq_id).step(),
+                           start_pos, N, start_pos + N, blackwell::kv::Residency::Vram);
+    launch_kv_append_batched(d_K, d_V, d_k_cache, d_v_cache, start_pos,
+                             Hkv, Dh, msl, N);
+    launch_full_attention_decode_batched(d_Q, d_k_cache, d_v_cache, d_Attn_out,
+                                         start_pos, Hq, Hkv, Dh, msl, N);
     launch_gate_sigmoid_mul(d_Attn_out, d_gate, (int)((size_t)N * q_dim));
     }
 
@@ -1574,6 +1450,13 @@ EngineStatus BlackwellEngine::Impl::run_decode_batch(const int* token_ids, const
     // fork-shared boundary pages) + stage the per-sequence device arrays. May
     // throw on an unknown seq id / KV gap -- the forward_batch facade owns that
     // exception-tier boundary (like run_chunk delegating to the coordinator).
+    for (int b = 0; b < batch_size; ++b) {
+        kv_mgr->decoder(seqs[b]).validate(positions[b], Step::Decode);
+        for (int j = 0; j < b; ++j)
+            if (seqs[b] == seqs[j]) return EngineStatus::InvalidArgument;
+    }
+    for (int b = 0; b < batch_size; ++b)
+        kv_mgr->decoder(seqs[b]).begin(positions[b], 1, Step::Decode);
     kv_mgr->prepare_decode_batch(seqs, positions, batch_size);
 
     const size_t q_dim  = m_config.num_attention_heads * m_config.head_dim;
@@ -1691,6 +1574,7 @@ EngineStatus BlackwellEngine::Impl::run_decode_batch(const int* token_ids, const
     }
     CUDA_CHECK_RETURN(cudaMemcpy(out_next_tokens, d_next_token, batch_size * sizeof(int),
                                  cudaMemcpyDeviceToHost));
+    for (int b = 0; b < batch_size; ++b) kv_mgr->decoder(seqs[b]).complete();
     return EngineStatus::Success;
 }
 
@@ -1754,22 +1638,24 @@ blackwell::EngineStatus BlackwellEngine::prefill_status(const int* token_ids, in
     if (!token_ids || !next_token || num_tokens <= 0) return EngineStatus::InvalidArgument;
     try {
         auto* impl = pImpl.get();
-        // capacity 1 (Continuous, or batch=1 dense) => the run_token branch below
-        // for every token; > 1 (Paged dense) => 64-token tiles through run_chunk.
-        const size_t cap = std::max<size_t>(1, impl->m_token_capacity);
+        if (start_pos < 0 || size_t(start_pos) + num_tokens > impl->arena.get_max_seq_len())
+            return EngineStatus::InvalidArgument;
+        // A wide activation arena does not imply a chunk-capable KV store.
+        const size_t cap = impl->m_runtime.kv_mode == KVCacheMode::Continuous
+            ? 1 : std::max<size_t>(1, impl->m_token_capacity);
         int consumed = 0;
         while (consumed < num_tokens) {
             const int n = static_cast<int>(
                 std::min<size_t>(cap, static_cast<size_t>(num_tokens - consumed)));
             // Only the final token of the final tile needs logits; every earlier
             // pass skips step_final_ops entirely.
-            const bool want_logits = (consumed + n == num_tokens);
+            const bool final_chunk = (consumed + n == num_tokens);
             if (n == 1) {
                 ENGINE_TRY(impl->run_token(token_ids[consumed], start_pos + consumed, seq_id,
-                                           want_logits));
+                                           final_chunk, final_chunk ? Step::FinalPrefill : Step::Prefill));
             } else {
                 ENGINE_TRY(impl->run_chunk(token_ids + consumed, start_pos + consumed, n,
-                                           seq_id, want_logits));
+                                           seq_id, /*want_logits=*/final_chunk, final_chunk));
             }
             consumed += n;
         }

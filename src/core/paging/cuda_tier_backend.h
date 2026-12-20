@@ -94,6 +94,9 @@ public:
 
     // -- demotions (synchronous on return) -----------------------------------
     void vram_to_ram(PageId phys, int ram_slot) override {
+        // Demotion reads pages produced on stream zero, including host spills.
+        CUDA_CHECK_THROW(cudaEventRecord(m_evt, nullptr));
+        CUDA_CHECK_THROW(cudaStreamWaitEvent(m_xfer, m_evt, 0));
         char* rec = ram_record(ram_slot);
         for (int l = 0; l < m_sm.num_layers(); ++l)
             m_sm.read_page(l, phys, rec_k(rec, l), rec_v(rec, l), m_xfer);

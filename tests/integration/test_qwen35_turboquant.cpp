@@ -199,6 +199,63 @@ int argmax(const std::vector<float>& v) {
     return static_cast<int>(std::max_element(v.begin(), v.end()) - v.begin());
 }
 
+TEST(Qwen35TurboQuant, RejectsReplacementOnlyCacheBeforeLoadingWeights) {
+    if (!file_exists(model_index_path())) GTEST_SKIP() << "checkpoint absent";
+    blackwell::InferenceConfig req;
+    req.max_context_length = 512;
+    blackwell::RuntimeOverrides ov;
+    ov.compress_kv = true;
+    try {
+        BlackwellEngine engine(model_index_path(), req, ov);
+        FAIL() << "legacy compressed-only store cannot serve exact prefill";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("original KV"), std::string::npos) << e.what();
+    }
+}
+
+TEST(Qwen35Hybrid, ExactPrefillDecodeAndContinuation) {
+    using blackwell::EngineStatus;
+    using namespace blackwell::kv;
+    if (!file_exists(model_index_path())) GTEST_SKIP() << "checkpoint absent";
+    BlackwellEngine engine(model_index_path(), 256, static_cast<size_t>(-1),
+                           BlackwellEngine::KVCacheMode::Paged);
+    auto& impl = *engine.get_impl();
+    auto& cache = *impl.kv_mgr;
+    std::string source;
+    const auto ids = decode_tokens(135, &source, impl.m_config.vocab_size);
+    std::vector<Read> trace;
+    cache.reads.observer = [&](const Read& read) { trace.push_back(read); };
+    int next = -1;
+    ASSERT_EQ(engine.prefill_status(ids.data(), 65, 0, 0, 1, 0, &next), EngineStatus::Success);
+    EXPECT_EQ(cache.decoder(0).published(), 65);
+    ASSERT_EQ(engine.forward_status(ids[65], 65, 0, 1, 0, &next), EngineStatus::Success);
+    ASSERT_EQ(engine.prefill_status(ids.data() + 66, 69, 66, 0, 1, 0, &next), EngineStatus::Success);
+    EXPECT_EQ(cache.decoder(0).published(), 135);
+    const int full = impl.m_caps.num_full_attention_layers;
+    ASSERT_GT(full, 0);
+    ASSERT_EQ(trace.size(), 5 * full);
+    const Step phases[] = {Step::Prefill, Step::FinalPrefill, Step::Decode,
+                           Step::Prefill, Step::FinalPrefill};
+    const int ends[] = {64, 65, 66, 130, 135};
+    for (size_t i = 0; i < trace.size(); ++i) {
+        EXPECT_EQ(trace[i].step, phases[i / full]);
+        EXPECT_EQ(trace[i].history_end, ends[i / full]);
+        EXPECT_EQ(trace[i].precision, Precision::OriginalFP32);
+        EXPECT_EQ(trace[i].backing, Residency::Vram);
+    }
+    cache.reads.observer = {};
+    auto logits = [&] {
+        std::vector<float> h(impl.m_config.vocab_size);
+        EXPECT_EQ(cudaMemcpy(h.data(), impl.d_logits, h.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost), cudaSuccess);
+        return h;
+    };
+    const auto continued = logits();
+    EXPECT_EQ(engine.prefill_status(ids.data(), 1, 136, 0, 1, 0, &next), EngineStatus::StateMismatch);
+    ASSERT_EQ(engine.prefill_status(ids.data(), 135, 0, 0, 1, 0, &next), EngineStatus::Success);
+    EXPECT_GT(cosine(continued, logits()), 0.999);
+}
+
 TEST(Qwen35TurboQuant, CompressedKvMatchesUncompressedDecode) {
     if (!file_exists(model_index_path()))
         GTEST_SKIP() << "checkpoint absent: " << model_index_path();

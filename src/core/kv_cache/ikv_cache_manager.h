@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include "precision.h"
+#include <unordered_map>
 #include <memory>
 #include <stdexcept>
 
@@ -10,7 +12,7 @@
 // stored and addressed, so the engine can run on either:
 //   * ContinuousKVManager — the legacy FP32 contiguous slab + VRAMArena layer
 //     offloading (unchanged math; the fallback / parity reference).
-//   * PagedKVManager      — the bf16 paged cache + SequenceManager (CoW fork /
+//   * PagedKVManager      — the FP32 paged cache + SequenceManager (CoW fork /
 //     rewind, paged-flash-attention kernel) for ReAct agent tree-search.
 //
 // The strategy is chosen ONCE at engine construction and never changes, so every
@@ -36,10 +38,16 @@ using SeqId = int32_t;
 
 enum class KVCacheKind {
     Continuous,   // legacy FP32 contiguous cache + offloading
-    Paged,        // bf16 paged cache + CoW SequenceManager
+    Paged,        // FP32 paged cache + CoW SequenceManager
 };
 
 class IKVCacheManager {
+public:
+    // Sequence lifetime follows the underlying store, including prefix adoption.
+    kv::ReadAudit reads;
+    kv::DecoderState& decoder(SeqId seq) { return states.at(seq); }
+protected:
+    std::unordered_map<SeqId, kv::DecoderState> states{{0, kv::DecoderState{}}};
 public:
     virtual ~IKVCacheManager() = default;
 
@@ -68,7 +76,7 @@ public:
                                   float* d_Q, float* d_K, float* d_V,
                                   float* d_O) = 0;
 
-    // Chunked variant: full Tensor-Core BLOCK_M tiles over the prefill range
+    // Chunked variant: causal queries over the prefill range
     // latched by prepare_prefill_step. d_Q/d_O are [num_tokens, q_heads, head_dim].
     virtual void attention_prefill(int layer_idx, int start_pos, int num_tokens,
                                    float* d_Q, float* d_K, float* d_V,

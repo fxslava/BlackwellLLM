@@ -125,10 +125,9 @@ struct InferenceConfig {
     int attention_split_k_max = 0;
 
     // --- compressed KV (TurboQuant; docs/TURBOQUANT_KV.md) --------------------
-    // Quantize the full-attention KV cache with FWHT -> Lloyd-Max -> RTN. Off by
-    // default, so every existing plan keeps its byte-identical fp32 cache.
-    // Implemented for the dedicated gated full-attention path (Qwen3.5) only --
-    // the validator says so rather than silently ignoring the request.
+    // Reserved for decode-only compression. The codec planner still validates
+    // geometry, but engine construction rejects true until there is an exact
+    // prefill store alongside the compressed representation.
     bool compress_kv = false;
 
     // Code width per projected coordinate, 4 or 2. Keys default to 4 and values

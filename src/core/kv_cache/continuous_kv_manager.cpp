@@ -35,6 +35,10 @@ void ContinuousKVManager::attention_decode(int layer_idx, int pos,
     float* d_layer_k_cache = m_arena.get_layer_k_cache(layer_idx);
     float* d_layer_v_cache = m_arena.get_layer_v_cache(layer_idx);
 
+    reads.original(d_layer_k_cache, 0, layer_idx, decoder(0).step(), pos, 1, pos + 1,
+                   static_cast<size_t>(layer_idx) < m_arena.num_gpu_layers()
+                       ? kv::Residency::Vram : kv::Residency::Ram);
+
     if (m_config.rope_pairing == RopePairing::Interleaved) {
         // GLM-4: the rotation pairs adjacent channels and covers only
         // [0, rotary_dim), which the fused rope+append kernel cannot express, so
@@ -88,6 +92,7 @@ void ContinuousKVManager::rewind(SeqId, int target_pos) {
     // reconcile the arena's offload high-water marks (host mirror + staging slots)
     // with target_pos so no speculative column above it leaks across the rewind.
     // (CoW branch-rewind still needs the paged manager; this is the linear rewind.)
+    decoder(0).truncate(target_pos);
     m_arena.truncate_kv(target_pos);
 }
 

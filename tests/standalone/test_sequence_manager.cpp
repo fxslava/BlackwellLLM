@@ -1,7 +1,7 @@
 // ============================================================================
 // Standalone state-machine test for the host-side paged-KV SequenceManager.
 // ============================================================================
-// Exercises the REAL SequenceManager / PageAllocator (src/paging/paged_kv_cache.h)
+// Exercises the REAL SequenceManager / PageAllocator (src/core/paging/paged_kv_cache.h)
 // — allocation, reference counting, fork (branch), lazy Copy-on-Write, and
 // rewind (backtrack) — the invariants an autonomous agent's thought branches
 // rely on to NOT corrupt each other.
@@ -14,7 +14,7 @@
 // GPU must be present.
 //
 // Build (Windows: "x64 Native Tools" prompt with CUDA on PATH/INCLUDE):
-//   nvcc -std=c++17 -arch=sm_120 tests/standalone/test_sequence_manager.cpp -o test_sequence_manager.exe
+//   nvcc -std=c++17 -arch=sm_120 -Isrc -Iinclude tests/standalone/test_sequence_manager.cpp -o test_sequence_manager.exe
 //   ./test_sequence_manager.exe
 // ----------------------------------------------------------------------------
 #include <cstdio>
@@ -23,7 +23,7 @@
 #include <vector>
 #include <cuda_runtime.h>
 
-#include "../../src/paging/paged_kv_cache.h"
+#include "../../src/core/paging/paged_kv_cache.h"
 
 using namespace blackwell::paging;
 
@@ -172,8 +172,8 @@ int main() {
         const AppendSlot a = om.reserve_append_slot(s);     // allocate block 0's page
         const int per_page = kvh * PAGE_SIZE * hd;          // 2*16*16 = 512 elems
 
-        std::vector<kv_t> pat(per_page), back(per_page, __float2bfloat16(0.f));
-        for (int i = 0; i < per_page; ++i) pat[i] = __float2bfloat16((float)(i % 37) + 0.5f);
+        std::vector<kv_t> pat(per_page), back(per_page, 0.f);
+        for (int i = 0; i < per_page; ++i) pat[i] = (float)(i % 37) + 0.50123f;
 
         kv_t* d_k = om.layer_k_pool(1);                     // layer 1's staging slab
         const size_t poff = (size_t)a.page * per_page;
@@ -186,7 +186,7 @@ int main() {
 
         int mismatches = 0;
         for (int i = 0; i < per_page; ++i)
-            if (__bfloat162float(back[i]) != __bfloat162float(pat[i])) ++mismatches;
+            if (back[i] != pat[i]) ++mismatches;
         EXPECT_EQ(mismatches, 0);   // page survived the trip through pinned host RAM
 
         // Resident layer 0: stage/spill must do nothing (and must not touch device).

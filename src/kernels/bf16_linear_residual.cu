@@ -17,6 +17,8 @@ __global__ void bf16_gemv_residual_warp_kernel(const __nv_bfloat16* __restrict__
 
     if (row >= M) return;
 
+    X += blockIdx.y * K;
+    Y_accum += blockIdx.y * M;
     const __nv_bfloat16* cur_W_row = W_bf16 + row * K;
 
     // Нативное накопление во float32 (использует аппаратные FMA инструкции CUDA)
@@ -53,14 +55,14 @@ void launch_bf16_gemv_residual_kernel(const void* d_W_bf16,
                                       const float* d_X,
                                       float* d_Y_accum,
                                       size_t M,
-                                      size_t K)
+                                      size_t K, size_t num_tokens)
 {
     int threads = 256;
     // Общее количество потоков рассчитывается так, чтобы выделить 32 потока на строку
     size_t total_threads = M * 32;
     size_t blocks = (total_threads + threads - 1) / threads;
 
-    bf16_gemv_residual_warp_kernel<<<blocks, threads>>>(
+    bf16_gemv_residual_warp_kernel<<<dim3(blocks, num_tokens), threads>>>(
         reinterpret_cast<const __nv_bfloat16*>(d_W_bf16),
         d_X, d_Y_accum, M, K
     );

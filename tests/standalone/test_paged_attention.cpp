@@ -2,12 +2,11 @@
 // Standalone math/memory oracle for the Paged Flash Attention kernel.
 // ============================================================================
 // Validates, against an unoptimized FP32 CPU reference:
-//   * the Tensor-Core (wmma) Q.K^T and P.V tiling,
-//   * the shared-memory +8 skew loads (a fault here surfaces as a CUDA error),
+//   * FP32 online softmax across warp partitions,
 //   * the block-table gather (physical pages are deliberately SCATTERED, so a
 //     wrong page id reads wrong/zero KV and blows past the epsilon),
 //   * causal + tail masking on a non-page-aligned sequence length,
-//   * the FP32 -> BF16 storage/operand precision drift (absorbed by epsilon).
+//   * the model BF16 output rounding (absorbed by epsilon).
 //
 // Self-contained: depends only on the CUDA runtime, cuda_bf16, and the kernel
 // launchers. No GoogleTest, no engine, no test fixtures.
@@ -89,7 +88,7 @@ static void cpu_paged_attention_reference(
     }
 }
 
-// Scatter logical token KV into a BF16 physical-page arena via the block table.
+// Scatter logical token KV into an FP32 physical-page arena via the block table.
 //   pool layout: kv_t[total_pages][kv_heads][PAGE_SIZE][head_dim]
 static void scatter_into_pages(
     const std::vector<float>& K_log, const std::vector<float>& V_log,
@@ -103,8 +102,8 @@ static void scatter_into_pages(
             for (int d = 0; d < head_dim; ++d) {
                 const size_t dst = (((size_t)page * kv_heads + h) * PAGE_SIZE + slot) * head_dim + d;
                 const size_t src = ((size_t)t * kv_heads + h) * head_dim + d;
-                k_pool[dst] = __float2bfloat16(K_log[src]);   // the actual FP32->BF16 quantization
-                v_pool[dst] = __float2bfloat16(V_log[src]);
+                k_pool[dst] = K_log[src];
+                v_pool[dst] = V_log[src];
             }
         }
     }
@@ -142,10 +141,10 @@ static CaseResult run_case(const char* name, bool decode,
     cpu_paged_attention_reference(Q, K_log, V_log, O_ref, num_q, q_start, seq_len,
                                   q_heads, kv_heads, head_dim);
 
-    // BF16 page arena (single layer is sufficient for the attention kernel).
+    // FP32 page arena (single layer is sufficient for the attention kernel).
     const size_t per_page = (size_t)kv_heads * PAGE_SIZE * head_dim;
-    std::vector<kv_t> hk((size_t)total_pages * per_page, __float2bfloat16(0.0f));
-    std::vector<kv_t> hv((size_t)total_pages * per_page, __float2bfloat16(0.0f));
+    std::vector<kv_t> hk((size_t)total_pages * per_page, 0.0f);
+    std::vector<kv_t> hv((size_t)total_pages * per_page, 0.0f);
     scatter_into_pages(K_log, V_log, block_table, seq_len, kv_heads, head_dim, hk, hv);
 
     // Device buffers.
@@ -200,10 +199,8 @@ int main() {
     CK(cudaGetDeviceProperties(&prop, dev));
     std::printf("Device: %s (sm_%d%d)\n\n", prop.name, prop.major, prop.minor);
 
-    // Epsilon is generous: BF16 K/V/Q quantization (~2^-8 relative) compounded
-    // over a head_dim=128 reduction plus Tensor-Core accumulation order, then a
-    // final BF16 truncation of the output. The printed max|err| is the real signal.
-    const float eps = 5e-2f;
+    // V is bounded by one. Allow one BF16 output ULP.
+    const float eps = 4e-3f;
     bool all_ok = true;
 
     // Decode: single query at a non-page-aligned length (last page tail-masked).
@@ -212,10 +209,10 @@ int main() {
     // GQA stress on the decode path (ratio 4).
     all_ok &= run_case("decode",  true,  /*seq_len=*/45,
                        /*q_heads=*/8, /*kv_heads=*/2, /*head_dim=*/128, eps, 5678).ok;
-    // Prefill: full Tensor-Core tiles, multi-tile, causal across scattered pages.
+    // Prefill: causal across scattered pages.
     all_ok &= run_case("prefill", /*decode=*/false, /*seq_len=*/40,
                        /*q_heads=*/4, /*kv_heads=*/2, /*head_dim=*/128, eps, 9012).ok;
-    // Prefill at a smaller head_dim (exercises n_dtiles != 8).
+    // Prefill at a smaller head_dim.
     all_ok &= run_case("prefill", false, /*seq_len=*/33,
                        /*q_heads=*/4, /*kv_heads=*/4, /*head_dim=*/64,  eps, 3456).ok;
 

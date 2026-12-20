@@ -342,3 +342,41 @@ TEST(PagedEngineIntegration, ContinuousModeRejectsBranching) {
     EXPECT_THROW(engine.fork(0, 1), std::runtime_error);
     EXPECT_THROW(engine.rewind(0, 0), std::runtime_error);
 }
+
+TEST(PagedEngineIntegration, PromptAfterDecodeReadsOriginalHistory) {
+    using blackwell::EngineStatus;
+    using namespace blackwell::kv;
+    using Mode = BlackwellEngine::KVCacheMode;
+    if (!file_exists(qwen_index_path())) GTEST_SKIP() << "checkpoint absent";
+    for (Mode mode : {Mode::Continuous, Mode::Paged}) {
+        BlackwellEngine engine(qwen_index_path(), 128, static_cast<size_t>(-1), mode);
+        auto& impl = *engine.get_impl();
+        auto& cache = *impl.kv_mgr;
+        const auto tokens = make_prompt(70, static_cast<int>(impl.m_config.vocab_size));
+        std::vector<Read> trace;
+        cache.reads.observer = [&](const Read& read) {
+            EXPECT_EQ(read.precision, Precision::OriginalFP32);
+            if (read.layer == 0) trace.push_back(read);
+        };
+        int next = -1;
+        ASSERT_EQ(engine.prefill_status(tokens.data(), 65, 0, 0, 1, 0, &next), EngineStatus::Success);
+        EXPECT_EQ(cache.decoder(0).published(), 65);
+        ASSERT_EQ(engine.forward_status(tokens[65], 65, 0, 1, 0, &next), EngineStatus::Success);
+        ASSERT_EQ(engine.prefill_status(tokens.data() + 66, 4, 66, 0, 1, 0, &next), EngineStatus::Success);
+        EXPECT_EQ(cache.decoder(0).published(), 70);
+        int start = 0;
+        for (const auto& read : trace) {
+            EXPECT_EQ(read.first_query, start);
+            EXPECT_EQ(read.step, start == 65 ? Step::Decode :
+                      read.history_end == 65 || read.history_end == 70 ?
+                          Step::FinalPrefill : Step::Prefill);
+            start = read.history_end;
+        }
+        EXPECT_EQ(start, 70);
+        EXPECT_EQ(cache.reads.decode_reads, impl.m_config.num_layers);
+        cache.reads.observer = {};
+        const auto continued = snapshot_logits(engine);
+        ASSERT_EQ(engine.prefill_status(tokens.data(), 70, 0, 0, 1, 0, &next), EngineStatus::Success);
+        EXPECT_LE(rel_l2(continued, snapshot_logits(engine)), 2e-2f);
+    }
+}

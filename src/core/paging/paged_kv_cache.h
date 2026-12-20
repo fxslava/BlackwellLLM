@@ -15,7 +15,7 @@
 // ============================================================================
 // Paged KV cache + Copy-on-Write sequence manager (host control plane)
 // ============================================================================
-// The GPU sees only two things per step: the bf16 page pools (one contiguous
+// The GPU sees only two things per step: the FP32 page pools (one contiguous
 // arena, indexed [layer][page][kv_head][slot][dim]) and, per active sequence,
 // a flat int32 block table + seq_len. Everything below — page ref counting,
 // fork/rewind, CoW — is pure host bookkeeping plus the occasional one-page
@@ -29,6 +29,7 @@ constexpr PageId kNullPage = -1;
 
 // One fixed-size KV slab (data lives in the device pool; this is just metadata).
 struct PhysicalPage {
+    uint64_t version = 0;
     int32_t ref_count = 0;   // # of block-table entries pointing here; 0 == free
 };
 
@@ -54,8 +55,11 @@ public:
             throw std::runtime_error("PagedKVCache: out of physical pages (OOM)");
         PageId p = m_free.top(); m_free.pop();
         m_pages[p].ref_count = 1;
+        touch(p);
         return p;
     }
+    void touch(PageId p) { m_pages[p].version = ++m_epoch; }
+    uint64_t version(PageId p) const { return m_pages.at(p).version; }
     void incref(PageId p) { ++m_pages[p].ref_count; }
     // Returns true if the page was freed (ref hit zero).
     bool decref(PageId p) {
@@ -66,6 +70,7 @@ public:
     int  free_pages()        const { return (int)m_free.size(); }
 
 private:
+    uint64_t m_epoch = 0;
     std::vector<PhysicalPage> m_pages;
     std::stack<PageId>        m_free;
 };
@@ -147,6 +152,8 @@ public:
         const int pos   = bt.length;
         const int block = pos / PAGE_SIZE;
         const int slot  = pos % PAGE_SIZE;
+        if (block >= m_max_blocks)
+            throw std::runtime_error("paged KV block table capacity exceeded");
         if ((int)bt.pages.size() == block) {
             bt.pages.push_back(m_alloc.allocate());          // fresh page, ref==1
         } else {
@@ -168,6 +175,7 @@ public:
                 bt.pages[block] = np;
             }
         }
+        m_alloc.touch(bt.pages[block]);
         ++bt.length;
         return { bt.pages[block], slot };
     }
@@ -214,6 +222,7 @@ public:
     int    length(SeqId s)            const { return m_seqs.at(s).length; }
     int    num_blocks(SeqId s)        const { return (int)m_seqs.at(s).pages.size(); }
     PageId block_page(SeqId s, int b) const { return m_seqs.at(s).pages.at(b); }
+    uint64_t page_version(PageId p) const { return m_alloc.version(p); }
     int    page_ref_count(PageId p)   const { return m_alloc.ref_count(p); }
 
     // -- prefix-cache / serialization plumbing -------------------------------
@@ -258,6 +267,8 @@ public:
         const size_t pp = per_page_elems(), bytes = pp * sizeof(kv_t);
         const size_t off = (size_t)p * pp;
         if (layer_is_offloaded(layer)) {
+            // A preceding asynchronous spill may still own the pinned bytes.
+            CUDA_CHECK_THROW(cudaStreamSynchronize(stream));
             std::memcpy(h_k, host_k_base(layer) + off, bytes);
             std::memcpy(h_v, host_v_base(layer) + off, bytes);
         } else {
@@ -269,6 +280,9 @@ public:
     }
     void write_page(int layer, PageId p, const kv_t* h_k, const kv_t* h_v,
                     cudaStream_t stream = 0) {
+        if (m_alloc.ref_count(p) != 1)
+            throw std::logic_error("cannot overwrite a shared KV page");
+        m_alloc.touch(p);
         const size_t pp = per_page_elems(), bytes = pp * sizeof(kv_t);
         const size_t off = (size_t)p * pp;
         if (layer_is_offloaded(layer)) {
@@ -292,6 +306,16 @@ public:
                                    bt.pages.size() * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream));
         return m_d_block_scratch;
+    }
+
+    // A pin addresses the backing store, never a transient layer staging slot.
+    const kv_t* original_k(int layer, PageId p) const {
+        return (layer_is_offloaded(layer) ? host_k_base(layer) : layer_k_pool(layer))
+             + (size_t)p * per_page_elems();
+    }
+    const kv_t* original_v(int layer, PageId p) const {
+        return (layer_is_offloaded(layer) ? host_v_base(layer) : layer_v_pool(layer))
+             + (size_t)p * per_page_elems();
     }
 
     bool layer_is_offloaded(int layer) const { return layer >= m_resident; }

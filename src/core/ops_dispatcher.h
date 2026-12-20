@@ -11,7 +11,7 @@
 class LinearDispatcher {
 public:
     // batched_gemm_threshold: the num_tokens crossover at/above which forward()
-    // launches the Tensor-Core batched GEMM instead of sweeping the per-row GEMV
+    // launches the batched kernel instead of sweeping the per-row GEMV
     // (RuntimeConfig::batched_gemm_threshold; validated >= 1 upstream). The engine
     // passes the resolved plan value; the default keeps stand-alone construction
     // (tests/tools) on the batch-16 crossover.
@@ -34,7 +34,7 @@ public:
     //                    [num_tokens, out_features]
     // num_tokens       - number of activation rows. 1 (default) keeps the exact,
     //                    latency-critical batch=1 GEMV paths. > 1 (batched prefill /
-    //                    true batch mode) routes BF16, AWQ, FP8 and symmetric
+    //                    true batch mode) uses FP32 GEMV for BF16 weights and routes AWQ, FP8 and symmetric
     //                    int4 to their Tensor-Core batched GEMMs; E8W5 alone
     //                    falls back to a per-row GEMV sweep (bit-identical to
     //                    batch=1), because its pack cannot feed an MMA fragment.

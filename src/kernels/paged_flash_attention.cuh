@@ -9,15 +9,10 @@
 // KV is stored in fixed-size PHYSICAL PAGES of PAGE_SIZE tokens. A sequence's
 // logical token stream is mapped to scattered physical pages by a block table
 // (int32 page ids). The kernel gathers K/V tiles through that block table and
-// runs an exact FlashAttention online-softmax pass using HW Tensor Cores
-// (nvcuda::wmma, bf16 inputs, fp32 accumulate).
-//
-// Storage dtype is bf16 (half the bytes of the legacy FP32 cache, and the
-// natural Tensor-Core operand). This is a deliberate precision change vs. the
-// FP32 contiguous cache — see the integration notes.
+// runs an FP32 online softmax over the unmodified post-RoPE projections.
 namespace blackwell { namespace paging {
-    using kv_t = __nv_bfloat16;
-    constexpr int PAGE_SIZE = 16;   // tokens per physical page (== Tensor-Core N tile)
+    using kv_t = float;
+    constexpr int PAGE_SIZE = 16;   // tokens per physical page
 }} // namespace blackwell::paging
 
 // ---------------------------------------------------------------------------
@@ -32,9 +27,6 @@ namespace blackwell { namespace paging {
 //   * d_block_table holds ceil(seq_len/PAGE_SIZE) valid page ids on device.
 
 // Single-token decode: Q is [num_q_heads, head_dim], one query at pos seq_len-1.
-// (Tensor Cores are underutilised here — only 1 of BLOCK_M rows is live — but
-// the path is exact and shares the prefill kernel; see notes for the batched
-// decode variant.)
 void launch_paged_flash_attention_decode(
     const float* d_Q,
     const blackwell::paging::kv_t* d_k_pool_layer,
@@ -53,7 +45,7 @@ void launch_paged_flash_attention_decode(
 // the whole seq_len-length prefix through the block table). A fresh full prefill
 // passes seq_len == num_q_tokens (rows at [0, num_q_tokens)); an append/chunked
 // prefill passes seq_len > num_q_tokens so the rows start at seq_len-num_q_tokens
-// and attend over the already-resident prefix. Full Tensor-Core path (BLOCK_M=16).
+// and attend over the already-resident prefix.
 void launch_paged_flash_attention_prefill(
     const float* d_Q,
     const blackwell::paging::kv_t* d_k_pool_layer,
@@ -129,9 +121,7 @@ void launch_paged_kv_append_batched_seqs(
 // blockIdx.z so sequences run concurrently; the per-sequence online-softmax math
 // is bit-for-bit the single-sequence launch_paged_flash_attention_decode, so a
 // batched step reproduces the sequential decode loop exactly (see the
-// BatchedDecodeMatchesSequential parity test). This is a NEW kernel beside the
-// single-sequence decode path (Dual-Path doctrine): the latency-critical batch=1
-// kernel is left untouched.
+// BatchedDecodeMatchesSequential parity test).
 void launch_batched_paged_flash_attention_decode(
     const float* d_Q,
     const blackwell::paging::kv_t* d_k_pool_layer,

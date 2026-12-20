@@ -55,14 +55,11 @@
 //     commit() published (nothing, on failure). The KV pages an aborted sweep
 //     already wrote die with the sequence's page references either way.
 //
-// COMPUTE processes the uncached delta in BATCHED Tensor-Core chunks
+// COMPUTE processes the uncached delta in batched chunks
 // (Impl::run_chunk): per forward pass it widens embedding / RMSNorm /
 // projections / paged-flash attention / MLP to up to Impl::m_token_capacity
-// token rows, tiling longer deltas. It reproduces the old per-token
-// Impl::run_token sweep numerically (the quantized projections are the same
-// per-row GEMV, RoPE / KV-append / attention the same kernels per position), so
-// callers see identical logits — just far fewer kernel launches. run_delta falls
-// back to the run_token sweep only for a degenerate token capacity of 1.
+// token rows, tiling longer deltas. Only the last tile publishes to decode.
+// A capacity of one uses the same precision contract via run_token.
 //
 // Scope guards (checked at construction): Paged KV mode on a DENSE uniform
 // full-attention model. Hybrid SSM checkpoints keep recurrent state outside

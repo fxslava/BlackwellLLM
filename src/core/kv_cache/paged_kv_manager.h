@@ -1,5 +1,6 @@
 #pragma once
 #include "ikv_cache_manager.h"
+#include "deferred_pages.h"
 #include "blackwell/config.h"          // ModelConfig
 #include "paging/paged_kv_cache.h"     // paging::SequenceManager
 #include "device_buffer.h"             // DeviceBuffer (batched-decode staging arrays)
@@ -9,7 +10,7 @@
 
 namespace blackwell {
 
-// Paged adapter: wraps the verified bf16 paging::SequenceManager + the
+// Paged adapter: wraps the verified FP32 paging::SequenceManager + the
 // paged-flash-attention kernel, adding Copy-on-Write fork / rewind for ReAct
 // tree-search. Decode flow (per the IKVCacheManager contract):
 //   prepare_decode_step(seq,pos)  -> reserve the append slot (CoW if the target
@@ -90,6 +91,9 @@ public:
     SeqId bind_external(paging::SeqId internal);
     void  unbind_external(SeqId engine_seq);
 
+    // Decoder-thread only. Full, completed pages may be pinned between chunks.
+    kv::Page pin_original(SeqId seq, int layer, int block);
+
     // The shared page pool + block tables. The prefix-cache substrate
     // (TieredMemoryPager, PrefixCacheManager, KVBranchSerializer) MUST be built
     // over this exact instance: its pages are the ones the attention kernels
@@ -113,7 +117,7 @@ private:
     void ensure_resident(paging::SeqId internal);
 
     const ModelConfig& m_config;
-    std::unique_ptr<paging::SequenceManager> m_seqmgr;
+    std::shared_ptr<paging::SequenceManager> m_seqmgr;
     std::unordered_map<SeqId, paging::SeqId>     m_id_map;     // engine id -> internal id
     std::unordered_map<paging::SeqId, SeqResidency> m_residency;
     SeqId m_next_external = -2;   // bind_external id source (reserved: < 0)
@@ -127,8 +131,10 @@ private:
     float m_rope_theta;
 
     // Per-token context latched by prepare_decode_step, consumed per layer.
+    SeqId          m_engine_seq = 0;
     paging::SeqId  m_active        = -1;
     const int32_t* m_block_table   = nullptr;
+    int            m_prefill_start = -1;
     int            m_seq_len       = 0;     // tokens incl. the current one
     int            m_append_page   = -1;
     int            m_append_slot   = -1;
@@ -140,6 +146,7 @@ private:
     // Batch width latched this step; 0 when no batch is active.
     int m_batch_size = 0;
     // Internal sequence ids of the active batch (row order), for stage/spill hooks.
+    std::vector<SeqId> m_batch_sequences;
     std::vector<paging::SeqId> m_batch_internal;
     // Host staging buffers filled per step, then uploaded to the device arrays.
     std::vector<int32_t> m_h_batch_block_tables;   // [batch * m_max_blocks], row-major

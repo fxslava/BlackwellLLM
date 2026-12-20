@@ -27,12 +27,12 @@
 //   [payload_off, EOF)         page-major KV payload:
 //                                for page in [0, num_pages):
 //                                  for layer in [0, num_layers):
-//                                    K blob, V blob     (page_bytes each, bf16)
+//                                    K blob, V blob     (page_bytes each, fp32)
 //
 // Page-major ordering means a PREFIX of the file is itself a valid shorter
 // branch — a truncated / partial load restores the first N pages with all
 // layers intact. Every section starts 4 KiB-aligned and page_bytes is a 4 KiB
-// multiple for all real geometries (kv_heads*16*head_dim*2), so the identical
+// multiple for all real geometries (kv_heads*16*head_dim*4), so the identical
 // format later serves sector-aligned unbuffered I/O and the DirectStorage
 // file->VRAM path (see docs/KV_PREFIX_CACHE.md) with no format change.
 //
@@ -43,13 +43,13 @@
 namespace blackwell { namespace paging {
 
 constexpr uint32_t kBkvVersion   = 1;
-constexpr uint32_t kBkvDtypeBf16 = 0;
+constexpr uint32_t kBkvDtypeFp32 = 1;
 constexpr size_t   kBkvAlign     = 4096;
 
 struct BkvHeader {
     char     magic[8];          // "BLKWLKV1"
     uint32_t version;
-    uint32_t dtype;             // kBkvDtypeBf16
+    uint32_t dtype;             // kBkvDtypeFp32
     uint32_t page_size;         // tokens per page (PAGE_SIZE)
     uint32_t num_layers;
     uint32_t num_kv_heads;
@@ -95,7 +95,7 @@ public:
         BkvHeader h{};
         std::memcpy(h.magic, "BLKWLKV1", 8);
         h.version           = kBkvVersion;
-        h.dtype             = kBkvDtypeBf16;
+        h.dtype             = kBkvDtypeFp32;
         h.page_size         = PAGE_SIZE;
         h.num_layers        = (uint32_t)m_sm.num_layers();
         h.num_kv_heads      = (uint32_t)m_sm.num_kv_heads();
@@ -146,7 +146,7 @@ public:
         f.read((char*)&h, sizeof(h));
         if (!f || std::memcmp(h.magic, "BLKWLKV1", 8) != 0)
             throw std::runtime_error("bkv load: bad magic in " + path);
-        if (h.version != kBkvVersion || h.dtype != kBkvDtypeBf16)
+        if (h.version != kBkvVersion || h.dtype != kBkvDtypeFp32)
             throw std::runtime_error("bkv load: unsupported version/dtype");
         if (h.model_hash != m_model_hash)
             throw std::runtime_error("bkv load: model_hash mismatch (foreign checkpoint)");

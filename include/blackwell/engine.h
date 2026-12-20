@@ -35,11 +35,8 @@ struct ModelCapabilities {
     bool is_hybrid              = false;  // mixes Full and Linear attention layers
     int  num_full_attention_layers   = 0;
     int  num_linear_attention_layers = 0;
-    // TurboQuant compressed KV (docs/TURBOQUANT_KV.md) can serve this model's
-    // attention layers. Coarse topology gate only -- it says the dedicated gated
-    // full-attention path is in use and its head_dim is one the code planes can
-    // address; the per-width kernel limits are checked by
-    // build_and_validate_runtime against the requested bit widths.
+    // derive_capabilities tests codec geometry only. The live engine reports
+    // false until it supports separate original and decode representations.
     bool supports_compressed_kv = false;
 };
 
@@ -73,7 +70,7 @@ public:
 
     // KV-cache strategy selected at construction:
     //   Continuous - legacy FP32 contiguous cache + layer offloading (default).
-    //   Paged      - bf16 paged cache with Copy-on-Write fork / rewind.
+    //   Paged      - FP32 paged cache with Copy-on-Write fork / rewind.
     enum class KVCacheMode { Continuous, Paged };
 
     // num_gpu_layers: how many leading transformer layers keep their weights /
@@ -134,6 +131,9 @@ public:
     // harness or a UI can call this unconditionally for a prompt and get the best
     // path the loaded configuration supports.
     //
+    // Every chunk consumes the original causal prefix. Missing original KV
+    // returns StateMismatch. Retry from zero or restore an exact snapshot.
+    // The final successful chunk publishes the history for decode.
     // RUNTIME tier, like forward_status: noexcept, reports by EngineStatus. A
     // faulted prefill leaves the KV cache truncated at whatever it managed to
     // append, so the caller must re-prefill (or rewind) rather than decode on.

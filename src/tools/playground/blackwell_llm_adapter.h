@@ -75,7 +75,7 @@ public:
     // This is the SLOW call (DirectStorage weight streaming, VRAM allocation);
     // ModelService runs it on a background thread. Throws on failure.
     //
-    // use_paged_attention: when true the engine is built with the bf16 Paged KV
+    // use_paged_attention: when true the engine is built with the FP32 Paged KV
     // cache (Copy-on-Write fork/rewind, branching support); the default keeps the
     // legacy FP32 continuous cache. This is an engine-construction choice fixed at
     // load time, not a per-generate sampling parameter.
