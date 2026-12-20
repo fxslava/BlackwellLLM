@@ -6,13 +6,17 @@ the *shape* behind them.
 
 ## Qwen4 draft execution reference
 
+For this branch start with [Wave 5 launch profiles and session limits](wave5/WAVE5_INTEGRATION.md).
+See [admission decisions](wave5/WAVE5_ACCEPTANCE.md) and [reproduction](wave5/WAVE5_REPRO.md).
+The Wave 4 materials below describe the historical baseline.
+
 The [interactive CLI guide](wave4/cli.md) and [InferenceSession API](wave4/api.md)
 cover the existing local C++ tier. Start with the [C++20 example](wave4/session_example.cpp).
 For implementation details see [prefill execution and diagrams](wave4/execution.md),
 [expert placement and transfer timelines](wave4/residency.md),
 [memory planning](wave4/memory.md), [performance and tuning](wave4/performance.md)
 [architecture decisions](wave4/decisions.md) and the [integration handoff](handoffs/qsa-wave4-integration.md). Draft support defaults off.
-The experimental 384-position chat guard and public release gates still apply.
+The 384-position guard was specific to Wave 4. Public release remains blocked on model parity and quality.
 
 ## The one-paragraph map
 
