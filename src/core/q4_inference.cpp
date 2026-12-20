@@ -48,7 +48,11 @@ public:
           chat_(config.model_dir), weights_(checked_model_path(config,chat_)),
           session_(static_cast<int>(config.max_context_length),
                    config.q4->arithmetic == ArithmeticMode::bf16 ? Arithmetic::bf16 : Arithmetic::ordered,
-                   cache_mode(config.q4->kv),config.q4->chunk,config.q4->batched_prefill) {
+                   cache_mode(config.q4->kv),
+                   config.q4->batched_prefill ? config.q4->prefill_width : config.q4->chunk,
+                   config.q4->batched_prefill,
+                   config.q4->prefill_mode == PrefillMode::wide ? QsaPath::pointer : QsaPath::normal,
+                   true,config.q4->chunk) {
         const auto& p = *config.q4;
         reader_.configure(weights_.parts,ple_mode(p.ple),p.ple_bytes);
         MEMORYSTATUSEX host{};
@@ -60,6 +64,9 @@ public:
         Cache::Preload source{TextWeights::records,256,Nvfp4Record::raw,TextWeights::bank,
             [this](size_t i,std::span<uint8_t> dst) { weights_.preload(i,dst); }};
         Cache::MigrationConfig migration{p.protection,p.slots*Nvfp4Record::stride};
+        migration.replicate = p.residency == ExpertResidency::replicated;
+        migration.stream_layers = p.transfer == ExpertTransfer::eager || p.transfer == ExpertTransfer::late;
+        migration.eager = p.transfer == ExpertTransfer::eager;
         HybridConfig hybrid{mode_,8,p.teams,p.threads};
         experts_ = std::make_unique<ExclusiveExperts>(source,p.slots,migration,hybrid);
         weights_.release_preload();
@@ -86,18 +93,10 @@ public:
         GenerationResult turn;
         turn.prompt_tokens = ids.size();
         auto check = [&] { if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 turn"); };
+        const auto& plan = *config_.q4;
+        Generation::Timing timing{plan.diagnostics};
+        const auto before = plan.diagnostics ? experts_->stats() : moe::CacheStats{};
         const auto start = Clock::now();
-        auto ready = start;
-        size_t rows = 0;
-        // A typed exception triggers Generation's history replay. Never turn
-        // a device error or a failed replay into a successful cancellation.
-        auto trace = [&](int,const char* op,const void*,size_t) {
-            check();
-            if (std::string_view(op) == "logits" && ++rows == ids.size()) {
-                CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
-                ready = Clock::now();
-            }
-        };
         try {
             check();
             const auto result = generation_->generate(ids,config_.max_new_tokens,[&](uint32_t token) {
@@ -106,7 +105,7 @@ public:
                 turn.text += bytes;
                 if (stream) stream(token,bytes);
                 check();
-            },stop,trace,mode_,mode_,{},config_.temperature,config_.top_p,config_.top_k,config_.seed);
+            },stop,{},mode_,mode_,{},config_.temperature,config_.top_p,config_.top_k,config_.seed,&timing);
             closed_ = result.eos && result.terminal == 248046;
             turn.eos = result.eos;
             turn.generated_tokens = result.tokens.size();
@@ -115,8 +114,28 @@ public:
             cancelled.cancelled = true;
             return cancelled;
         }
-        turn.prefill_ms = std::chrono::duration<double,std::milli>(ready-start).count();
-        turn.decode_ms = std::chrono::duration<double,std::milli>(Clock::now()-ready).count();
+        using Ms = std::chrono::duration<double,std::milli>;
+        turn.prefill_ms = Ms(timing.ready-start).count();
+        turn.decode_ms = Ms(Clock::now()-timing.ready).count();
+        if (plan.diagnostics) {
+            const auto& mid = timing.prefilled;
+            const auto after = experts_->stats();
+            turn.physical_width = (std::min)({ids.size(),plan.chunk,plan.prefill_width});
+            turn.ttft_ms = Ms(timing.selected-start).count();
+            turn.first_decode_ms = timing.first_decode_ms;
+            turn.prefill_hits = mid.hits-before.hits;
+            turn.prefill_misses = mid.misses-before.misses;
+            turn.prefill_saved = mid.grouped_savings-before.grouped_savings;
+            turn.prefill_upload = mid.upload_bytes-before.upload_bytes;
+            turn.prefill_download = mid.download_bytes-before.download_bytes;
+            turn.stream_bytes = mid.stream_bytes-before.stream_bytes;
+            turn.stream_useful_bytes = mid.stream_useful_bytes-before.stream_useful_bytes;
+            turn.stream_wait_ns = mid.stream_wait_ns-before.stream_wait_ns;
+            turn.decode_hits = after.hits-mid.hits;
+            turn.decode_misses = after.misses-mid.misses;
+            turn.decode_upload = after.upload_bytes-mid.upload_bytes;
+            turn.decode_download = after.download_bytes-mid.download_bytes;
+        }
         return turn;
     }
 };

@@ -23,6 +23,14 @@ struct GenerationResult {
     bool eos = false;
     bool cancelled = false;
     std::string text;
+    // Qwen4 diagnostics, zero on cancellation or when disabled. Width is the
+    // largest actual decoder tile. TTFT ends at the first token selection.
+    size_t physical_width = 0;
+    double ttft_ms = 0, first_decode_ms = 0;
+    size_t prefill_hits = 0, prefill_misses = 0, prefill_saved = 0;
+    size_t prefill_upload = 0, prefill_download = 0;
+    size_t stream_bytes = 0, stream_useful_bytes = 0, stream_wait_ns = 0;
+    size_t decode_hits = 0, decode_misses = 0, decode_upload = 0, decode_download = 0;
 };
 
 // In-process C++ API. One session owns one model and one conversation.
