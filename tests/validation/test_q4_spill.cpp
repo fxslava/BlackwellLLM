@@ -1,0 +1,213 @@
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "common/cuda_test_utils.h"
+#include "core/q4_cache.h"
+#include <numeric>
+
+namespace {
+using namespace blackwell::qwen4;
+namespace kv = blackwell::kv;
+using Q4Spill = test_utils::CudaTest;
+
+TEST(Q4SpillPlan, FixedStagingAndReplicaGrowth) {
+    auto plan = [](int capacity,size_t slots) {
+        return SpillStore::estimate(capacity,slots);
+    };
+    EXPECT_THROW(plan(128,0),std::invalid_argument);
+    EXPECT_THROW(plan(128,655361),std::invalid_argument);
+    EXPECT_THROW(plan(1048577,128),std::invalid_argument);
+    auto a = plan(65536,1), b = plan(65536,129), c = plan(1048576,129);
+    EXPECT_EQ(b.host,a.host);
+    EXPECT_EQ(b.pinned,a.pinned);
+    EXPECT_EQ(b.device-a.device,128*32768);
+    EXPECT_EQ(c.device,b.device);
+    EXPECT_GE(c.host,1048576ull*10*2048);
+    EXPECT_LT(c.pinned,32ull<<20);
+}
+
+// Force the same physical slot through alternating logical layers and
+// pages. Check all 32768 bytes, including arbitrary BF16 NaN bit patterns.
+TEST_F(Q4Spill, DirtyAppendRepeatedCleanEvictionAndRollback) {
+    constexpr int n=48;
+    CudaVector<int> ids(2051);
+    CudaVector<kv::PageView> table(3);
+    int status=0;
+    for (bool async : {false,true}) {
+        SpillStore store(n,1,async);
+        for (int epoch=1;epoch<=2;++epoch) {
+            store.reset();
+            const auto prior=store.stats();
+            std::vector<uint8_t> data(10*32*2048);
+            std::mt19937 rng(1034+epoch);
+            for (auto& b:data) b=uint8_t(rng());
+            int start=0;
+            for (int rows:{13,19}) {
+                store.begin(start,rows);
+                EXPECT_THROW(store.resize(129),std::invalid_argument);
+                for (int layer=0;layer<10;++layer) {
+                    for (int i=start;i<start+rows;++i) {
+                        auto* dst=store.append(layer,i);
+                        CUDA_CHECK_THROW(cudaMemcpy(dst,data.data()+(layer*32+i)*2048,
+                                                   2048,cudaMemcpyHostToDevice));
+                    }
+                }
+                store.seal();
+                CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+                store.commit(&status);
+                start+=rows;
+            }
+            const auto written=store.stats();
+            EXPECT_EQ(written.d2h-prior.d2h,data.size());
+            for (int round=0;round<6;++round) {
+                if (round==2) store.resize(129);
+                if (round==3) store.resize(1);
+                int page=round%2;
+                std::vector<int> selected(2051,-1);
+                selected[0]=16*page;
+                selected[1]=16*page+15;
+                selected[2]=16*page;
+                ids.upload(selected);
+                store.begin(start,1);
+                for (int layer=0;layer<10;++layer) {
+                    store.prefetch(layer);
+                    auto* dst=store.append(layer,start);
+                    CUDA_CHECK_THROW(cudaMemset(dst,epoch,2048));
+                    PagedAttention op{start,1,n,16,{table,3},{},{ids,2051},{},{},kv::Phase::decode,{}};
+                    store.attend(layer,op,table.d_ptr,[&](PagedAttention view,float*) {
+                        std::vector<kv::PageView> views;
+                        table.download(views);
+                        ASSERT_TRUE(view.sparse);
+                        ASSERT_NE(views[page].data,nullptr);
+                        ASSERT_EQ(views[page].rows,16);
+                        std::vector<uint8_t> actual(32768);
+                        CUDA_CHECK_THROW(cudaMemcpy(actual.data(),views[page].data,actual.size(),
+                                                    cudaMemcpyDeviceToHost));
+                        EXPECT_EQ(0,std::memcmp(actual.data(),data.data()+(layer*2+page)*32768,32768));
+                    });
+                }
+                store.seal();
+                CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+                store.commit(&status);
+                ++start;
+            }
+            EXPECT_GT(store.stats().evictions,prior.evictions);
+            EXPECT_EQ(store.stats().d2h-written.d2h,60*2051*sizeof(int));
+            store.begin(start,1);
+            store.prefetch(0);
+            EXPECT_TRUE(store.cancel());
+            store.begin(start,1);
+            EXPECT_TRUE(store.cancel());
+            if (async) EXPECT_GT(store.stats().prefetches,prior.prefetches);
+        }
+    }
+}
+
+TEST_F(Q4Spill, ExactResidentVsOverflowAndNormalRestore) {
+    constexpr int cap=128;
+    CudaVector<float> k(64*512),v(64*512),q(64*4096),gate(64*4096);
+    CudaVector<float> out(64*4096),scratch(64*8720/4);
+    CudaVector<int> ids(64*2051);
+    q.upload(test_utils::random_uniform(64*4096,34));
+    gate.upload(test_utils::random_uniform(64*4096,35));
+    for (int slots:{1,8,128}) for (bool async:{false,true}) {
+        QsaCache resident(cap,KvMode::gpu,QsaPath::pointer);
+        QsaCache spill(cap,KvMode::ram,QsaPath::pointer,slots,async);
+        int start=0;
+        for (int rows:{15,1,16,5,64,1}) {
+            const auto phase=rows==1 ? kv::Phase::decode : kv::Phase::prefill;
+            resident.begin(start,rows,phase);
+            spill.begin(start,rows,phase);
+            for (int layer=0; layer<10; ++layer) {
+                std::vector<int> selection(64*2051,-1);
+                for (int i=0;i<rows;++i) {
+                    int pos=start+i;
+                    for (int j=0;j<=pos;++j) selection[i*2051+j]=pos-j;
+                    selection[i*2051+2010]=pos+1;
+                    selection[i*2051+2050]=pos;
+                }
+                ids.upload(selection);
+                k.upload(test_utils::random_uniform(64*512,start*77+layer));
+                v.upload(test_utils::random_uniform(64*512,start*37+layer+195));
+                auto run=[&](QsaCache& cache) {
+                    cache.prefetch(layer);
+                    if (rows==1) cache.attend(layer,start,k,v,q,ids,gate,out);
+                    else cache.connected(layer,start,rows,k,v,q,ids,gate,out,
+                         {scratch.d_ptr,scratch.num_elements},
+                         rows==64 ? QsaPath::intra_heads : QsaPath::pointer);
+                    CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+                    std::vector<float> result;
+                    out.download(result);
+                    return result;
+                };
+                auto expected=run(resident);
+                out.upload(std::vector<float>(64*4096,-100.f));
+                auto actual=run(spill);
+                ASSERT_EQ(0,std::memcmp(actual.data(),expected.data(),rows*4096*sizeof(float)))
+                    << start << " layer " << layer << " slots " << slots << " async " << async;
+            }
+            resident.seal();
+            spill.seal();
+            CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+            resident.commit();
+            spill.commit();
+            start+=rows;
+        }
+        const auto t=spill.stats();
+        EXPECT_EQ(t.requests,t.faults+t.hits);
+        EXPECT_GT(t.faults,0u);
+        if (slots==1) EXPECT_GT(t.tiled_queries,0u);
+        if (slots==128) EXPECT_GT(t.hits,0u);
+    }
+}
+
+// Compare a dense set of 2051 IDs and a set with holes, duplicates and
+// masked future positions at short and long positions. Shifting by multiples
+// of 65536 preserves causal membership, physical order and reduction residues.
+TEST_F(Q4Spill, HighPositionBitsPreserveResiduesAndGather) {
+    constexpr int n=3, cap=1048576, total=2051;
+    CudaVector<float> q(n*4096),gate(n*4096),out(n*4096),scratch(n*74768/4);
+    CudaVector<int> ids(n*total),invalid(1);
+    CudaVector<__nv_bfloat16> data(144*16*1024);
+    CudaVector<kv::PageView> table(cap/16);
+    q.upload(test_utils::random_uniform(n*4096,205));
+    gate.upload(test_utils::random_uniform(n*4096,47));
+    auto x=test_utils::random_uniform(data.num_elements,105);
+    data.upload(std::vector<__nv_bfloat16>(x.begin(),x.end()));
+    auto run=[&](bool high,auto launch) {
+        int position=high ? cap-n : 65536-n;
+        std::vector<kv::PageView> pages(cap/16);
+        std::vector<int> selection(n*total,-1);
+        for (int row=0;row<n;++row) for (int i=0;i<total;++i) {
+            if (row==2) continue;
+            const int j=(i*107)%total;
+            const int token=(row==1 && j>700) ? 0 : j;
+            const int id=token+(high ? (token%16+token/16*16)/144*65536 : 0);
+            selection[row*total+i]=id;
+            pages[id/16]={data.d_ptr+(token/16)*16384,16,kv::Format::bf16};
+        }
+        selection[total+400]=position+2;
+        selection[2*total]=position+2;
+        pages[(position+2)/16]={data.d_ptr+143*16384,16,kv::Format::bf16};
+        ids.upload(selection);
+        table.upload(pages);
+        out.upload(std::vector<float>(n*4096,high?-100.f:100.f));
+        PagedAttention op{position,n,high?cap:65536,16,{table,size_t((position+n)/16)},
+            {q,n*4096},{ids,n*total},{gate,n*4096},{out,n*4096},kv::Phase::prefill,{invalid,1},true};
+        launch(op,scratch.d_ptr,nullptr);
+        CUDA_CHECK_THROW(cudaGetLastError());
+        CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+        std::vector<float> result;
+        out.download(result);
+        std::vector<int> status;
+        invalid.download(status);
+        EXPECT_EQ(status[0],0);
+        return result;
+    };
+    for (auto launch : {pointed,intra,tensor_prefill}) {
+        const auto ref=run(false,launch);
+        const auto actual=run(true,launch);
+        EXPECT_EQ(0,std::memcmp(actual.data(),ref.data(),n*4096*sizeof(float)));
+    }
+}
+
+} // namespace
+#endif
