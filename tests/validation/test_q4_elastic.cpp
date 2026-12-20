@@ -178,5 +178,46 @@ TEST_F(Q4CudaElastic, RingWrapCancelPredictionAndRestorePast4096) {
     store.begin(0,1);
     EXPECT_TRUE(store.cancel());
 }
+
+// Validate the stable 512-group merge separately from the trained model.
+// Reference ranks use the actual unrounded FP32 scores before selection.
+TEST_F(Q4CudaElastic, LongIndexerStableAcrossEveryPowerOfTwoBoundary) {
+    constexpr int n=5, capacity=65536, groups=capacity/4;
+    CudaVector<float> projected(n*640), query(n*512), keys(groups*128), tail(384), scores(n*groups);
+    CudaVector<__nv_bfloat16> qnorm(128), knorm(128);
+    CudaVector<int> ids(n*2051);
+    for (bool tied : {true,false}) {
+        if (!tied) {
+            keys.upload(test_utils::random_uniform(keys.num_elements,125));
+            projected.upload(test_utils::random_uniform(projected.num_elements,126));
+            tail.upload(test_utils::random_uniform(tail.num_elements,127));
+        }
+        for (int end : {5,2049,4097,8193,16385,32769,65536}) {
+            SCOPED_TRACE(end);
+            Indexer op{end-n,n,capacity,{projected,n*640},{qnorm,128},{knorm,128},
+                       {query,n*512},{keys,groups*128},{tail,384},{scores,n*groups},{ids,n*2051}};
+            ASSERT_EQ(connected_indexer(op,true),cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+            std::vector<int> actual;
+            std::vector<float> raw;
+            scores.download(raw);
+            ids.download(actual);
+            for (int row=0; row<n; ++row) {
+                const int visible=end-n+row+1;
+                std::vector<int> ranked(visible/4);
+                std::iota(ranked.begin(),ranked.end(),0);
+                const auto* score=raw.data()+row*groups;
+                ASSERT_TRUE(std::all_of(score,score+visible/4,[](float x){ return std::isfinite(x); }));
+                ASSERT_TRUE(std::all_of(score+visible/4,score+groups,[](float x){ return x<0 && std::isinf(x); }));
+                std::stable_sort(ranked.begin(),ranked.end(),[&](int a,int b){return score[a]>score[b];});
+                std::vector<int> expected(2051,-1);
+                for (int i=0;i<(std::min)(2048,visible/4*4);++i) expected[i]=ranked[i/4]*4+i%4;
+                for (int j=0;j<visible%4;++j) expected[2048+j]=visible/4*4+j;
+                ASSERT_TRUE(std::equal(expected.begin(),expected.end(),actual.begin()+row*2051))
+                    << "visible=" << visible << " tied=" << tied;
+            }
+        }
+    }
+}
 }
 #endif
