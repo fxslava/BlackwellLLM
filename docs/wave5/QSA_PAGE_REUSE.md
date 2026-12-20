@@ -19,7 +19,7 @@ Adjacent selection Jaccard below uses the final W queries. Occupancy is the frac
 |512|.858 / .812|.766 / .741|100,380 / 97,081|
 |1024|.874 / .835|.739 / .718|193,621 / 188,201|
 
-These are suffix hypotheses from the same capture. Actual causal masks must still apply to every query. A union can amortize restoring sealed pages across a transaction even when dense Tensor Core execution would waste substantial work. The original [Wave 3 grouped kernel study](../../../G/WAVE3_REUSE.md) measured losses. Across all queries the p99 page reuse gap was four query positions in both layers. Full-page demand before grouping was 1.229× and 1.208× the selected BF16 row payload respectively.
+These are suffix hypotheses from the same capture. Actual causal masks must still apply to every query. A union can amortize restoring sealed pages across a transaction even when dense Tensor Core execution would waste substantial work. The original [Wave 3 grouped kernel study](../../../Golden/WAVE3_REUSE.md) measured losses. Across all queries the p99 page reuse gap was four query positions in both layers. Full-page demand before grouping was 1.229× and 1.208× the selected BF16 row payload respectively.
 
 ## Offline cache comparison
 
