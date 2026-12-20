@@ -328,7 +328,6 @@ TEST(Q4CpuOffload, BoundedRequestsPromotionAndBackpressure) {
     EXPECT_THROW(queue.complete(pending),std::logic_error);
 }
 
-#ifdef BLACKWELL_QSA_RESEARCH
 TEST_F(Q4CudaMigration, ReplicaRollbackAndOneSlotReuse) {
     ExpertCache::MigrationConfig cfg{1};
     cfg.replicate = true;
@@ -364,6 +363,7 @@ TEST_F(Q4CudaMigration, ReplicaRollbackAndOneSlotReuse) {
         ASSERT_EQ(data[i],ids[i/64]*64 + i%64);
 }
 
+#ifdef BLACKWELL_QSA_RESEARCH
 TEST_F(Q4CudaMigration, ReplicaSerialStreamFirstDemandAndRetry) {
     constexpr size_t count = 2, layers = 3, slots = 2*count+1;
     ExpertCache::Preload source{layers*count,count,64,layers*count*64,
@@ -416,6 +416,8 @@ TEST_F(Q4CudaMigration, ReplicaSerialStreamFirstDemandAndRetry) {
     for (size_t i = 0; i < data.size(); ++i)
         ASSERT_EQ(data[i],(i/64)*count + 1);
 }
+
+#endif
 
 TEST_F(Q4CudaMigration, ReplicaLayerStreamCancelRetryAndDecodeRetention) {
     constexpr size_t count = 19, layers = 5, slots = 2*count+1;
@@ -470,7 +472,57 @@ TEST_F(Q4CudaMigration, ReplicaLayerStreamCancelRetryAndDecodeRetention) {
     for (size_t i = 0; i < data.size(); ++i)
         ASSERT_EQ(data[i],(i/64/ids.size())*count + ids[(i/64)%ids.size()]);
 }
-#endif
+
+TEST_F(Q4CudaMigration, ReplicaWideCountsRollbackRetryAndDestruction) {
+    constexpr size_t experts = 17, layers = 3;
+    ExpertCache::Preload source{layers*experts,experts,64,layers*experts*64,
+        [](size_t key,std::span<uint8_t> dst) {
+            std::fill(dst.begin(),dst.end(),static_cast<uint8_t>(key));
+        }};
+    const std::array<int,2> ids{16,0};
+    const std::array<ExpertCache::RowUse,2> wide{{{1024,1023},{1,96}}};
+    const auto noop = [](size_t,const uint8_t*) {};
+    CudaVector<uint8_t> captured(128);
+    for (bool eager : {false,true}) {
+        for (bool streaming : {false,true}) {
+            if (eager && !streaming) continue;
+            bool fail = true;
+            ExpertCache::MigrationConfig cfg{1};
+            cfg.replicate = true;
+            cfg.stream_layers = streaming;
+            cfg.eager = eager;
+            cfg.inject = [&](ExpertCache::FaultPoint point,size_t) {
+                if (fail && point == ExpertCache::FaultPoint::Commit)
+                    throw std::runtime_error("injected post-enqueue failure");
+            };
+            {
+                ExpertCache cache(source,2*experts+1,cfg);
+                EXPECT_THROW(cache.begin_token(1,1025),std::invalid_argument);
+                EXPECT_EQ(cache.begin_token(1,1024),1024u);
+                cache.prepare_layer(0);
+                auto invalid = wide;
+                invalid[0].last = 1022;
+                EXPECT_THROW(cache.migrate(0,ids,stream,noop,{},{},invalid),std::invalid_argument);
+                EXPECT_THROW(cache.migrate(0,ids,stream,noop,{},{},wide),std::runtime_error);
+                EXPECT_EQ(cache.stats().grouped_savings,0u);
+                fail = false;
+                EXPECT_EQ(cache.begin_token(1,1024),2048u);
+                cache.prepare_layer(0);
+                cache.migrate(0,ids,stream,[&](size_t rank,const uint8_t* src) {
+                    ASSERT_EQ(cudaMemcpyAsync(captured.d_ptr+rank*64,src,64,
+                        cudaMemcpyDeviceToDevice,stream),cudaSuccess);
+                },{},{},wide);
+                EXPECT_EQ(cache.stats().grouped_savings,1023u);
+                EXPECT_EQ(cache.stats().download_bytes,0u);
+                // No clear or synchronization here. Destruction owns the
+                // outstanding consumer event and any next-layer upload.
+            }
+            std::vector<uint8_t> bytes;
+            captured.download(bytes);
+            for (size_t i=0;i<bytes.size();++i) ASSERT_EQ(bytes[i],ids[i/64]);
+        }
+    }
+}
 
 TEST_F(Q4CudaMigration, ActiveReaderBlocksOnlyItsOwnMove) {
     ExpertCache cache(synthetic_bank(4),1,{2});

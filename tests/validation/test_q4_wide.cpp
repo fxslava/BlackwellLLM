@@ -1,4 +1,4 @@
-#if defined(BLACKWELL_Q4_DRAFTS) && defined(BLACKWELL_QSA_RESEARCH)
+#ifdef BLACKWELL_Q4_DRAFTS
 #include "common/cuda_test_utils.h"
 #include "core/q4_generation.h"
 #include <cstring>
@@ -7,7 +7,7 @@ namespace {
 using namespace blackwell::qwen4;
 using Q4WideCuda = test_utils::CudaStreamTest;
 
-TEST(Q4WideCpu, ResearchOptInDoesNotChangeAdmission) {
+TEST(Q4WideCpu, WideOptInDoesNotChangeAdmission) {
     EXPECT_EQ(Generation::limit,384u);
     EXPECT_THROW(Generation::admit(4096,0,384,1),std::out_of_range);
     const auto validate=[](size_t rows,KvMode mode=KvMode::gpu,
