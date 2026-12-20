@@ -185,6 +185,15 @@ GenerationResult InferenceSession::generate(std::string_view user, const TokenSt
     return session.backend->generate(user, stream, stop);
 }
 
+GenerationResult InferenceSession::continue_generation(const TokenStream& stream, std::stop_token stop) {
+    auto& session = state();
+    Impl::Operation operation(session);
+    if (stop.stop_requested()) return cancelled();
+    if (!session.config.model.qwen4) throw std::invalid_argument("Continuation requires Qwen4");
+    // Empty user input is reserved internally for a continuation.
+    return session.backend->generate({}, stream, stop);
+}
+
 void InferenceSession::reset() {
     auto& session = state();
     Impl::Operation operation(session);

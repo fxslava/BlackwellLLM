@@ -257,10 +257,13 @@ TEST(Q4CudaPagedKV, CapacityAndExhaustionLeaveSequenceRetryable) {
 
 TEST(Q4CpuDecoder, GenerationReservesHistoryPromptAndAllNewTokens) {
     using blackwell::qwen4::Generation;
-    EXPECT_EQ(Generation::limit, 384u);
+    EXPECT_EQ(Generation::limit, 1048576u);
     EXPECT_NO_THROW(Generation::admit(384, 0, 256, 128));
     EXPECT_NO_THROW(Generation::admit(4096, 127, 256, 1));
-    EXPECT_THROW(Generation::admit(4096, 127, 256, 2), std::out_of_range);
+    EXPECT_NO_THROW(Generation::admit(4096, 127, 256, 3713));
+    EXPECT_THROW(Generation::admit(4096, 127, 256, 3714), std::out_of_range);
+    EXPECT_NO_THROW(Generation::admit(1048576, 65536, 1, 983039));
+    EXPECT_THROW(Generation::admit(SIZE_MAX, 1048575, 1, 1), std::out_of_range);
     EXPECT_NO_THROW(Generation::admit(64, 31, 1, 32));
     EXPECT_THROW(Generation::admit(64, 32, 1, 32), std::out_of_range);
     EXPECT_THROW(Generation::admit(384, 384, 1, 1), std::out_of_range);

@@ -68,7 +68,7 @@ void print_usage(const char* exe) {
         "  --gpu-layers N  --kv-mode continuous|paged\n"
         "  --split-k N  --gemm-threshold N  (chat only)\n"
         "  --serve [--prefill fast|loop]  legacy batch protocol\n"
-        "\nChat commands: /reset, /cancel-after N (next turn), exit, quit.\n"
+        "\nChat commands: /continue (Qwen4), /reset, /cancel-after N (next turn), exit, quit.\n"
         "Press Ctrl+C or Ctrl+Break during generation to cancel the turn.\n"
         "  -h, --help             show this help\n";
 }
@@ -267,20 +267,28 @@ bool read_user_line(std::string& out) {
         return true;
     }
 
-    wchar_t wbuf[4096];
-    DWORD read_chars = 0;
-    if (!ReadConsoleW(hStdin, wbuf, 4096, &read_chars, nullptr)) return false;
-    if (read_chars == 0) return false;   // Ctrl+Z
-    while (read_chars > 0 && (wbuf[read_chars - 1] == L'\n' || wbuf[read_chars - 1] == L'\r'))
-        --read_chars;
-    if (read_chars == 0) return true;    // bare Enter: an empty turn, not EOF
-
-    const int size = WideCharToMultiByte(CP_UTF8, 0, wbuf, static_cast<int>(read_chars),
-                                         nullptr, 0, nullptr, nullptr);
-    if (size <= 0) return true;
-    out.assign(static_cast<size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wbuf, static_cast<int>(read_chars), out.data(), size,
-                        nullptr, nullptr);
+    // A long console line can span multiple reads. Convert once so that
+    // splitting a surrogate pair at a read boundary cannot corrupt input.
+    std::wstring line;
+    for (;;) {
+        wchar_t chunk[4096];
+        DWORD n = 0;
+        if (!ReadConsoleW(hStdin, chunk, 4096, &n, nullptr) || !n) return false;
+        line.append(chunk, n);
+        if (line.back() == L'\n' || line.back() == L'\r') break;
+    }
+    while (!line.empty() && (line.back() == L'\n' || line.back() == L'\r')) line.pop_back();
+    if (line.empty()) return true;
+    if (line.size() > static_cast<size_t>((std::numeric_limits<int>::max)()))
+        throw std::length_error("Console input too long");
+    const auto convert = [&](char* dst, int size) {
+        return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, line.data(),
+            static_cast<int>(line.size()), dst, size, nullptr, nullptr);
+    };
+    const int size = convert(nullptr, 0);
+    if (!size) throw std::runtime_error("Invalid console text");
+    out.resize(static_cast<size_t>(size));
+    if (convert(out.data(), size) != size) throw std::runtime_error("Console UTF-8 conversion failed");
     return true;
 }
 
@@ -597,11 +605,14 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
     std::vector<uint32_t> ids;
     size_t visible = 0;
     RequestScope request;
-    auto result = session.generate(user, [&](uint32_t token, std::string_view bytes) {
+    const blackwell::TokenStream stream = [&](uint32_t token, std::string_view bytes) {
         writer.write(bytes);
         if (trace) ids.push_back(token);
         if (++visible == cancel_after) request.stop->request_stop();
-    }, request.stop->get_token());
+    };
+    const auto stop = request.stop->get_token();
+    auto result = user == "/continue" ? session.continue_generation(stream, stop)
+                                      : session.generate(user, stream, stop);
     writer.finish();
     if (result.cancelled) {
         std::cout << "[cancelled] position=" << session.position() << '\n';
@@ -612,7 +623,7 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
         for (auto id : ids) std::cout << ' ' << id;
         std::cout << '\n';
     }
-    if (result.physical_width) {
+    if (result.physical_width || (session.effective().q4 && session.effective().q4->diagnostics)) {
         std::printf("[prefill] physical_width=%zu ttft_ms=%.3f first_decode_ms=%.3f "
                     "prefill_hits=%zu prefill_misses=%zu prefill_saved=%zu prefill_upload=%zu "
                     "prefill_download=%zu stream_bytes=%zu stream_useful_bytes=%zu stream_wait_ns=%zu "
@@ -622,6 +633,10 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
                     result.prefill_download, result.stream_bytes, result.stream_useful_bytes, result.stream_wait_ns,
                     result.decode_hits, result.decode_misses, result.decode_upload, result.decode_download);
     }
+    if (session.effective().q4 && !result.eos)
+        std::cout << (session.position() == session.effective().max_context_length
+            ? "[stop] context full. Use /reset to start over.\n"
+            : "[stop] token limit. Use /continue to resume this reply.\n");
     const auto rate = [](size_t count, double ms) {
         return ms > 0.0 ? 1000.0 * static_cast<double>(count) / ms : 0.0;
     };
@@ -639,9 +654,39 @@ int run_chat(const Options& opt) {
         return 0;
     }
     std::cout << "[System] Model: " << opt.chat.model_dir << '\n' << std::flush;
+    // A waiting console owns no model or CUDA context. On first input
+    // retain exclusive admission until all inference resources are gone.
+    struct ChatLease {
+        HANDLE handle = nullptr;
+        bool held = false;
+        ~ChatLease() {
+            if (held) ReleaseMutex(handle);
+            if (handle) CloseHandle(handle);
+        }
+    } lease;
+    std::string first;
+    if (opt.lazy) {
+        std::cout << "Enter a message to load the model, or exit to quit.\n";
+        do {
+            std::cout << "User > " << std::flush;
+            if (!read_user_line(first) || first == "exit" || first == "quit") return 0;
+        } while (first.empty());
+        lease.handle = CreateMutexW(nullptr, FALSE, L"Local\\BWQ4PrecisionGPU");
+        if (!lease.handle) throw std::runtime_error("Cannot open the shared GPU mutex");
+        auto status = WaitForSingleObject(lease.handle, 0);
+        if (status == WAIT_TIMEOUT) {
+            std::cout << "[System] Waiting for the current GPU job to finish...\n" << std::flush;
+            status = WaitForSingleObject(lease.handle, INFINITE);
+        }
+        lease.held = status == WAIT_OBJECT_0 || status == WAIT_ABANDONED;
+        if (!lease.held) throw std::runtime_error("Cannot acquire the shared GPU mutex");
+        std::cout << "[System] Loading model...\n" << std::flush;
+    }
     blackwell::InferenceSession session(opt.chat);
     std::cout << blackwell::describe(session.effective()) << '\n'
               << "Interactive chat. Ctrl+C cancels a turn, /reset clears history, exit quits.\n";
+    if (session.effective().q4)
+        std::cout << "Use /continue after a token limit. The reply fits the remaining context.\n";
     if (!SetConsoleCtrlHandler(cancel_request, TRUE))
         throw std::runtime_error("Cannot register the console cancellation handler");
     struct Handler {
@@ -650,9 +695,15 @@ int run_chat(const Options& opt) {
 
     size_t cancel_after = 0;
     for (;;) {
-        std::cout << "\nUser > " << std::flush;
+        const auto capacity = session.effective().max_context_length;
+        std::cout << "\n[context] used=" << session.position() << " capacity=" << capacity
+                  << " remaining=" << capacity-session.position() << '\n';
         std::string line;
-        if (!read_user_line(line) || line == "exit" || line == "quit") break;
+        if (!first.empty()) line.swap(first);
+        else {
+            std::cout << "User > " << std::flush;
+            if (!read_user_line(line) || line == "exit" || line == "quit") break;
+        }
         if (line.empty()) continue;
         if (line == "/reset") {
             session.reset();

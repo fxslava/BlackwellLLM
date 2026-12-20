@@ -65,7 +65,8 @@ std::string checked_text(const std::string& text, bool trim) {
 
 } // namespace
 
-Chat::Chat(const std::string& root) : ranks_(load(root), nullptr) {}
+Chat::Chat(const std::string& root, std::string effort)
+    : ranks_(load(root), nullptr), effort_(std::move(effort)) {}
 
 std::string Chat::decode(uint32_t id) const {
     if (id >= vocab) throw std::out_of_range("Q4 token");
@@ -73,7 +74,9 @@ std::string Chat::decode(uint32_t id) const {
 }
 
 static std::vector<uint32_t> format_turns(const TiktokenTokenizer& ranks,
-        const TextTurns& messages, bool initial, bool closed) {
+        const TextTurns& messages, bool initial, bool closed, std::string_view effort) {
+    if (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh")
+        throw std::invalid_argument("Unsupported Q4 reasoning effort");
     if (messages.empty() || messages.back().first != "user")
         throw std::invalid_argument("Q4 chat requires a final user message");
 
@@ -102,16 +105,17 @@ static std::vector<uint32_t> format_turns(const TiktokenTokenizer& ranks,
     auto role = [&](const std::string& name) {
         ids.push_back(start);
         literal(name + "\n");
-        if (name == "assistant") ids.insert(ids.end(), {think, close_think});
+        if (name == "assistant") ids.push_back(think);
     };
     auto turn = [&](const std::string& name, const std::string& content) {
         role(name);
+        if (name == "assistant") ids.push_back(close_think);
         literal(checked_text(content, name == "assistant"));
         ids.push_back(end);
         literal("\n");
     };
     if (initial) {
-        turn("system", "Reasoning effort is set to off.");
+        turn("system", "Reasoning effort is set to " + std::string(effort) + ".");
     } else {
         if (!closed) ids.push_back(end);
         literal("\n");
@@ -122,15 +126,17 @@ static std::vector<uint32_t> format_turns(const TiktokenTokenizer& ranks,
         turn(name, content);
     }
     role("assistant");
+    if (effort == "off") ids.push_back(close_think);
     return {ids.begin(), ids.end()};
 }
 
-std::vector<uint32_t> encode_chat(const TiktokenTokenizer& ranks, const TextTurns& messages) {
-    return format_turns(ranks, messages, true, false);
+std::vector<uint32_t> encode_chat(const TiktokenTokenizer& ranks, const TextTurns& messages,
+                                  std::string_view effort) {
+    return format_turns(ranks, messages, true, false, effort);
 }
 
 std::vector<uint32_t> Chat::continuation(const std::string& user, bool closed) const {
-    return format_turns(ranks_, {{"user",user}}, false, closed);
+    return format_turns(ranks_, {{"user",user}}, false, closed, effort_);
 }
 
 } // namespace blackwell::qwen4
