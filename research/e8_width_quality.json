@@ -1,0 +1,125 @@
+{
+  "source": "F:\\AI\\models\\GLM-4-9B-Chat-1M-hf",
+  "rows": 256,
+  "grid": 40,
+  "lambda_grid": [
+    0.0,
+    0.25,
+    0.5,
+    1.0
+  ],
+  "results": [
+    {
+      "tensor": "model.layers.0.self_attn.q_proj.weight",
+      "shape": [
+        256,
+        4096
+      ],
+      "bits": 2,
+      "wsqnr_db": 7.705192535310652,
+      "lambda": 0.25,
+      "sat_at_bound": 0.09055328369140625,
+      "groups": 32,
+      "bytes": 278544,
+      "seconds": 0.89
+    },
+    {
+      "tensor": "model.layers.0.self_attn.q_proj.weight",
+      "shape": [
+        256,
+        4096
+      ],
+      "bits": 3,
+      "wsqnr_db": 13.963817573459378,
+      "lambda": 0.5,
+      "sat_at_bound": 0.026966094970703125,
+      "groups": 32,
+      "bytes": 409632,
+      "seconds": 0.68
+    },
+    {
+      "tensor": "model.layers.0.self_attn.q_proj.weight",
+      "shape": [
+        256,
+        4096
+      ],
+      "bits": 4,
+      "wsqnr_db": 19.15082359780709,
+      "lambda": 0.5,
+      "sat_at_bound": 0.009028434753417969,
+      "groups": 32,
+      "bytes": 540736,
+      "seconds": 0.65
+    },
+    {
+      "tensor": "model.layers.0.self_attn.q_proj.weight",
+      "shape": [
+        256,
+        4096
+      ],
+      "bits": 5,
+      "wsqnr_db": 24.7320154905128,
+      "lambda": 1.0,
+      "sat_at_bound": 0.0032901763916015625,
+      "groups": 32,
+      "bytes": 671872,
+      "seconds": 0.65
+    },
+    {
+      "tensor": "model.layers.10.mlp.down_proj.weight",
+      "shape": [
+        256,
+        13696
+      ],
+      "bits": 2,
+      "wsqnr_db": 9.832055806879461,
+      "lambda": 0.0,
+      "sat_at_bound": 0.34478075259199764,
+      "groups": 107,
+      "bytes": 931344,
+      "seconds": 1.93
+    },
+    {
+      "tensor": "model.layers.10.mlp.down_proj.weight",
+      "shape": [
+        256,
+        13696
+      ],
+      "bits": 3,
+      "wsqnr_db": 15.493995553468789,
+      "lambda": 0.25,
+      "sat_at_bound": 0.10160385559652453,
+      "groups": 107,
+      "bytes": 1369632,
+      "seconds": 2.05
+    },
+    {
+      "tensor": "model.layers.10.mlp.down_proj.weight",
+      "shape": [
+        256,
+        13696
+      ],
+      "bits": 4,
+      "wsqnr_db": 21.108180215849146,
+      "lambda": 1.0,
+      "sat_at_bound": 0.022594131041910045,
+      "groups": 107,
+      "bytes": 1807936,
+      "seconds": 1.9
+    },
+    {
+      "tensor": "model.layers.10.mlp.down_proj.weight",
+      "shape": [
+        256,
+        13696
+      ],
+      "bits": 5,
+      "wsqnr_db": 27.172363477037436,
+      "lambda": 1.0,
+      "sat_at_bound": 0.0063741808739778034,
+      "groups": 107,
+      "bytes": 2246272,
+      "seconds": 1.9
+    }
+  ]
+}
