@@ -1,18 +1,17 @@
 # Wave 6 handoff
 
-No Wave 6 experiment has started. Start only with explicit authorization in a new slot after confirming both develop hashes against Tools/pair.json, checking the GPU lease and reviewing the [integration decision](DEVELOP_INTEGRATION_REPORT.md). Keep the separate precision investigation paused.
+The local S06 candidate reached 196,608 connected positions. Full 1,048,576-position E2E is deferred by request. The process drained after turn 13. There is no live model state to resume. Keep S08 separate. No release, automatic tensor crossover or integration into develop is authorized.
 
-## Baseline
+## Review order
 
-Wave 5 demonstrated 4,096 uninterrupted generated tokens at 16.11 tok/s and 66,572 executed positions with controlled input. The checkpoint allows 1,048,576 logical positions. The latter remains an architectural ceiling. A 20-bit page descriptor test cannot establish end-to-end stability. Each position needs 20,480 BF16 payload bytes across ten full layers, plus indexer metadata, recurrent state and staging. Committed Windows memory can include GPU mappings. Measure process private bytes and working set separately. The [historical long report](../wave5/LONG_GENERATION_RESULTS.md) identifies exact input and output counts.
+1. Read [RAM execution and lifecycle](WAVE6_EXECUTION.md), [numerical acceptance](NUMERICAL_ACCEPTANCE.md) and [the verified baseline](DEVELOP_INTEGRATION_REPORT.md).
+2. In paired local Golden, read WAVE6_RESULTS.md, MILLION_CONTEXT_RESULTS.md, WAVE6_VERIFICATION.md and WAVE6_REPRO.md. Use the paired checkpoint for exact hashes. Keep Golden and private activations local.
+3. Review the stable radix cutoff, coalescing, asynchronous fences, overflow sharing and lazy host slabs independently of the research-only fixtures. Production uses the strict score. Preserve ordered reference attention and all existing numerical gates.
 
-## Research questions to resolve later
+The new single-layer MMA score and refinement headers are isolated experiments. Expanded rescoring can lose strict support on cancellation. Tensor attention also changed the downstream selections of the connected 8K control. No general exclusion bound or connected parity clearance exists. Keep the existing paths authoritative. The two-lane RAM prototype is in Golden only. Its pinned staging cannot simply be added to the full-capacity budget.
 
-1. How much context can be sustained physically under fixed device and host caps, including Windows commit, pinned buffers and other active allocations? Separate successful position count from generated tokens.
-2. At forced KV residency ratios, measure actual faults, restoration bandwidth, eviction traffic, descriptor traffic and sparse locality across layers, prompt families and long existing prefixes.
-3. How does changing the expert and KV split affect contention for PCIe and decode stalls? Compare fixed controls with dynamic redistribution using identical arithmetic and routing where feasible.
-4. Measure useful asynchronous restoration and attention overlap using actual timelines. Keep predictions causal. Distinguish fewer demand misses from reduced traffic and wall time.
-5. Measure sustained decode, numerical behavior and retrieval quality at large existing context. Include cancellation, rollback, reset and recovery. Preserve native RoPE, EOS, expert contributions, exact support and unquantized BF16 KV.
-6. Keep ordered attention as the matched control. Explicit tensor-core prefill passed the operator gate but connected logits and routes can shift. Report every ordered overflow and do not infer performance from isolated kernel timings.
+The 93 validation cases, three targeted memchecks and checkpoint cancellation and retry test cover the lazy runtime. Re-run the paired suites after any functional change. Historical upstream parity issues and incomplete sanitizer coverage remain open. No KV quantization, extended RoPE or new resource controller was introduced.
 
-The local baseline has no public release approval. Native BF16 parity, inherited answer failures, full sanitizer coverage and a validated automatic tensor crossover remain unresolved. Keep Golden local. Return exact paired revisions, machine-readable measurements and stop conditions for each experiment.
+## Future work
+
+Use 30-second smokes and short measured windows with a maximum of 120 seconds per benchmark. Reuse prepared fixtures and archived traces. Prove safe exclusion before changing the selector. Reduce gather packing and descriptor costs before adding scheduling complexity. Confirm the full memory ledger, rollback and connected equality before considering a dedicated long run. A projected throughput or a successfully admitted plan alone cannot validate a million-position session.
