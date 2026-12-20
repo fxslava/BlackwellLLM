@@ -408,6 +408,39 @@ TEST(Q4CpuDecoder, WideBudgetsChargeScratchAndHostBankIndependently) {
     }
 }
 
+TEST(Q4CpuDecoder, FullCheckpointCapacityBudgetSweep) {
+    using namespace blackwell::qwen4;
+    constexpr size_t MiB=1ull<<20;
+    for (auto context : {4096,8192,16384,32768,65536,131072,262144,524288,1048576}) {
+        for (auto kv : {KvStorage::gpu,KvStorage::ram}) {
+            Q4Plan p;
+            p.schedule=Execution::gpu;
+            p.batched_prefill=true;
+            p.prefill_mode=PrefillMode::wide;
+            p.prefill_width=p.chunk=128;
+            p.kv=kv;
+            p.kv_slots=kv==KvStorage::ram ? 128 : 0;
+            p.ram_budget=44000*MiB;
+            p.vram_budget=9216*MiB;
+            p.pinned_budget=96*MiB;
+            if (kv==KvStorage::gpu && context>=131072) {
+                EXPECT_THROW(plan_chat_resources(p,context,1024,true),std::invalid_argument);
+                continue;
+            }
+            plan_chat_resources(p,context,1024,true);
+            ASSERT_EQ(p.vram_bytes,p.model_device+p.expert_device+p.state_device+p.kv_device+
+                      p.device_workspace+p.device_allowance);
+            ASSERT_LE(p.ram_bytes,p.ram_budget);
+            ASSERT_LE(p.vram_bytes,p.vram_budget);
+            ASSERT_LE(p.pinned_bytes,p.pinned_budget);
+            std::printf("[plan] ctx=%d ram=%d slots=%zu experts=%zu kv=%zu kv_host=%zu state=%zu "
+                        "scratch=%zu pinned=%zu gpu_plan=%zu host_plan=%zu\n",
+                        context,kv==KvStorage::ram,p.slots,p.expert_device,p.kv_device,p.kv_host,
+                        p.state_device,p.device_workspace,p.pinned_bytes,p.vram_bytes,p.ram_bytes);
+        }
+    }
+}
+
 TEST(Q4CpuDecoder, ChatAdmissionChecksAllBudgetsBeforePublication) {
     using namespace blackwell::qwen4;
     constexpr size_t MiB = 1u << 20;
