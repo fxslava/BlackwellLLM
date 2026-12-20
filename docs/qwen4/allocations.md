@@ -1,6 +1,6 @@
 # Q4 allocation audit
 
-Two independent scopes. The Wave 7 quietTrace capture covers the complete 12,288-token process with three decode transactions through EOS. The MSVC heap probe uses a separate 4,096-token connected pressure run with two decode transactions. Both use width 1,024 and late streaming. These are isolated diagnostics of the Wave 7 parent and a child candidate. They do not measure subsequent integration changes.
+Two independent scopes. The Wave 7 quietTrace capture covers the complete 12,288-token process with three decode transactions through EOS. The MSVC heap probe uses a separate 4,096-token connected pressure run with two decode transactions. Both use width 1,024 and late streaming. The first two sections compare Wave 7 and an isolated child. The final section checks the integrated workspace.
 
 ## CUDA
 
@@ -45,3 +45,21 @@ python -B scripts/q4_alloc.py --heap $env:BW_ALLOC_CSV --trace "$old/quietTrace/
 ~~~
 
 The private evidence under Evidence/S01/e7fd084d2e314889be04a5f26cb4b402/w8/alloc includes baseline.csv and reuse.csv with zero dropped heap entries. audit.json and reuse.json break down calls, requested bytes and microseconds by phase, chunk, layer and site. This diagnostic CLI remains experimental.
+
+## Integrated workspace
+
+The final instrumented binary (8a4409a, ordinary runtime 3f8c483 plus static CRT hooks) ran the same 4,096-token case. No probe entries were lost. It requested 18,590,860,400 bytes in 4,870,036 startup calls. Process peak RSS was 18,557,935,616 bytes. Whole-board peak was 9,742,794,752 bytes. The latter includes unrelated desktop activity. The known persistent host payload at width 1,024 grew by 229,505 bytes. The [connected report](wave8.md) details the admission change.
+
+| Integrated host interval | Allocations | Requested bytes | Allocation and release µs |
+|---|---:|---:|---:|
+| 4K prefill | 822 | 84,035,552 | 929.0 |
+| Mean per prompt token | 0.201 | 20,516.49 | 0.227 |
+| Mean per physical tile | 205.5 | 21,008,888 | 232.25 |
+| Fourth tile | 205 | 37,368 | 224.8 |
+| Two decode calls and selection | 11 | 1,780 | 10.9 |
+
+There were two 40 MiB lazy KV backing allocations at q4_spill.h:378. The remaining 820 allocations totalled 149,472 bytes across 164 asynchronous jobs. Each future accounted for five allocations in the MSVC future and PPL task implementation. Forty bank jobs and one PLE reader ran per tile. The remaining 205 calls per steady tile cost less than a quarter of a millisecond here. Keeping a persistent pool would change ownership and shutdown behavior for limited expected gain. Both decode calls used five allocations each. One further allocation occurred outside their transaction boundaries.
+
+The ordinary 12K research trace measured 1,644 prefill clears of 8,053,172,016 bytes, costing 19.706 ms of host API time and 5.463 ms on device. That is 137 calls per tile, down from 1,145. The count reduction comes from checking PLE status per slice. The large clears remain. Decode used 7,086 clears and 99,233,304 bytes. No hot CUDA allocator calls were observed. Startup had 918 cudaMalloc calls in 39.576 ms and ten cudaHostAlloc calls in 6.602 ms. The offline reader preserves the reset calls by visit and the heap calls by owner interval, layer, file, line and return address. Missing visit bins represent zero observed calls. Prefill per-token figures are amortized because the tile runs as one batch.
+
+A separate 4K run with --nsys and --memory-audit enabled all CUDA APIs and memory events. The 918 device allocations peaked at 7,418,784,564 bytes, exactly the plan less the 1 GiB device allowance. Ten pinned calls requested 77,409,796 bytes cumulatively. One 16 MiB buffer was released before prefill. Peak live pinned bytes equalled admission at 60,632,580. Both classes returned to zero after teardown. No allocation or free events occurred during prefill or decode. These event totals exclude device static symbols, driver overhead and other processes. Run scripts/q4_alloc.py --trace on this SQLite to reproduce the memory_events summary.

@@ -1,6 +1,6 @@
 # Wave 7 · Single-session GPU prefill
 
-**GO for local strict evaluation.** The integrated draft reached **417.96 tokens/s**, up 53.7% from the interleaved control. The 500 tokens/s goal requires 24.576 seconds or less. This run still needs 4.824 seconds of improvement. The next experiment should target submission and staging of expert banks. Keep the candidate local pending review. The previous upstream parity and quality limitations still apply.
+**Historical baseline for [Wave 8](wave8.md).** The integrated draft reached **417.96 tokens/s**, up 53.7% from the interleaved control. The 500 tokens/s goal requires 24.576 seconds or less. This baseline required another 4.824 seconds of improvement. Wave 8 investigated expert submission and staging. Keep the candidate local pending review. The previous upstream parity and quality limitations still apply.
 
 [Architecture](README.md) · [Baseline](critical-path.md) · [Gap attribution](scheduling.md) · [MoE matrix and roofline](moe-tiles.md) · [GDN matrix](gdn.md) · [Joint replay and ablations](joint-replay.md)
 

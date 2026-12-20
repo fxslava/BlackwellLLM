@@ -1,6 +1,6 @@
 # Wave 8 CUDA Graph feasibility
 
-**Retain ordinary session dispatch.** On this RTX 5070, static graphs remove host submissions, but most of those submissions already overlap device work. The strongest candidate for a future connected trial is a complete GDN layer with stable addresses. The controlled measurements below use real kernels with synthetic buffers and no live model. They establish operator performance only. No graph-based session TTFT or end-to-end throughput gain is claimed.
+**Retain ordinary session dispatch.** On this RTX 5070, static graphs remove host submissions, but most of those submissions already overlap device work. The strongest candidate for a future connected trial is a complete GDN layer with stable addresses. The first measurements use real kernels and synthetic buffers. The [connected MoE test](#connected-moe-capture) below measured actual session overhead separately.
 
 [Standalone fixture](../../research/perf/bench_q4_graphs.cu) · [Reader](../../research/perf/read_q4_graphs.py) · [Ordered GDN](gdn.md) · [Expert tile](moe-tiles.md)
 
@@ -56,3 +56,27 @@ python -B "$Engine/research/perf/read_q4_graphs.py" graph2.log nsys2.sqlite
 ~~~
 
 Private evidence under Evidence/S01/e7fd084d2e314889be04a5f26cb4b402/w8/graphs includes graph2.log, nsys2.sqlite and results.txt. The earlier graph1 lacks the alternating direct control.
+
+## Connected MoE capture
+
+The separate S01 experiment at 5b9af65555b171021523d38bb7d50b7471103f3d captures the bank kernels and ordered scatters on the existing nonblocking compute stream. It keeps one executable per expert count from one to eight. Each call recaptures current pointers, row extents and bank descriptors. It instantiates on first use and updates the executable thereafter. Uploads, events, KV operations, route validation and status checks stay outside capture. Ordinary dispatch is mode zero. The test binary has no automatic fallback after an update failure.
+
+One 4,096-token connected node trace per mode, matching prompt, traffic and final tokens. Intervals below are exclusive activity unions on the GPU or inclusive owner CPU API totals. They are different clocks of work within the same prefill and must not be added together.
+
+| Measured quantity | Direct | Capture and update |
+|---|---:|---:|
+| GPU kernel count | 159,722 | 159,722 |
+| Graph nodes executed | 0 | 58,162 |
+| Graph launches | 0 | 4,518 |
+| Direct kernels plus executable launches | 159,722 | 106,078 |
+| Host kernel launch calls including capture | 159,722 | 159,722 |
+| Kernel launch API ms | 702.24 | 576.22 |
+| All launch, capture and graph API ms | 702.24 | 1,192.34 |
+| Kernel union ms | 5,766.01 | 5,758.23 |
+| Gap outside kernels, copies and clears ms | 788.65 | 838.22 |
+| Expert DMA overlap with kernels | 68.15% | 67.53% |
+| CLI TTFT ms | 7,410.08 | 7,463.22 |
+
+Capture begin and end cost 11.33 ms combined, excluding captured launches. Eight instantiations took 74.71 ms, 4,510 updates took 429.60 ms, graph launches took 84.24 ms and graph destruction took 16.25 ms. Node tracing perturbs submission. See the [ordinary trials](wave8.md) for timings without tracing. At 12K the unprofiled graph run took 20.907 s versus 21.393 s direct on the same research binary. A 2.3% difference in one pair is too small to separate from observed run variation. The full graph session still lacks budget accounting and independent rollback and all-logit validation. Keep the graph experiment separate.
+
+To reproduce use the experimental Release research CLI, set BW8_RING to 0 or 3 before each independent process and add --graph-nodes to the Golden q4_wave61.py --nsys invocation with --length 4096. Use [q4_graph_trace.py](../../scripts/q4_graph_trace.py) with the direct and graph result directories in that order. The ordinary Max-Plus reader requires one GPU operation per correlation and does not support captured nodes.

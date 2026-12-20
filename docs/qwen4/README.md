@@ -1,6 +1,6 @@
 # Qwen4 single-session inference
 
-**Wave 7 is a local draft candidate.** See the [connected results and decision](wave7.md) for what changed relative to develop. Build with `BLACKWELL_Q4_DRAFTS=ON` for the C++20 InferenceSession or interactive CLI. Drafts remain off by default. Keep ordered attention and exact selection for storage and scheduling comparisons. Native upstream parity and the inherited 5/7 answer gate still block public release.
+**Wave 8 is a local draft candidate.** The [connected report](wave8.md) covers the 542.25 tokens/s result, safety checks and remaining release limits. Build with `BLACKWELL_Q4_DRAFTS=ON` for the C++20 InferenceSession or interactive CLI. Drafts remain off by default. Keep ordered attention and exact selection for storage and scheduling comparisons. Native upstream parity and the inherited 5/7 answer gate still block public release.
 
 | Question | Maintained reference |
 |---|---|
@@ -9,6 +9,8 @@
 | What must match exactly? | [Attention dispatch](../workspace/TENSOR_CORE_ATTENTION.md), [frozen numerical gate](../workspace/NUMERICAL_ACCEPTANCE.md) |
 | Which costs grow with context? | [Page accounting](../wave5/KV_PAGE_OFFLOAD.md), [scaling and decisions](scaling.md) |
 | How does Wave 7 change the schedule? | [GDN](gdn.md), [expert projections](moe-tiles.md), [scheduling](scheduling.md), [joint replay](joint-replay.md) |
+| Where did the transfer stalls go? | [Router readback](dma-submission.md), [expert layouts](bank-layouts.md), [staging](async-pipeline.md), [replay](pipeline-replay.md) |
+| What does submission cost? | [Graph experiments](cuda-graphs.md), [allocation audit](allocations.md) |
 | What limits this board? | [12K connected critical path](critical-path.md), [offline replay](../../scripts/q4_replay.py) |
 
 ## From a prompt to one token

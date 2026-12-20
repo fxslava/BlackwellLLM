@@ -2,7 +2,7 @@
 
 [Execution](README.md) · [Scaling](scaling.md) · [Critical path](critical-path.md)
 
-The Wave 6.1 runtime build used Engine `f082cd0ce7d651dbefb2c3d01b57c958d1581f53` with Golden `d54dbaa5d98c30cc6c30a22f9e3eb07592e06566`. Through bffeff7 the remaining changes cover offline tools, evidence and documentation. [Wave 7 verification](wave7.md) describes the new local implementation. The accepted implementation includes exact selection, slab-coalesced transfers, event waits, shared ordered overflow and lazy backing. NVTX additions compile out of ordinary builds. The experimental score and refinement headers and private activation hooks are available separately at Engine `1af25fa4fbbb548a9f9374230c27bd5a4a608110` on `experiment/wave6-operators`. Use that checkout to build the archived operator fixtures. They are outside develop dispatch.
+The Wave 6.1 runtime build used Engine `f082cd0ce7d651dbefb2c3d01b57c958d1581f53` with Golden `d54dbaa5d98c30cc6c30a22f9e3eb07592e06566`. Through bffeff7 the remaining changes cover offline tools, evidence and documentation. [Wave 7 verification](wave7.md) covers the first local draft. [Wave 8](wave8.md) adds router submission, PLE and allocation checks. The accepted implementation includes exact selection, slab-coalesced transfers, event waits, shared ordered overflow and lazy backing. NVTX additions compile out of ordinary builds. The experimental score and refinement headers and private activation hooks are available separately at Engine `1af25fa4fbbb548a9f9374230c27bd5a4a608110` on `experiment/wave6-operators`. Use that checkout to build the archived operator fixtures. They are outside develop dispatch.
 
 ## Reproduction
 
