@@ -216,11 +216,11 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     require(!p.dynamic_budget || (plan.residency==ExpertResidency::replicated && plan.transfer==ExpertTransfer::demand),
             "Dynamic budgets require replicated experts and demand transfers");
     using A = AttentionBackend;
-    const auto requested=p.attention_backend.value_or(p.tensor ? A::tensor_core : A::automatic);
-    require(requested>=A::automatic && requested<=A::tensor_core,"Invalid Qwen4 attention backend");
-    require(!p.tensor || requested==A::tensor_core,"Conflicting Qwen4 attention overrides");
+    const auto requested_backend=p.attention_backend.value_or(p.tensor ? A::tensor_core : A::automatic);
+    require(requested_backend>=A::automatic && requested_backend<=A::tensor_core,"Invalid Qwen4 attention backend");
+    require(!p.tensor || requested_backend==A::tensor_core,"Conflicting Qwen4 attention overrides");
     // There is no admitted automatic MMA crossover. Preserve small native transactions.
-    plan.attention_backend=requested==A::automatic ? A::reference : requested;
+    plan.attention_backend=requested_backend==A::automatic ? A::reference : requested_backend;
     plan.tensor=plan.attention_backend==A::tensor_core;
     require(!plan.tensor || plan.prefill_mode==PrefillMode::wide, "Tensor attention requires wide prefill");
     require(p.reserve_mib>0 && p.reserve_mib<=65536,"Invalid GPU reserve");
