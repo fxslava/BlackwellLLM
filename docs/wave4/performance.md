@@ -54,6 +54,18 @@ Public chat cannot run these long trajectories. The private connected fixtures e
 * The [physical-width sweep](execution.md) placed a demand-to-streaming crossover between 128 and 256 for one 1024-token code comparison. The input, pool temperature, background host load and continuation mix matter. For 128 prose tokens, full streaming sent 18.12 GB instead of 10.56 GB and lost to replicas. Keep automatic transfer conservative.
 * On the preserved 4096 code prompt at physical width 1024, demand replicas reached 212.04 cold / 232.45 retained tokens/s. Late reached 205.46 / 267.83 and eager 213.49 / 281.80. The archived Wave 3 pointer result was 15.42 tokens/s. All three newer schedules used the same executable and 1024 total slots, but eager came from an earlier hardware session. Each pair has only one cold and one retained sample. Do not rank the policies from those differences alone.
 
+### Integrated 4096-token follow-up
+
+Golden `evidence/wave4/audit/paired_4096.csv` repeats all three policies on the integrated decoder executable with the same code IDs, logical chunk and physical width 1024. Two processes per policy ran in forward and reverse order. A retained pass followed each cold pass. Median ± median absolute deviation uses two observations per cell. Every final vocabulary logit matched the archived Wave 3 reference. These are private connected timings and the standalone chat guard remains unchanged.
+
+| Policy | Cold tokens/s | Retained tokens/s | Retained TTFT, seconds | Expert H2D GB | Expert D2H GB |
+|---|---:|---:|---:|---:|---:|
+| Demand replicas | 240.26 ± 1.34 | 242.30 ± 1.73 | 16.91 ± 0.12 | 60.53 | 0 |
+| Late | 273.92 ± 4.45 | 275.36 ± 3.40 | 14.88 ± 0.18 | 72.48 | 0 |
+| Eager | 274.71 ± 3.06 | 267.39 ± 12.54 | 15.35 ± 0.72 | 72.48 | 0 |
+
+Cold streaming medians differ by less than their deviations. A separate cold width sweep measured 226.57 tokens/s at width 1024 and 217.46 at width 512 on the 4096 code workload. At 1024 tokens that sweep gave 282.34 and 213.91. Both observations and the earlier screen show why width, pool state and run identity matter. The larger public setting would only reserve unused workspace.
+
 ### Matched 1024-token code control
 
 Four jobs used the same private binary and 1024 total slots. Each process began cold and retained pool contents across two more decoder sessions. Records came from Golden `r_repeat`, `b_repeat`, `s_repeat` and `a_repeat`. The latter three transferred identical banks. Timings are milliseconds. Decode includes three forced steps with CPU greedy selection. The private readback convention differs from public first-decode timing.
