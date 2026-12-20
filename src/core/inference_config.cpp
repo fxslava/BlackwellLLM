@@ -134,7 +134,7 @@ static_assert(chat_limit == qwen4::Generation::limit);
 
 // Resolve scheduling separately from byte admission. A missing mode preserves
 // the historical CPU-first or explicitly batched path.
-void resolve_prefill(Q4Plan& plan, const Q4Overrides& p) {
+void resolve_prefill(Q4Plan& plan, const Q4Overrides& p, size_t prompt_capacity) {
     const bool gpu=plan.schedule==Execution::gpu;
     const bool capable=gpu && plan.kv==KvStorage::gpu && plan.arithmetic==ArithmeticMode::bf16;
     require(!p.batched_prefill || (!p.prefill_mode && !p.prefill_width),
@@ -142,19 +142,26 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p) {
     auto mode=p.prefill_mode.value_or(p.batched_prefill ? PrefillMode::small_batch :
         p.prefill_width ? PrefillMode::automatic : PrefillMode::serial);
     require(mode>=PrefillMode::automatic && mode<=PrefillMode::wide,"Invalid Qwen4 prefill mode");
-    const auto width=p.prefill_width.value_or(256);
+    // A second transaction can reload an entire expert bank. Bound an
+    // unpinned automatic tile by the usable prompt and scheduler window.
+    size_t ceiling=1;
+    if (mode==PrefillMode::automatic)
+        ceiling=(std::min)(prompt_capacity,p.chunk.value_or(prompt_capacity));
+    else if (mode==PrefillMode::wide) ceiling=256;
+    else if (mode==PrefillMode::small_batch) ceiling=p.batched_prefill ? p.chunk.value_or(8) : 8;
+    const auto width=p.prefill_width.value_or(ceiling);
     require(width && width<=1024,"Qwen4 prefill width must be in [1,1024]");
     if (mode==PrefillMode::automatic) {
         if (!capable && !p.prefill_width) {
             mode=PrefillMode::serial;
+            ceiling=1;
             plan.fallback="wide_requires_gpu_bf16";
         } else mode=width>8 ? PrefillMode::wide : width>1 ? PrefillMode::small_batch : PrefillMode::serial;
     }
     const bool wide=mode==PrefillMode::wide;
     plan.prefill_mode=mode;
     plan.batched_prefill=mode!=PrefillMode::serial;
-    plan.prefill_width=p.prefill_width.value_or(wide ? 256 : plan.batched_prefill ?
-        (p.batched_prefill ? p.chunk.value_or(8) : 8) : 1);
+    plan.prefill_width=p.prefill_width.value_or(ceiling);
     require(wide ? capable && plan.prefill_width>8 :
             plan.batched_prefill ? gpu && plan.prefill_width>=2 && plan.prefill_width<=8 :
             plan.prefill_width==1,"Wide requires GPU scheduling, GPU BF16 KV and width 9..1024. Small requires GPU and width 2..8. Serial requires width 1");
@@ -194,7 +201,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     plan.arithmetic=p.arithmetic.value_or(ArithmeticMode::bf16);
     plan.kv=p.kv.value_or(plan.arithmetic==ArithmeticMode::ordered ? KvStorage::legacy : KvStorage::gpu);
     plan.ple=p.ple.value_or(PleStorage::hybrid);
-    resolve_prefill(plan,p);
+    resolve_prefill(plan,p,context-o.max_new_tokens);
     plan.protection=p.protection.value_or(1);
     require(plan.schedule>=Execution::cpu_first && plan.schedule<=Execution::dynamic,
             "Invalid Qwen4 scheduling policy");
