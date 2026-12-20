@@ -2,11 +2,13 @@
 
 Requires Nsight Systems SQLite from a research build. Times in ns.
 The observed path includes measured release gaps. Sensitivities retain
-all host work, event generations, issue order and compute durations.
+all host work, event generations and issue order. Use --joint for paired
+expert DMA sensitivities after changing kernel costs and release gaps.
 """
 import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict, namedtuple
+from functools import partial
 import heapq
 import json
 from pathlib import Path
@@ -116,11 +118,54 @@ SCENARIOS = ("observed", "no_kv", "no_expert", "perfect_issue", "double_link",
 Clock = namedtuple("Clock", "times path")
 
 
+def joint_profiles(gap, reset, moe, gdn):
+    """Integer percentages of measured service retained on the same DAG."""
+    return {
+        "no_gaps": {"device_gap": 0},
+        "only_moe": {"moe": moe},
+        "only_gdn": {"gdn": gdn},
+        "only_reset": {"other_reset": reset},
+        "scheduling": {"device_gap": gap, "other_reset": reset},
+        "compute": {"moe": moe, "gdn": gdn},
+        "joint": {"device_gap": gap, "other_reset": reset, "moe": moe, "gdn": gdn},
+        "joint_no_gaps": {"device_gap": 0, "other_reset": reset, "moe": moe, "gdn": gdn},
+    }
+
+
+def sensitivities(profiles):
+    # For each profile rerun the same dependencies with full expert DMA,
+    # 2x bandwidth (1 us setup retained), and no expert DMA. Most arcs have
+    # identical service in all three worlds. Precompute their coefficients.
+    weights = {}
+    for role in ("device_gap", "other_reset", "moe", "gdn"):
+        weights[role] = tuple(100-p.get(role, 100) for p in profiles.values())
+    zeros = (0,) * (3*len(profiles))
+
+    def savings(d, role, half):
+        if role == "expert_H2D":
+            return (0, half, d)*len(profiles)
+        if role not in weights:
+            return zeros
+        return tuple(v for pct in weights[role] for v in ((d*pct+50)//100,)*3)
+    return savings
+
+
+def projections(profiles, times, start, end):
+    rows = {}
+    for i, (name, costs) in enumerate(profiles.items()):
+        full, faster, free = times[3*i:3*i+3]
+        if not start <= free <= faster <= full <= end:
+            raise ValueError(f"Non-monotonic projection {name}")
+        rows[name] = dict(retained_pct=costs, wall_ns=full-start, saved_ns=end-full,
+                          double_expert_saved_ns=full-faster, exposed_expert_ns=full-free)
+    return rows
+
+
 def join(x, y):
     return Clock(tuple(map(max, x.times, y.times)), y.path if y.times[0] > x.times[0] else x.path)
 
 
-def advance(x, d, role, dma=None, coincident=0):
+def advance(x, d, role, dma=None, coincident=0, *, extra=None):
     if d < 0:
         raise ValueError(f"Negative interval {role} {d}")
     if not d:
@@ -132,6 +177,8 @@ def advance(x, d, role, dma=None, coincident=0):
                half if dma == "kv" else 0, round(d*2/3) if role == "score" else 0,
                d if role == "device_gap" else 0, d if role == "bank_pack" else 0,
                d if dma == "expert" else coincident)
+    if extra:
+        savings += extra(d, role, half)
     chain = x.path.copy()
     chain[role] += d
     return Clock(tuple(t+d-s for t, s in zip(x.times, savings)), chain)
@@ -196,7 +243,10 @@ def matched(kernels, intervals):
     return result
 
 
-def replay(db, prefix=None):
+def replay(db, prefix=None, joint=None):
+    profiles = joint_profiles(*joint) if joint else {}
+    step = partial(advance, extra=sensitivities(profiles)) if profiles else advance
+
     (start, end, owner), = db.execute(
         "SELECT start,end,globalTid FROM NVTX_EVENTS WHERE text='wave3.prefill'")
     dropped = any("CUPTI dropped" in str(row) for row in db.execute("SELECT * FROM DIAGNOSTIC_EVENT"))
@@ -232,7 +282,7 @@ def replay(db, prefix=None):
                 previous[cid] = lane[direction]
             lane[direction] = cid
 
-    zero = Clock((start,)*len(SCENARIOS), Counter())
+    zero = Clock((start,)*(len(SCENARIOS)+3*len(profiles)), Counter())
     hosts, streams, events, releases, completed = {}, {}, {}, {}, {}
     worker = zero
     intervals = defaultdict(list)
@@ -276,18 +326,18 @@ def replay(db, prefix=None):
         gap = "worker_cpu" if tid != owner else "owner_cpu"
         if gap_stage in ("kv_service", "kv_predict", "kv_publish", "kv_persist"):
             gap = gap_stage + "_cpu"
-        host = advance(host, a-host.times[0], gap)
+        host = step(host, a-host.times[0], gap)
         if api == "issue":
             releases[cid] = host
         elif api == "finish":
             completed[cid] = worker = host
         elif api == "wait":
             host = join(host, completed.pop(cid))
-            host = advance(host, b-host.times[0], "worker_join_tail")
+            host = step(host, b-host.times[0], "worker_join_tail")
             counts["banks"] += 1
             counts["bank_wait_ns"] += b-a
         elif api in ("kv_pack", "bank_pack", "kv_lookup"):
-            host = advance(host, b-a, api)
+            host = step(host, b-a, api)
             api_time[api] += b-a
         elif api.startswith("cuda"):
             api = api.split("_")[0]
@@ -319,10 +369,10 @@ def replay(db, prefix=None):
                 coincident = 0
                 if job.kind == "KERNEL" and job.a > task.times[0]:
                     coincident = integral(job.a)-integral(task.times[0])
-                task = advance(task, job.a-task.times[0], "dma_gap" if dma else "device_gap",
-                               coincident=coincident)
+                task = step(task, job.a-task.times[0], "dma_gap" if dma else "device_gap",
+                            coincident=coincident)
                 duration = job.b-job.a
-                streams[job.stream] = advance(task, duration, role, dma)
+                streams[job.stream] = step(task, duration, role, dma)
                 work[role] += duration
                 pair = job.a, job.b
                 intervals["gpu"].append(pair)
@@ -349,14 +399,14 @@ def replay(db, prefix=None):
                     host = join(host, dep)
                 else:
                     counts["early_"+api] += 1
-            host = advance(host, b-host.times[0], "sync_tail" if sync else kind)
+            host = step(host, b-host.times[0], "sync_tail" if sync else kind)
         hosts[tid] = host
     if jobs or releases or completed or counts["banks"] != 40*tiles:
         raise ValueError(f"Incomplete trace {len(jobs)} unmatched jobs, {counts}")
     if sizes["expert_H2D"] != tiles*18119720960:
         raise ValueError("Unexpected streamed volume")
     root = hosts[owner]
-    root = advance(root, end-root.times[0], "owner_cpu")
+    root = step(root, end-root.times[0], "owner_cpu")
     if sum(root.path.values()) != end-start:
         raise ValueError("Invalid critical path")
     if sizes["ids_D2H"] != tiles*1024*10*8204 or sizes["persist_D2H"] != tiles*1024*10*2048:
@@ -372,11 +422,14 @@ def replay(db, prefix=None):
                                 overlap_pct=100*overlap[family]/active[family],
                                 uncovered_ns=active[family]-overlap[family],
                                 chain_ns=sum(root.path[m] for m in members))
-    return dict(prefix=prefix, capture_dropped_records=dropped, tiles=tiles, families=families, streams=len(streams), wall_ns=end-start, counts=counts,
+    data = dict(prefix=prefix, capture_dropped_records=dropped, tiles=tiles, families=families, streams=len(streams), wall_ns=end-start, counts=counts,
                 idle_ns=end-start-active["gpu"], bytes=sizes, gpu_ns=work,
                 active_ns=active, overlap_ns=overlap, critical_ns=root.path,
                 saved_ns=dict(zip(SCENARIOS, (end-t for t in root.times))),
                 host_ns=api_time, duration_association=matched(kernels, intervals))
+    if profiles:
+        data["projections"] = projections(profiles, root.times[len(SCENARIOS):], start, end)
+    return data
 
 
 if __name__ == "__main__":
@@ -385,9 +438,13 @@ if __name__ == "__main__":
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--prefix", type=int, help="Diagnostic only. Stop at Nth KV publication, even in a truncated report")
     scope.add_argument("--trial", type=Path, help="independent CLI timing JSON")
+    parser.add_argument("--joint", type=int, nargs=4, metavar=("GAP", "RESET", "MOE", "GDN"),
+                        help="Percent of each measured cost retained (0..100). Add paired expert DMA projections.")
     args = parser.parse_args()
+    if args.joint and any(not 0 <= x <= 100 for x in args.joint):
+        parser.error("--joint expects percentages between 0 and 100")
     with sqlite3.connect(args.trace.resolve().as_uri()+"?mode=ro", uri=True) as db:
-        data = replay(db, args.prefix)
+        data = replay(db, args.prefix, args.joint)
     if args.trial:
         row, = json.loads(args.trial.read_bytes())["rows"]
         if (row["prompt_tokens"] != data["tiles"]*1024 or row["tiled"] or
