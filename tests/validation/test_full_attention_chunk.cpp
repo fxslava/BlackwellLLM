@@ -66,6 +66,7 @@ class FullAttentionChunkValidation : public test_utils::CudaTest {};
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "kernels/q4_indexer.cuh"
 #ifdef BLACKWELL_QSA_RESEARCH
+#include <bit>
 #include "../../research/qsa_prefill/connected.h"
 #endif
 namespace {
@@ -158,7 +159,13 @@ TEST_F(Q4CudaIndexer, CausalTop512TiesAndSplitPoolReplay) {
                 const int end = op.start+t+1;
                 for (int g = 0; g < long_groups; ++g) {
                     const float score = actual[t*long_groups+g];
-                    if (g >= end/4) {
+                    // At stop 2052 the stable merge reads two 512-group
+                    // runs. The tiled producer must leave the extra slot
+                    // outside both runs untouched. The full scalar launch
+                    // and the 4100-token case still write every slot.
+                    if (tiled && stop == capacity && g == 1024) {
+                        ASSERT_EQ(std::bit_cast<uint32_t>(score),0xffffffffu);
+                    } else if (g >= end/4) {
                         ASSERT_EQ(score,-std::numeric_limits<float>::infinity());
                     } else if (end == stop && g == stop/4-1) {
                         ASSERT_TRUE(std::isfinite(score) && score > 0);
@@ -174,8 +181,12 @@ TEST_F(Q4CudaIndexer, CausalTop512TiesAndSplitPoolReplay) {
                 for (int j = 0; j < 3; ++j)
                     ASSERT_EQ(replay[t*2051+2048+j],j < end%4 ? end-end%4+j : -1);
             }
-            if (tiled) expect_bitwise_equal(actual,scalar,"connected group scores");
-            else scalar = actual;
+            if (tiled) {
+                const int written = stop == capacity ? 1024 : long_groups;
+                for (int t = 0; t < count; ++t)
+                    ASSERT_EQ(0,std::memcmp(actual.data()+t*long_groups,
+                                           scalar.data()+t*long_groups,written*sizeof(float)));
+            } else scalar = actual;
         }
     }
 #endif
