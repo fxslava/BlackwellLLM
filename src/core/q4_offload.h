@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <bitset>
 #include <cmath>
+#include <functional>
 #include <span>
 
 namespace blackwell::qwen4 {
@@ -201,7 +202,9 @@ public:
                        Consume&& consume, std::stop_token stop) {
         if (!batch_ || hybrid()) throw std::logic_error("Wide experts require GPU execution");
         fence_inputs();
-        cache_.migrate(layer,ids,stream(),consume,stop,{},usage);
+        // migrate invokes the callback synchronously and never stores it.
+        // Keep the large capture on the caller's stack.
+        cache_.migrate(layer,ids,stream(),std::ref(consume),stop,{},usage);
     }
 private:
     void fence_inputs() {
