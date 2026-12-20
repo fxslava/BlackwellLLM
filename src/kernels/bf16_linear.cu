@@ -108,42 +108,47 @@ void launch_bf16_gemv_batched(const void* d_W_bf16, const float* d_X, float* d_Y
 }
 
 #ifdef BLACKWELL_Q4_DRAFTS
-// Single-session BF16 prefill. Share a decoded weight across four token
-// rows and each activation across two columns without changing the lane tree.
-__global__ void native_panel(const __nv_bfloat16* w, const float* x, float* y,
-                             int m, int k, int tokens) {
-    const int first = blockIdx.y*4;
-    const int col = blockIdx.x*16+(threadIdx.x/32)*2;
+// Keep one ordered FP32 dot per lane and the original shuffle tree.
+// Larger complete panels amortize loads across eight rows and columns.
+// The 4 x 2 fallback also handles incomplete token and column tiles.
+template<int R, int C>
+__global__ void native_panel(const __nv_bfloat16* w, const float* x,
+                             float* y, int m, int k, int tokens) {
+    const int first = blockIdx.y * R;
+    const int col = (blockIdx.x * (blockDim.x/32) + threadIdx.x/32) * C;
     const int lane = threadIdx.x%32;
-    if (col>=m) return;
-    float sum[4][2]{};
+    if (col >= m) return;
+    float sum[R][C]{};
     for (int j=lane; j<k; j+=32) {
-        const float w0 = __bfloat162float(w[col*k+j]);
-        const float w1 = __bfloat162float(w[(col+1)*k+j]);
+        float b[C];
         #pragma unroll
-        for (int i=0; i<4; ++i) {
-            const float a = x[min(first+i,tokens-1)*k+j];
-            sum[i][0] += w0*a;
-            sum[i][1] += w1*a;
+        for (int c=0;c<C;++c) b[c] = __bfloat162float(w[(col+c)*k+j]);
+        #pragma unroll
+        for (int i=0;i<R;++i) {
+            const int row = R == 8 ? first+i : min(first+i,tokens-1);
+            const float a = x[row*k+j];
+            #pragma unroll
+            for (int c=0;c<C;++c) sum[i][c] += b[c]*a;
         }
     }
     #pragma unroll
     for (int d=16; d; d/=2) {
         #pragma unroll
-        for (int i=0; i<4; ++i) {
+        for (int i=0;i<R;++i) {
             #pragma unroll
-            for (int c=0; c<2; ++c)
-                sum[i][c] += __shfl_down_sync(0xffffffffu,sum[i][c],d);
+            for (int c=0;c<C;++c) sum[i][c] += __shfl_down_sync(0xffffffffu,sum[i][c],d);
         }
     }
     if (!lane) {
         #pragma unroll
-        for (int i=0; i<4; ++i) if (first+i<tokens) {
-            y[(first+i)*m+col] = __bfloat162float(__float2bfloat16_rn(sum[i][0]));
-            y[(first+i)*m+col+1] = __bfloat162float(__float2bfloat16_rn(sum[i][1]));
+        for (int i=0;i<R;++i) if (R == 8 || first+i < tokens) {
+            #pragma unroll
+            for (int c=0;c<C;++c)
+                y[(first+i)*m+col+c] = __bfloat162float(__float2bfloat16_rn(sum[i][c]));
         }
     }
 }
+
 void launch_bf16_gemv_batched(const void* w, const float* x, float* y, size_t m, size_t k,
                               size_t tokens, cudaStream_t stream, bool native)
 {
@@ -153,8 +158,11 @@ void launch_bf16_gemv_batched(const void* w, const float* x, float* y, size_t m,
     }
     if (!m || !tokens) return;
     if (tokens>=32 && tokens<=1024 && m>=256 && m<=8192 && !(m%2) && k<=8192) {
-        native_panel<<<dim3((m+15)/16,(tokens+3)/4),256,0,stream>>>(
-            static_cast<const __nv_bfloat16*>(w),x,y,int(m),int(k),int(tokens));
+        auto weights = static_cast<const __nv_bfloat16*>(w);
+        if (tokens >= 64 && !(tokens%8) && m >= 2048 && !(m%32) && (k == 2048 || k == 4096))
+            native_panel<8,8><<<dim3(m/32,tokens/8),128,0,stream>>>(weights,x,y,int(m),int(k),int(tokens));
+        else
+            native_panel<4,2><<<dim3((m+15)/16,(tokens+3)/4),256,0,stream>>>(weights,x,y,int(m),int(k),int(tokens));
         return;
     }
     dim3 grid(static_cast<unsigned>((m + 7) / 8), static_cast<unsigned>(tokens));
