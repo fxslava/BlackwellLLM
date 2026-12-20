@@ -163,13 +163,13 @@ TEST_F(InferenceChat, RecognizesOnlySupportedQ4LayoutAndGuardsDraftAdmission) {
     write(config);
     const auto model = inspect_model(options.model_dir);
     EXPECT_TRUE(model.qwen4);
-    EXPECT_EQ(model.context_limit,384u);
+    EXPECT_EQ(model.context_limit,4096u);
     EXPECT_EQ(model.capabilities.num_full_attention_layers,10);
 #ifdef BLACKWELL_Q4_DRAFTS
     EXPECT_TRUE(model.available);
     auto reject = [&](ChatOptions o) { EXPECT_THROW(resolve_chat(o),std::invalid_argument); };
     auto bad = options;
-    bad.request.max_context_length = 385;
+    bad.request.max_context_length = 4097;
     reject(bad);
     bad = options;
     bad.q4.kv = KvStorage::ram_int8;
