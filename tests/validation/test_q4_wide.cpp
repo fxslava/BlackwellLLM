@@ -1,6 +1,7 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "common/cuda_test_utils.h"
 #include "core/q4_generation.h"
+#include "common/moe_fixture.h"
 #include <cmath>
 #include <cstring>
 
@@ -24,6 +25,71 @@ TEST(Q4WideCpu, WideOptInDoesNotChangeAdmission) {
     EXPECT_EQ(validate(128,KvMode::ram),4096);
     for(auto mode : {KvMode::legacy,KvMode::gpu_int8,KvMode::ram_int8})
         EXPECT_THROW(validate(128,mode),std::invalid_argument);
+}
+
+TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
+    using Step = decoder_detail::Step;
+    using Cache = blackwell::moe::ExpertCache;
+    using Record = Nvfp4Record;
+    DecoderState state(4);
+    CudaVector<float> x(Step::H), result(Step::H), scratch(524288);
+    std::vector<float> input(Step::H);
+    input[0] = 6;
+    x.upload(input);
+    // Zero router weights produce a tie, resolved to expert IDs 0..7.
+    CudaVector<__nv_bfloat16> zeros(Step::I*Step::H);
+    WeightLookup lookup = [&](const std::string& name) -> Step::Weight {
+        if (name == "mlp.gate.weight") return {zeros.d_ptr,256*Step::H};
+        if (name == "mlp.shared_expert_gate.weight") return {zeros.d_ptr,Step::H};
+        return {zeros.d_ptr,zeros.num_elements};
+    };
+    Trace trace;
+    std::string key;
+    Step step{lookup,trace,state,0,false,true,{},0,key};
+    std::vector<float> reference;
+    for (bool early : {false,true}) for (bool precleared : {false,true}) {
+        Cache::MigrationConfig cfg{};
+        cfg.replicate = true;
+        cfg.early_demand = early;
+        cfg.precleared = precleared;
+        for (size_t bad : {0u,7u,8u}) {
+            Cache::Preload source{8,8,Record::raw,8*Record::stride,
+                [bad](size_t id,std::span<uint8_t> record) {
+                    test_utils::fill_cpu_expert(record,id%2==0);
+                    if (id == bad) {
+                        // First rank's invalid block must survive seven good
+                        // ranks. Last rank's invalid down scale hits flag 55.
+                        if (id == 0) record[Record::block_offset(1)] = 127;
+                        else record[Record::block_offset(0)] = 0;
+                    }
+                }};
+            ExclusiveExperts experts(source,8,cfg);
+            for (int pass=0; pass<2; ++pass) {
+                ASSERT_EQ(cudaSuccess,cudaMemsetAsync(scratch.d_ptr,0xff,scratch.num_elements*sizeof(float)));
+                experts.begin_token(1);
+                const auto run = [&] {
+                    step.ffn(x.d_ptr,result.d_ptr,experts,{{scratch.d_ptr,scratch.num_elements}});
+                };
+                if (bad < 8) {
+                    try {
+                        run();
+                        FAIL() << "invalid expert reached the residual";
+                    } catch (const std::runtime_error& error) {
+                        ASSERT_STREQ(error.what(),"Invalid Q4 expert batch");
+                    }
+                    experts.cancel();
+                } else {
+                    ASSERT_NO_THROW(run());
+                    std::vector<float> actual;
+                    result.download(actual);
+                    ASSERT_TRUE(std::isfinite(actual[0]));
+                    ASSERT_NE(actual[0],0.f);
+                    if (reference.empty()) reference = actual;
+                    ASSERT_EQ(0,std::memcmp(reference.data(),actual.data(),actual.size()*sizeof(float)));
+                }
+            }
+        }
+    }
 }
 
 TEST_F(Q4WideCuda, StableGatherAndWeightedScatterPreserveBf16Boundaries) {

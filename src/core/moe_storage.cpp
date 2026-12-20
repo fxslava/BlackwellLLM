@@ -1152,6 +1152,10 @@ bool ExpertCache::early_demand() const noexcept {
     return impl_->migration && impl_->migration->config.early_demand;
 }
 
+bool ExpertCache::precleared() const noexcept {
+    return impl_->migration && impl_->migration->config.precleared;
+}
+
 size_t ExpertCache::free_slots() const {
     const auto& c = *impl_;
     if (c.host.empty() || c.faulted || (c.migration && c.migration->active))

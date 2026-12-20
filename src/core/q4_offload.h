@@ -107,6 +107,7 @@ public:
     }
     HybridStats worker_stats() const { return hybrid_ ? hybrid_->stats() : HybridStats{}; }
     bool early_demand() const { return cache_.early_demand(); }
+    bool precleared() const { return cache_.precleared(); }
     size_t free_slots() const { return cache_.free_slots(); }
     cudaStream_t stream() const { return batch_ ? batch_->compute : nullptr; }
     void begin_token(uint64_t sequence, size_t rows = 1) {

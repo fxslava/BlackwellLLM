@@ -190,6 +190,7 @@ public:
     size_t host_completions(size_t layer, int expert) const;
     void touch_host(size_t layer, int expert);
     bool early_demand() const noexcept;
+    bool precleared() const noexcept;
     size_t free_slots() const;
     static constexpr size_t slab_slots = 16;
     void resize_replicas(size_t slots);

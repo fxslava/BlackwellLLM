@@ -482,10 +482,14 @@ struct Step {
                 add(down + offsets[j]*H, j, nullptr);
             }
         } else {
+            // The contiguous clear from down through scratch includes all
+            // 8 x 7 status words before fence_inputs. Each rank owns its
+            // distinct status slice through check_batch, including on failure.
+            const auto init = flags && experts.precleared() ? StatusInit::precleared : StatusInit::reset;
             size_t j = 0;
             const auto issue = [&](int id, float, const uint8_t* record) {
                 expert(record, x, down, tmp, compute, experts.factors(layer,id),
-                       flags ? flags+ExclusiveExperts::flags_per_expert*j : nullptr);
+                       flags ? flags+ExclusiveExperts::flags_per_expert*j : nullptr,1,init);
                 add(down, j++, compute);
             };
             if (early) {
