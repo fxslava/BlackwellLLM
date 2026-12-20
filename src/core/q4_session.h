@@ -22,18 +22,27 @@ class DecoderSession {
     const Arithmetic arithmetic_;
     const size_t prompt_chunk_;
     const bool batched_;
+    const size_t scheduler_chunk_;
     DecoderState state_;
-    bool group_ = true;
+    const bool group_;
     size_t extent() const { return (std::max)(tile,prompt_chunk_); }
 public:
     static constexpr size_t staging_bytes = tile * row;
     static constexpr size_t scratch_words = 2 * 1024 * 1024;
     static constexpr size_t workspace_bytes = staging_bytes + scratch_words*sizeof(float);
+    static constexpr size_t staging_for(size_t width) {
+        return (std::max)(tile,width)*row;
+    }
+    static constexpr size_t scratch_for(size_t width) {
+        return scratch_words + (width > 8 ? 40960*width : 0);
+    }
+    static constexpr size_t workspace_for(size_t width) {
+        return staging_for(width) + scratch_for(width)*sizeof(float);
+    }
 private:
     PinnedHostPool staging_{extent()*row};
     DeviceBuffer<uint8_t> rows_{extent()*row};
-    DeviceBuffer<float> scratch_{prompt_chunk_>8 && batched_
-        ? scratch_words+40960*prompt_chunk_ : scratch_words};
+    DeviceBuffer<float> scratch_{scratch_for(batched_ ? prompt_chunk_ : 1)};
     cudaStream_t transfer_ = nullptr;
     cudaEvent_t ready_ = nullptr;
     int device_ = 0;
@@ -42,24 +51,12 @@ private:
 public:
     explicit DecoderSession(int capacity, Arithmetic arithmetic = Arithmetic::ordered,
                             KvMode mode = KvMode::legacy, size_t prompt_chunk = tile,
-                            bool batched = false
-#ifdef BLACKWELL_QSA_RESEARCH
-                            , QsaPath path = QsaPath::normal, bool group = true
-#endif
-                            )
+                            bool batched = false, QsaPath path = QsaPath::normal,
+                            bool group = true, size_t scheduler_chunk = 0)
         : arithmetic_(arithmetic), prompt_chunk_(prompt_chunk), batched_(batched),
-          state_(validate(capacity,arithmetic,mode,prompt_chunk,batched
-#ifdef BLACKWELL_QSA_RESEARCH
-                          , path
-#endif
-                          ),mode
-#ifdef BLACKWELL_QSA_RESEARCH
-                 , path
-#endif
-                 ) {
-#ifdef BLACKWELL_QSA_RESEARCH
-        group_ = group;
-#endif
+          scheduler_chunk_(scheduler_chunk ? scheduler_chunk : prompt_chunk),
+          state_(validate(capacity,arithmetic,mode,prompt_chunk,batched,path),mode,path),
+          group_(group) {
         CUDA_CHECK_THROW(cudaGetDevice(&device_));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
         try {
@@ -70,15 +67,10 @@ public:
         }
     }
 
-    static int validate(int capacity, Arithmetic arithmetic, KvMode mode, size_t chunk, bool batched
-#ifdef BLACKWELL_QSA_RESEARCH
-                        , QsaPath path = QsaPath::normal
-#endif
-                        ) {
-#ifdef BLACKWELL_QSA_RESEARCH
+    static int validate(int capacity, Arithmetic arithmetic, KvMode mode, size_t chunk, bool batched,
+                        QsaPath path = QsaPath::normal) {
         if (batched && path==QsaPath::pointer && mode==KvMode::gpu && arithmetic==Arithmetic::bf16 &&
             chunk>8 && chunk<=1024) return capacity;
-#endif
         if (batched && (mode == KvMode::legacy || chunk < 2 || chunk > moe::ExpertCache::kBatch))
             throw std::invalid_argument("Batched Q4 requires paged BF16 arithmetic and chunk 2..8");
         if (!chunk || chunk > tile)
@@ -126,9 +118,13 @@ public:
             if (id >= decoder_detail::Step::V) throw std::out_of_range("Q4 token");
         const float* logits = nullptr;
         while (!ids.empty()) {
-            const auto part = ids.first((std::min)(prompt_chunk_, ids.size()));
-            logits = run(part,reader,hash,scale,experts,weights,trace,stop);
-            ids = ids.subspan(part.size());
+            auto chunk = ids.first((std::min)(scheduler_chunk_, ids.size()));
+            ids = ids.subspan(chunk.size());
+            while (!chunk.empty()) {
+                const auto part = chunk.first((std::min)(prompt_chunk_,chunk.size()));
+                logits = run(part,reader,hash,scale,experts,weights,trace,stop);
+                chunk = chunk.subspan(part.size());
+            }
         }
         return logits;
     }
@@ -154,6 +150,9 @@ public:
         if (arithmetic_ == Arithmetic::numpy && experts.stream()) throw std::invalid_argument("Migration requires ordered Q4 arithmetic");
         if (arithmetic_ == Arithmetic::numpy && position() + ids.size() > 4) throw std::out_of_range("Q4 NumPy verification context");
         const bool grouped = batched_ && ids.size() > 1;
+        // A wide session keeps the original decode and small-batch kernels.
+        // Operator research above 4096 requires the long-context ranker.
+        const bool native_small = batched_ && prompt_chunk_>8 && ids.size()<=8 && capacity()<=4096;
         if (grouped && (ids.size() > prompt_chunk_ || experts.hybrid() || !experts.stream()))
             throw std::invalid_argument("Invalid batched prefill tile or expert mode");
         std::array<std::array<uint64_t,16>,tile> local;
@@ -195,14 +194,14 @@ public:
                     check();
                     experts.begin_token(sequence_,ids.size());
                     result = forward_tile(ids,p,state_,experts,weights,rows_.get(),scale,
-                                          {scratch_.get(),scratch_.count()},trace,wait,arithmetic_,stop,group_);
+                                          {scratch_.get(),scratch_.count()},trace,wait,arithmetic_,stop,group_,native_small);
                     check();
                 },phase);
             } else state_.run(ids, [&](size_t i, int p) {
                 check();
                 experts.begin_token(sequence_);
                 result = forward_tile(ids.subspan(i,1), p, state_, experts, weights, rows_.get() + i*row,
-                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop);
+                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop, group_, native_small);
                 check();
             },phase);
         } catch (...) {

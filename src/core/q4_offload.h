@@ -189,6 +189,7 @@ public:
     }
     auto& singleton_teams() { return singleton_; }
     void touch_singleton(size_t layer, int id) { cache_.touch_host(layer,id); }
+#endif
     void prepare_layer(size_t layer, std::stop_token stop) { cache_.prepare_layer(layer,stop); }
     template<class Consume>
     void dispatch_wide(size_t layer, std::span<const int> ids, std::span<const Cache::RowUse> usage,
@@ -197,7 +198,6 @@ public:
         fence_inputs();
         cache_.migrate(layer,ids,stream(),consume,stop,{},usage);
     }
-#endif
 private:
     void fence_inputs() {
         CUDA_CHECK_THROW(cudaEventRecord(batch_->inputs,nullptr));
