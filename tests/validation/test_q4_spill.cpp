@@ -214,8 +214,8 @@ TEST_F(Q4Spill, ExactResidentVsOverflowAndNormalRestore) {
                         // and the preceding decode row inside an open page.
                         for (int j=0;j<=i%6;++j) {
                             const int page=(j+i/4)%6;
-                            for (int k=0;k<4;++k)
-                                selection[i*2051+4*j+k]=page*16+(i%4)*4+k;
+                            for (int lane=0;lane<4;++lane)
+                                selection[i*2051+4*j+lane]=page*16+(i%4)*4+lane;
                         }
                         selection[i*2051+100]=101;
                         selection[i*2051+101]=selection[i*2051];
