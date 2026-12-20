@@ -4,6 +4,7 @@
 #include "core/moe_storage.h"
 #include "core/q4_cache.h"
 #include <numeric>
+#include <cstring>
 
 namespace {
 using namespace blackwell::qwen4;
@@ -217,6 +218,57 @@ TEST_F(Q4CudaElastic, LongIndexerStableAcrossEveryPowerOfTwoBoundary) {
                     << "visible=" << visible << " tied=" << tied;
             }
         }
+    }
+}
+
+// Scatter a short reference's 2051 rows across all sixteen high nibbles.
+// Physical order and the physical-index modulo 256 stay identical. Only
+// descriptors and the 129 selected payload pages need actual GPU storage.
+TEST_F(Q4CudaElastic, HighPositionBitsPreserveGlobalNormalization) {
+    using blackwell::kv::PageView;
+    constexpr int n=2051, short_end=65536, end=1<<20;
+    constexpr int base=short_end-n, first=base/16, pages=short_end/16-first;
+    CudaVector<__nv_bfloat16> data(pages*16*1024);
+    CudaVector<PageView> table(end/16);
+    CudaVector<int> ids(n), invalid(1);
+    CudaVector<float> q(4096), gate(4096), output(4096), scratch(8720/4);
+    q.upload(test_utils::random_uniform(4096,71));
+    gate.upload(test_utils::random_uniform(4096,72));
+    const auto values=test_utils::random_uniform(data.num_elements,73);
+    std::vector<__nv_bfloat16> bf(values.size());
+    std::transform(values.begin(),values.end(),bf.begin(),[](float x){ return __nv_bfloat16(x); });
+    data.upload(bf);
+    std::vector<float> control;
+    for (int pass=0;pass<4;++pass) {
+        const int cap=pass ? end : short_end;
+        std::vector<int> selected(n);
+        std::vector<PageView> views(table.num_elements,{data.d_ptr,16,blackwell::kv::Format::bf16});
+        for (int i=0;i<n;++i) {
+            const int pos=base+i, page=pos/16-first;
+            const int high=pass ? page*15/(pages-1) : 0;
+            const int id=pos+(high<<16);
+            selected[n-1-i]=id;
+            auto& view=views[id/16];
+            view.data=pass==3 && page%2 ? nullptr : data.d_ptr+page*16*1024;
+        }
+        ASSERT_EQ(selected.front(),cap-1);
+        table.upload(views);
+        ids.upload(selected);
+        PagedAttention op{cap-1,1,cap,16,{table,size_t(cap/16)},{q,4096},{ids,n},
+                          {gate,4096},{output,4096},blackwell::kv::Phase::decode,{invalid,1},true};
+        ASSERT_EQ(cudaMemsetAsync(output.d_ptr,0xff,4096*sizeof(float),nullptr),cudaSuccess);
+        if (pass==3) spill_pointed(op,scratch.d_ptr,data.d_ptr+(base%16)*1024);
+        else if (pass==2) intra(op,scratch.d_ptr,nullptr);
+        else pointed(op,scratch.d_ptr,nullptr);
+        ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+        std::vector<int> status;
+        invalid.download(status);
+        ASSERT_EQ(status[0],0);
+        std::vector<float> actual;
+        output.download(actual);
+        ASSERT_TRUE(std::all_of(actual.begin(),actual.end(),[](float x){return std::isfinite(x);}));
+        if (!pass) control=actual;
+        else EXPECT_EQ(std::memcmp(control.data(),actual.data(),4096*sizeof(float)),0) << pass;
     }
 }
 }
