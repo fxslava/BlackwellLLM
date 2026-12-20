@@ -235,7 +235,8 @@ struct Step {
     }
 
     void expert(const uint8_t* record, const float* x, float* down, Scratch tmp,
-                cudaStream_t stream, const float* factors, int* flags, int rows = 1) const {
+                cudaStream_t stream, const float* factors, int* flags, int rows = 1,
+                StatusInit init = StatusInit::reset) const {
         QSA_RANGE("QSA.expert_gpu");
         const size_t t = rows;
         using Record = Nvfp4Record;
@@ -244,7 +245,8 @@ struct Step {
             check(cudaMemcpy(local, record + Record::pair_offset(0), sizeof(local), cudaMemcpyDeviceToHost));
             factors = local;
         }
-        // Each operation overwrites one flag. Batch outputs remain provisional
+        // Group dispatch clears all slots once before the input fence.
+        // Each operation has one flag. Batch outputs remain provisional
         // until all 7 x 8 flags have been checked before the residual join.
         auto* status = flags ? flags : tmp.take<int>(1);
         auto complete = [&] {
@@ -254,7 +256,7 @@ struct Step {
         auto* blocks = tmp.take(Record::scales);
         // Same E4M3FN bytes as PLE. Apply each projection's global multiplier in GEMM.
         check(launch_ple_decode({record + Record::block_offset(0),Record::scales},
-            {blocks,Record::scales}, 1.f, {status,1}, stream));
+            {blocks,Record::scales}, 1.f, {status,1}, stream, false, init));
         complete();
         auto* packed = tmp.take<uint8_t>(t*H/2);
         auto* scales = tmp.take<uint8_t>(t*H/16);
@@ -262,13 +264,13 @@ struct Step {
         const auto dot = [&](int p, const float* input, float* output, int n, int k) {
             check(launch_nvfp4_activation({rows, k, factors[2*p], {input,t*k*sizeof(float)},
                 {packed,t*k/2}, {scales,t*k/16}, {restored,t*k*sizeof(float)},
-                {status,sizeof(int)}}, stream, native));
+                {status,sizeof(int)}}, stream, native, init));
             complete();
             constexpr size_t groups = Record::scales / 3;
             check(launch_e2m1_gemm({rows, n, k, native ? factors[2*p] : 1.f, factors[2*p+1], {restored,t*k*sizeof(float)},
                 {record + Record::weight_offset(p), Record::packed/3},
                 {blocks + p*groups, groups*sizeof(float)}, {output,t*n*sizeof(float)},
-                {status,sizeof(int)}}, stream,!native && (numpy || p != 0),native,rows>8));
+                {status,sizeof(int)}}, stream,!native && (numpy || p != 0),native,rows>8,init));
             complete();
         };
         auto* gate = tmp.take(t*I);

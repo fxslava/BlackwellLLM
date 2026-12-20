@@ -101,13 +101,13 @@ cudaError_t run_ple(Ple op, cudaStream_t stream) noexcept {
 } // namespace
 
 cudaError_t launch_ple_decode(MixView<const uint8_t> rows, MixView<float> embedding,
-                              float scale, MixView<int> invalid, cudaStream_t stream, bool native) noexcept {
+                              float scale, MixView<int> invalid, cudaStream_t stream, bool native, StatusInit init) noexcept {
     if (!rows.count || rows.count % H || rows.count / H > 65535 ||
         !std::isfinite(scale * 448.0f) || scale < 512 * FLT_MIN ||
         !valid(rows, rows.count) || !valid(embedding, rows.count) || !valid(invalid, 1) ||
         !disjoint(rows, embedding, invalid))
         return cudaErrorInvalidValue;
-    auto err = cudaMemsetAsync(invalid.data, 0, sizeof(int), stream);
+    auto err = init == StatusInit::reset ? cudaMemsetAsync(invalid.data, 0, sizeof(int), stream) : cudaSuccess;
     if (err != cudaSuccess) return err;
     decode_rows<<<rows.count / threads, threads, 0, stream>>>(rows.data, embedding.data, scale, invalid.data, native);
     return cudaGetLastError();

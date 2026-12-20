@@ -203,19 +203,19 @@ __global__ void gemm_native(E2m1Gemm op) { accumulate<float,true>(op); }
 
 } // namespace
 
-cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream, bool native) noexcept {
+cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream, bool native, StatusInit init) noexcept {
     if (!valid(op)) return cudaErrorInvalidValue;
-    auto err = cudaMemsetAsync(op.invalid.data, 0, sizeof(int), stream);
+    auto err = init == StatusInit::reset ? cudaMemsetAsync(op.invalid.data, 0, sizeof(int), stream) : cudaSuccess;
     if (err != cudaSuccess) return err;
     quantize<<<blocks(op.packed.bytes, threads), threads, 0, stream>>>(op, native);
     return cudaGetLastError();
 }
 
-cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64, bool native, bool reuse) noexcept {
+cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64, bool native, bool reuse, StatusInit init) noexcept {
     if (!valid(op) || (native && (fp64 || !(op.input_scale * op.global_scale > 0) ||
                                   !std::isfinite(op.input_scale * op.global_scale))))
         return cudaErrorInvalidValue;
-    auto err = cudaMemsetAsync(op.invalid_scale.data, 0, sizeof(int), stream);
+    auto err = init == StatusInit::reset ? cudaMemsetAsync(op.invalid_scale.data, 0, sizeof(int), stream) : cudaSuccess;
     if (err != cudaSuccess) return err;
     const size_t count = op.block_scales.bytes / sizeof(float);
     check_scales<<<blocks(count, threads), threads, 0, stream>>>(op.block_scales.data, count, op.invalid_scale.data);
