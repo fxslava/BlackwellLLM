@@ -36,11 +36,38 @@ void connected_full(const float* x, float* result, Scratch tmp, int rows) const 
         {prepared,t*512},{state.keys(layer),groups*128},{state.tail(layer),384},
         {tmp.take(t*groups),t*groups},{ids,t*2051}},compact_path(state.path())));
 #ifdef BLACKWELL_QSA_RESEARCH
+    // Layer 39. Save staged K,V and the final 1024 Q,gate,ordered IDs.
+    // Keep this out of normal builds and use a private, fresh output file.
+    if (layer==39 && position<8192) {
+        if (const char* path=std::getenv("BW_Q4_ATTN_FIXTURE"); path && *path) {
+            std::ofstream file(path,std::ios::binary|std::ios::app);
+            file.seekp(0,std::ios::end);
+            const auto prior=std::streamoff(position)*1024+
+                std::streamoff(position>7168 ? position-7168 : 0)*(8192+2051);
+            if (rows!=64 || file.tellp()!=prior*4)
+                throw std::runtime_error("Expected fresh aligned Q4 attention fixture");
+            auto save = [&](const void* ptr,size_t count) {
+                std::vector<char> bytes(count*4);
+                check(cudaMemcpy(bytes.data(),ptr,bytes.size(),cudaMemcpyDeviceToHost));
+                file.write(bytes.data(),bytes.size());
+            };
+            save(k,t*512);
+            save(v,t*512);
+            if (position>=7168) {
+                save(q,t*4096);
+                save(gate,t*4096);
+                save(ids,t*2051);
+            }
+            file.close();
+            if (!file) throw std::runtime_error("Cannot save Q4 attention fixture");
+        }
+    }
     // Private fixture only. Save the last 1024 prepared queries in order,
     // then the visible pooled keys once. No model bytes or control tokens.
     if (layer==39 && position>=7168 && position<8192) {
         if (const char* path=std::getenv("BW_Q4_INDEX_FIXTURE"); path && *path) {
             std::ofstream file(path,std::ios::binary|std::ios::app);
+            file.seekp(0,std::ios::end);
             if (rows!=64 || file.tellp()!=std::streamoff(position-7168)*512*4)
                 throw std::runtime_error("Expected fresh aligned Q4 index fixture");
             auto save = [&](const float* ptr,size_t count) {
