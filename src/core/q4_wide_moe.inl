@@ -7,8 +7,9 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
     using Cache = moe::ExpertCache;
     constexpr int batch = Cache::kBatch;
     const int assignments = 8*rows;
-    std::vector<int> selected(assignments), order(assignments);
-    std::vector<float> probabilities(assignments);
+    if (!experts.stream() || assignments > ExclusiveExperts::Routes::capacity)
+        throw std::invalid_argument("Q4 wide route extent");
+    auto& [selected,order,probabilities] = experts.routes();
     // Keep the legacy stream wait outside the blocking pageable D2H call.
     // Otherwise it may also stall the concurrent bank upload API on WDDM.
     if (experts.stream_layers()) check(cudaStreamSynchronize(nullptr));

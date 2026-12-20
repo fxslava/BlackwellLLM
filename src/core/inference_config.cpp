@@ -333,7 +333,8 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
     require(plan.pinned_budget>=plan.pinned_bytes, "Qwen4 needs at least " +
             std::to_string(plan.pinned_bytes) + " bytes of pinned staging");
 
-    plan.host_workspace = NgramReader::workspace_bytes + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
+    plan.host_workspace = NgramReader::workspace_bytes + sizeof(ExclusiveExperts::Routes)
+                        + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
                         + Generation::history_bytes(context) + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
     plan.device_workspace = DecoderSession::workspace_for(width) + sizeof(float)*DecoderSession::extra_scores(width,context);
     // Preserve driver and metadata slack separately from known payloads.

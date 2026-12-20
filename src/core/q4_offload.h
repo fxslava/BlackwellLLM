@@ -22,6 +22,13 @@ class ExclusiveExperts {
 public:
     static constexpr size_t flags_per_expert = 7; // block scales + three quantize/GEMM pairs
     static constexpr size_t batch_flags = moe::ExpertCache::kBatch * flags_per_expert;
+    // One owner validates all eight ranks before dispatch. The host arrays
+    // are reused after each synchronous permutation upload, never by workers.
+    struct Routes {
+        static constexpr int capacity = 8*1024;
+        std::array<int,capacity> selected, order;
+        std::array<float,capacity> probabilities;
+    };
 
 private:
     using Cache = moe::ExpertCache;
@@ -32,6 +39,7 @@ private:
         cudaStream_t compute = nullptr;
         cudaEvent_t inputs = nullptr;
         PinnedHostPool flags{batch_flags*sizeof(int)};
+        Routes routes;
 
         explicit Batch(const Cache::Preload& source) {
             if (source.raw_bytes != Nvfp4Record::raw || !source.read ||
@@ -196,6 +204,7 @@ public:
     void touch_singleton(size_t layer, int id) { cache_.touch_host(layer,id); }
 #endif
     bool stream_layers() const { return stream_layers_; }
+    Routes& routes() { return batch_->routes; }
     void prepare_layer(size_t layer, std::stop_token stop) { cache_.prepare_layer(layer,stop); }
     template<class Consume>
     void dispatch_wide(size_t layer, std::span<const int> ids, std::span<const Cache::RowUse> usage,
