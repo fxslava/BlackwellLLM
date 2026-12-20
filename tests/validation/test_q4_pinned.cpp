@@ -50,7 +50,7 @@ TEST(Q4CpuPinned, FullBankAndAuxiliaryAdmissionIsAtomic) {
 
 constexpr size_t per_layer = 9, layers = 3, records = layers*per_layer;
 constexpr size_t raw = 120, stride = ExpertCache::aligned_stride(raw);
-constexpr size_t bytes = records*stride;
+constexpr size_t bank_bytes = records*stride;
 constexpr std::array<int,3> route{8,3,0}; // includes the one-record tail of a layer upload
 
 void check_pinned(const uint8_t* src) {
@@ -65,7 +65,7 @@ struct Bank {
     std::array<const uint8_t*,records> destinations{};
     size_t reads = 0;
     ExpertCache::Preload source(size_t fail = records) {
-        return {records,per_layer,raw,bytes,[this,fail](size_t key,std::span<uint8_t> dst) {
+        return {records,per_layer,raw,bank_bytes,[this,fail](size_t key,std::span<uint8_t> dst) {
             ++reads;
             check_pinned(dst.data());
             if (key == fail) throw std::runtime_error("injected partial checkpoint read");
@@ -80,7 +80,7 @@ struct Bank {
 TEST_F(Q4CudaPinned, RejectBeforePreloadAndRecoverPartialConstruction) {
     Bank bank;
     ExpertCache::MigrationConfig cfg{};
-    cfg.direct_budget = bytes;
+    cfg.direct_budget = bank_bytes;
     EXPECT_THROW(ExpertCache(bank.source(),1,cfg),std::invalid_argument);
     cfg.replicate = true;
     --cfg.direct_budget;
@@ -93,7 +93,7 @@ TEST_F(Q4CudaPinned, RejectBeforePreloadAndRecoverPartialConstruction) {
     moe::HostLease last;
     {
         ExpertCache cache(bank.source(),1,cfg);
-        EXPECT_EQ(cache.pinned_bytes(),bytes);
+        EXPECT_EQ(cache.pinned_bytes(),bank_bytes);
         EXPECT_EQ(cache.stats().verified_records,records);
         EXPECT_EQ(bank.reads,records);
         last = cache.lease_host(1,8);
@@ -108,7 +108,7 @@ TEST_F(Q4CudaPinned, DirectEvictionFailedUploadCancellationAndRetry) {
     Bank bank;
     ExpertCache::MigrationConfig cfg{};
     cfg.replicate = true;
-    cfg.direct_budget = bytes;
+    cfg.direct_budget = bank_bytes;
     bool fail = true;
     cfg.inject = [&](ExpertCache::FaultPoint point,size_t rank) {
         if (fail && rank==1 && point==ExpertCache::FaultPoint::Uploaded)
@@ -162,7 +162,7 @@ TEST_F(Q4CudaPinned, DirectLayerTailAndOutstandingUploadAtTeardown) {
     Bank bank;
     ExpertCache::MigrationConfig cfg{};
     cfg.replicate = cfg.stream_layers = true;
-    cfg.direct_budget = bytes;
+    cfg.direct_budget = bank_bytes;
     CudaVector<uint8_t> result(route.size()*stride);
     {
         ExpertCache cache(bank.source(),2*per_layer+1,cfg);
@@ -174,7 +174,7 @@ TEST_F(Q4CudaPinned, DirectLayerTailAndOutstandingUploadAtTeardown) {
         });
         EXPECT_EQ(cache.stats().stream_bytes,per_layer*stride);
         EXPECT_EQ(cache.stats().download_bytes,0u);
-        EXPECT_EQ(cache.pinned_bytes(),bytes);
+        EXPECT_EQ(cache.pinned_bytes(),bank_bytes);
         // No explicit drain. The next layer's worker and the consuming
         // stream must finish before the pinned layers and slots are freed.
     }
