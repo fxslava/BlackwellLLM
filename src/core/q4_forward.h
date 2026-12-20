@@ -517,6 +517,9 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
 
     for (; step.layer < 40; ++step.layer) {
         QSA_RANGE("QSA.layer");
+#ifdef BLACKWELL_QSA_RESEARCH
+        QSA_RANGE(p==7168 && rows==1024 && step.layer==39 ? "QSA.profile8k" : "QSA.other");
+#endif
         if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 layer");
         step.prefix = "model.language_model.layers." + std::to_string(step.layer) + ".";
         if (rows>8) experts.prepare_layer(step.layer,stop);
