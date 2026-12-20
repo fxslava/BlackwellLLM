@@ -1,6 +1,6 @@
 # Develop integration report for Wave 5.5
 
-**GO for local development.** Default builds exclude Qwen4. The reference path and explicit Tensor Core option are integrated. Automatic Tensor Core promotion and public release remain **NO-GO**. No Wave 6 work was started.
+**GO for local development.** Default builds exclude Qwen4. The reference path and explicit Tensor Core option are integrated. Automatic Tensor Core promotion and public release remain **NO-GO**. For subsequent changes see [Wave 6.1 verification](../qwen4/verification.md).
 
 ## Ancestry and scope
 

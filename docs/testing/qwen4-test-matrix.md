@@ -168,7 +168,7 @@ Never substitute cross-policy reproducibility for independent accuracy.
   place for any failed quality or native check.
 - Require the original seven exact trimmed answers with EOS, full
   UTF-8 streams, 12 exact free runs across modes, all teacher logits,
-  reset, cancellation, retry and the existing 384-position admission.
+  reset, cancellation, retry and the pinned 384-position control.
 - Verify weighted accumulation in ascending order, BF16 multiplication
   and addition, GDN epsilon and small magnitudes, PLE status, rounded
   probabilities, rotary casts and the local-scale expert epilogue.

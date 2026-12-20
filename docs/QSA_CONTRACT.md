@@ -1,4 +1,6 @@
-# Private Qwen4 QSA contract
+# Historical private Qwen4 QSA contract
+
+For the integrated wide decoder, current limits and exact rank rules use the [maintained Qwen4 guide](qwen4/README.md). The following constraints describe the original short-context design.
 
 Design record for Engine 7af909c and Golden fa72da4, codex/q4-qsa-kv.
 Capabilities below are design limits. A checkpoint needs separate evidence for

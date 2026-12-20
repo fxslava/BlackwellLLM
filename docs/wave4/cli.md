@@ -1,6 +1,6 @@
 # Qwen4 chat and prefill controls
 
-Use the existing **blackwell_llm** executable on Windows. The in-process chat path is draft-only and has a 384-position limit including template, history, EOS and generation reserve. Qwen4 is unavailable in the default build and through dense serving. The COM model admission rules are unchanged. See [all chat controls](../CHAT.md#qwen4-settings-and-tuning-matrix), [session API](api.md) and [resource planning](memory.md).
+Use the existing **blackwell_llm** executable on Windows. The in-process chat path is draft-only and has a [plan-dependent limit](../qwen4/README.md) including template, history, EOS and generation reserve. Qwen4 is unavailable in the default build and through dense serving. The COM model admission rules are unchanged. See [all chat controls](../CHAT.md#qwen4-settings-and-tuning-matrix), [session API](api.md) and [resource planning](memory.md).
 
 ## Build and inspect
 
@@ -31,8 +31,10 @@ Inspection reads metadata and checks resource availability. It does not preload 
 | --expert-transfer | auto, demand, late, eager | Default and auto use demand. Explicit streaming requires wide, replicated, chunk above 8 and at least 513 total slots. Two transient banks occupy 512 slots. |
 | --prefill-stats | Off, no value | Print actual width, token selection and first token consumption times, prefill and decode hit/miss counts and bytes, grouped savings and worker wait. |
 | --slots, --protection | 1–1024 and 0–2 | Default slot request 1024 with depth 1. Auto tuning can shrink unpinned capacity. Explicit counts must fit. |
-| --kv, --arithmetic | gpu and bf16 by default | Wide requires both defaults. Small requires paged BF16 arithmetic. See [legacy representations](../CHAT.md#qwen4-settings-and-tuning-matrix). |
-| --ctx, --max-new-tokens | 4–384 and positive, defaults 384 and 64 | Reserve generation positions even when EOS might occur earlier. A formatted prompt must fit. |
+| --kv, --arithmetic | gpu and bf16 by default | Wide accepts gpu or ram with BF16. Small requires paged BF16 arithmetic. See [legacy representations](../CHAT.md#qwen4-settings-and-tuning-matrix). |
+| --ctx, --max-new-tokens | 4–1,048,576 and positive, defaults 4096 and 64 | Reserve generation positions even when EOS might occur earlier. A formatted prompt must fit. |
+| --kv-slots, --kv-transfer, --residency | Clean page count, sync or async, fixed or dynamic | Wide RAM only. Dynamic requires replicated demand. |
+| --attention-backend | auto, reference, simt, tensor-core | [Dispatch contract](../workspace/TENSOR_CORE_ATTENTION.md) |
 | --ram-mib, --vram-mib, --pinned-mib | Positive MiB | Lower existing admission limits. Insufficient budget can trigger an unpinned automatic fallback or a startup error. |
 | --trace-tokens | Off | Print visible IDs. Compare these and EOS under identical input and sampling settings. |
 

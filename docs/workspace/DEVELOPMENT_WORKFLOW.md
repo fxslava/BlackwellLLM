@@ -41,6 +41,6 @@ if ($record.Engine -ne $sha -or (Get-FileHash $record.Path).Hash -ne $record.SHA
 Copy-Item -LiteralPath "$build/chat.json" -Destination Tools/chat.json
 ~~~
 
-For validation builds, use [the paired build recipe](WORKSPACE_LAYOUT.md). Build the default with BLACKWELL_Q4_DRAFTS=OFF in another fresh directory and keep BLACKWELL_QSA_RESEARCH=OFF. Build validation_tests and integration_tests. Enable BLACKWELL_GOLDEN_DIR for checkpoint tests. Preserve the external model and use the exact paired test commit. Commands and numerical scope are in [the integration report](DEVELOP_INTEGRATION_REPORT.md) and Golden/docs/workspace.
+For validation builds, use [the paired build recipe](WORKSPACE_LAYOUT.md). Build the default with BLACKWELL_Q4_DRAFTS=OFF in another fresh directory and keep BLACKWELL_QSA_RESEARCH=OFF. Build validation_tests and integration_tests. Enable BLACKWELL_GOLDEN_DIR for checkpoint tests. Preserve the external model and use the exact paired test commit. Use the [current integration record](../qwen4/verification.md) and [numerical contract](NUMERICAL_ACCEPTANCE.md).
 
 Review each staged path. Save logs under the ticket evidence path and write the handoff before checkpointing. Use the [branch rules](BRANCHING_STRATEGY.md) and the [release checks](CODEX_SESSION_SLOTS.md). Never point a new build at an archived CMake cache. The existing public release restrictions still apply.

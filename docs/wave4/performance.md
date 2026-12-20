@@ -8,7 +8,7 @@ These measurements apply to an RTX 5070 12 GB, Ryzen 5 7500F and roughly 64 GiB 
 |---|---|---|
 | Decode-heavy conversation | Existing CPU-first or dynamic scheduling with serial prefill | AVX-512 availability, CPU contention and continuation latency |
 | Small GPU prefill | Small mode with up to eight rows | Per-token dispatch overhead and weight reuse |
-| Longer GPU prefill | GPU auto, BF16, demand replicas. Fit the prompt in one tile where feasible | Prompt length is bounded by the 384-position session capacity, including generated tokens |
+| Longer GPU prefill | GPU auto, BF16, demand replicas. Fit the prompt in one tile where feasible | Reserve generation within the admitted context. The 384-position runs below are historical controls |
 | Reduced steady-state host retention | Exclusive demand | Each occupied victim requires a save. Initial preload must still fit |
 | Testing overlap | Explicit late or eager with replicated wide prefill | Spare bandwidth, unused uploads, first decode and the reduced persistent pool |
 

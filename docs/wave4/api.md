@@ -1,6 +1,6 @@
 # InferenceSession for draft Qwen4
 
-Use the in-process C++20 interface for one text conversation. Build Engine with `BLACKWELL_Q4_DRAFTS=ON`. The default remains OFF. This path works with `BLACKWELL_QSA_RESEARCH=OFF` and needs no Golden artifacts. The public COM factory, dense serving protocol and model release gates are unchanged. Session capacity remains **384 total positions**, including template tokens, prior turns and generation.
+Use the in-process C++20 interface for one text conversation. Build Engine with `BLACKWELL_Q4_DRAFTS=ON`. The default remains OFF. This path works with `BLACKWELL_QSA_RESEARCH=OFF` and needs no Golden artifacts. The public COM factory, dense serving protocol and model release gates are unchanged. [Session capacity](../qwen4/README.md) defaults to 4,096 positions, including template tokens, prior turns and generation.
 
 ## Quick start
 
@@ -53,7 +53,7 @@ public:
 | Field on ChatOptions | Meaning for Qwen4 |
 |---|---|
 | `model_dir`, `system_prompt` | Model root and optional system message. Initial encoding includes the fixed reasoning-off instruction. |
-| `request` | `InferenceConfig`. Chat defaults to automatic total context, greedy temperature 0 and top-p 1. Context must resolve to 4–384. One non-branching text sequence. |
+| `request` | `InferenceConfig`. Chat defaults to automatic total context, greedy temperature 0 and top-p 1. Context must resolve to 4–1,048,576 with GPU wide mode required above 4,096. One non-branching text sequence. |
 | `max_new_tokens`, `top_k`, `seed` | 64, 20 and 0 by default. Reserve the entire positive generation maximum at each call. Top-k must be 1–248320. A positive temperature uses per-call seeded top-k and top-p sampling. |
 | `preference`, `execution` | Balanced by default. Performance selects dynamic scheduling when no execution or schedule is specified. Quality requires BF16 arithmetic and excludes INT8 decode. |
 | `autotune` | Defaults true. May size unpinned expert capacity and CPU teams against available resources. Explicit counts are binding. |
@@ -65,13 +65,15 @@ public:
 |---|---|
 | `schedule` | `Execution::cpu_first`, `gpu`, `dynamic`. Overrides `ChatOptions::execution`, which overrides the preference default. CPU-first and dynamic require AVX-512F/DQ and serial prefill. |
 | `teams`, `threads` | CPU-capable scheduling only. Default request four teams of one worker, at most six workers and within hardware capacity. |
-| `arithmetic`, `kv` | `ArithmeticMode::bf16` defaults to `KvStorage::gpu`. `ordered` requires `legacy`. Other inherited storage values are `ram`, `gpu_int8`, `ram_int8`. Wide prefill requires original GPU BF16. |
+| `arithmetic`, `kv` | `ArithmeticMode::bf16` defaults to `KvStorage::gpu`. `ordered` requires `legacy`. Other inherited storage values are `ram`, `gpu_int8`, `ram_int8`. Wide prefill uses original BF16 with GPU or managed RAM KV. |
 | `ple` | `PleStorage::hybrid` by default, also `ram` or `ssd`. |
 | `slots`, `protection` | 1–1024 physical expert slots, default request 1024. Protection depth 0, 1 or 2, default 1. |
 | `prefill_mode`, `prefill_width`, `chunk` | `PrefillMode::automatic`, `serial`, `small_batch`, `wide`. See [execution](execution.md) for sizing and automatic selection. Width is a physical ceiling. Chunk bounds scheduler input. |
 | `batched_prefill` | Existing small-batch switch. Requires GPU experts and paged BF16 arithmetic. Do not combine with mode or width. |
 | `residency` | `ExpertResidency::automatic`, `exclusive`, `replicated`. Replicas require GPU scheduling. |
 | `transfer` | `ExpertTransfer::automatic`, `demand`, `eager`, `late`. Streaming requires replicated wide execution, chunk above eight and more than 512 slots. |
+| `kv_slots`, `kv_async`, `dynamic_budget` | [Managed RAM](../wave5/KV_PAGE_OFFLOAD.md) only. Elastic budgets require replicated demand. |
+| `attention_backend` | [Reference, SIMT, automatic or explicit Tensor Core](../workspace/TENSOR_CORE_ATTENTION.md) |
 | `diagnostics` | Defaults false. Enables per-turn timing and counter fields. |
 
 `EffectiveConfig` carries the model, normalized request, context, sampling choices, tuning settings and backend-specific plan. Qwen4 populates `q4` with a `Q4Plan`. Its resolved mode, width, chunk, schedule, teams, threads, slots, protection, arithmetic, KV, PLE, residency, transfer and fallback are fixed for the session. `ple_bytes`, host/device workspaces and allowances, planned RAM/VRAM/pinned bytes and their respective budgets are planning quantities. A successful construction still depends on contemporaneous physical memory.

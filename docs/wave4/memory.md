@@ -40,7 +40,7 @@ For configured width W, [DecoderSession](../../src/core/q4_session.h) uses 2048 
 | 512 | 93,323,264 | 29,606,628 | 8,771,363,460 |
 | 1024 | 178,257,920 | 30,655,204 | 8,856,298,116 |
 
-Calculated for GPU-only execution at C = 384, 1024 expert slots and the device allowance above. W caps an execution tile. It cannot raise the 384-position chat limit. Avoid provisioning width 1024 for a short public chat.
+Calculated for GPU-only execution at C = 384, 1024 expert slots and the device allowance above. W caps an execution tile. The 384 positions here are a worked example. For managed RAM and larger contexts see [scaling](../qwen4/scaling.md).
 
 ## Interpreting process measurements
 

@@ -7,8 +7,7 @@ can run a supported dense model selected explicitly. Building or running the
 synthetic Engine suites needs no weights.
 
 The local session leaves public Qwen4 creation and generation guarded,
-including the COM DLL, bridge, GUI and CLI `--serve` path. The Qwen4 limit
-remains **384 total positions**. The [inherited baseline](handoffs/develop-verification.md)
+including the COM DLL, bridge, GUI and CLI `--serve` path. [Qwen4 wide prefill](qwen4/README.md) supports up to 1,048,576 positions subject to admission. The [inherited baseline](handoffs/develop-verification.md)
 records all 21 failed native comparisons, generation at 5/7 and a distinct
 INT8 p16 result. A completed chat does not establish parity, quality or
 performance approval. See the [chat handoff](handoffs/develop-chat.md)
@@ -180,7 +179,7 @@ The following order is independent of option order on the command line.
 | Common option | Meaning |
 |---|---|
 | `--model DIR`, `-m DIR` or positional directory | Specify once. Interactive default is Qwen4. `--chat` is implicit. |
-| `--ctx N` | Total positions. Omit for automatic sizing, equivalent to API request length 0. Dense defaults to 16,384 capped by a known model limit. Qwen4 accepts 4–384 and defaults to 384. |
+| `--ctx N` | Total positions. Omit for automatic sizing, equivalent to API request length 0. Dense defaults to 16,384 capped by a known model limit. Qwen4 defaults to 4,096. Above 4,096 use GPU wide prefill and check admission. |
 | `--max-new-tokens N` | Default 64. Must be positive and smaller than the context. A turn must fit the formatted prompt, history and generation budget. |
 | `--temperature F`, `--top-p F` | Defaults 0 (greedy) and 1. Temperature must be finite and nonnegative. Top-p must be in (0, 1]. |
 | `--system TEXT` | Optional system message. Dense chat supplies its existing assistant instruction by default. |

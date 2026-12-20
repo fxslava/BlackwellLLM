@@ -6,16 +6,16 @@ the *shape* behind them.
 
 ## Current workspace and develop integration
 
-Start with [the Wave 5.5 integration report](workspace/DEVELOP_INTEGRATION_REPORT.md) and [development workflow](workspace/DEVELOPMENT_WORKFLOW.md).
+Start with [Qwen4 architecture and measured limits](qwen4/README.md), [critical path](qwen4/critical-path.md) and [development workflow](workspace/DEVELOPMENT_WORKFLOW.md).
 See [layout](workspace/WORKSPACE_LAYOUT.md), [slot lifecycle](workspace/CODEX_SESSION_SLOTS.md), [branch governance](workspace/BRANCHING_STRATEGY.md), [GPU lease](workspace/GPU_LEASE_PROTOCOL.md), [archive](workspace/EXPERIMENT_ARCHIVE.md) and [recovery](workspace/REPOSITORY_RECOVERY.md).
 Read [attention](workspace/TENSOR_CORE_ATTENTION.md) and [acceptance](workspace/NUMERICAL_ACCEPTANCE.md) before selecting arithmetic.
-See [Wave 6 execution](workspace/WAVE6_EXECUTION.md) and the [local handoff](workspace/WAVE6_HANDOFF.md).
+See [RAM execution](workspace/WAVE6_EXECUTION.md) and the [verification record](qwen4/verification.md).
 
 ## Qwen4 draft execution reference
 
 The historical Wave 5 snapshot includes [Wave 5 launch profiles and session limits](wave5/WAVE5_INTEGRATION.md).
 See [admission decisions](wave5/WAVE5_ACCEPTANCE.md) and [reproduction](wave5/WAVE5_REPRO.md).
-The Wave 4 materials below describe the historical baseline.
+The execution and option references below include current limits. Performance snapshots retain their historical configurations.
 
 The [interactive CLI guide](wave4/cli.md) and [InferenceSession API](wave4/api.md)
 cover the existing local C++ tier. Start with the [C++20 example](wave4/session_example.cpp).
