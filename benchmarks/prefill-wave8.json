@@ -1,0 +1,188 @@
+{
+  "schema_version": 1,
+  "tag": "baseline/prefill-wave8",
+  "revisions": {
+    "engine": "dc683190844e2d22cbb2905a12da66132fa9aa7e",
+    "golden": "4a4c9fba8b640ef6672307ef3b308aaf5fee7fdc",
+    "built_engine": "b76183c821f3ee8ee25a3398b3fb70a0832ba003",
+    "built_golden": "c847678e7e1b765025e29a0448d2ccc0af91a022",
+    "engine_src_tree": "4c5c6b5540780804a529844f7e1fc96805afa3da"
+  },
+  "model": {
+    "repository": "nvidia/Qwen4-35B-A3B-NVFP4",
+    "revision": "00b1f612ea8c24739c2fc38d010d92ce54349e22",
+    "index_sha256": "9e6f00c4c192b22d7afefff639fd8cbe6d55d4f8d7585aad53f8759778c01b52"
+  },
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5070 12 GB",
+    "cpu": "AMD Ryzen 5 7500F",
+    "os": "Windows WDDM",
+    "cuda": "13.2",
+    "msvc": "14.43.34808",
+    "python": "3.11",
+    "tiktoken": "0.14.0"
+  },
+  "build": {
+    "preset": "core-release",
+    "configuration": "Release",
+    "target": "blackwell_llm",
+    "cmake": {
+      "CMAKE_CUDA_ARCHITECTURES": "120-real",
+      "BLACKWELL_Q4_DRAFTS": "ON",
+      "BLACKWELL_QSA_RESEARCH": "OFF",
+      "USE_SILERO_VAD": "OFF",
+      "BLACKWELL_GOLDEN_DIR": ""
+    },
+    "measured_cli_sha256": "cf17aa7fa8f4bcc6c6c3ab67de34c3a97a78c2b1caa29fccee06be281f160c2f"
+  },
+  "workload": {
+    "family": "code",
+    "corpus_engine_revision": "592c80b20ae31ea5a17fcc52e164ef78511851de",
+    "source_dir": "src",
+    "prefix_tokens": 12256,
+    "suffix": " Reply with the word OK.",
+    "template_tokens": 23,
+    "prompt_tokens": 12288,
+    "physical_width": 1024,
+    "tiles": 12,
+    "kv_payload_pool_bytes": 67108864,
+    "kv_page_bytes": 32768,
+    "kv_storage": "BF16",
+    "strict_reference": true
+  },
+  "driver": "scripts/q4_wave61.py",
+  "cli_args": [
+    "--model",
+    "{model}",
+    "--execution",
+    "gpu",
+    "--ctx",
+    "12320",
+    "--max-new-tokens",
+    "8",
+    "--prefill-width",
+    "1024",
+    "--prefill-mode",
+    "wide",
+    "--slots",
+    "768",
+    "--trace-tokens",
+    "--prefill-stats",
+    "--attention-backend",
+    "reference",
+    "--expert-transfer",
+    "late",
+    "--residency",
+    "fixed",
+    "--kv",
+    "ram",
+    "--kv-slots",
+    "2048",
+    "--kv-transfer",
+    "async"
+  ],
+  "resolved_plan": {
+    "context": "12320",
+    "max_new_tokens": "8",
+    "temperature": "0",
+    "top_p": "1",
+    "top_k": "20",
+    "seed": "0",
+    "reasoning_effort": "off",
+    "arithmetic": "bf16",
+    "schedule": "gpu",
+    "slots": "768",
+    "prefill_mode": "wide",
+    "prefill_width": "1024",
+    "chunk": "1024",
+    "kv": "ram",
+    "kv_slots": "2048",
+    "kv_transfer": "async",
+    "residency": "fixed",
+    "reserve_mib": "1536",
+    "attention_backend": "reference",
+    "overflow_attention": "reference",
+    "attention": "intra64+pointer+native",
+    "expert_residency": "replicated",
+    "expert_transfer": "late",
+    "fallback": "none",
+    "protection": "1",
+    "ple": "hybrid",
+    "ple_bytes": "67108864"
+  },
+  "expected": {
+    "stream_bytes": 217436651520,
+    "stream_useful_bytes": 190526034688,
+    "prefill_misses": 107672,
+    "prefill_hits": 0,
+    "prefill_saved": 3824488,
+    "kv_requests": 639984,
+    "kv_faults": 11381,
+    "kv_payload": 1713995776,
+    "kv_d2h": 1260011940,
+    "kv_h2d": 1726222816,
+    "predicted": 40926,
+    "useful": 35945,
+    "ids": [
+      3793,
+      13
+    ],
+    "position": 12291,
+    "eos": 1,
+    "input_sha256": "2bbdbff7858beae94acd59a99a31f83428ccdf3a4f4f0dcb1362153d6f26a08a",
+    "tiled": 0,
+    "failures": 0,
+    "changes": 0
+  },
+  "measurement": {
+    "processes": 3,
+    "turns_per_process": 1,
+    "profiled": false,
+    "metric": "prefill_ms",
+    "aggregate": "median",
+    "throughput_formula": "1000 * prompt_tokens / median_prefill_ms",
+    "samples_ms": [
+      22690.032,
+      22668.959,
+      22760.519
+    ],
+    "median_prefill_ms": 22690.032,
+    "median_prefill_seconds": 22.69,
+    "median_tokens_per_second": 541.56
+  },
+  "implementation_commits": {
+    "ordered_moe_and_stream_groups": [
+      "cacdff6b32847803e7246fd6bc887fc36ee80dd1",
+      "c49a7d63867e9a7d08de0d118f2b1d955d779aa6"
+    ],
+    "gdn_state_and_bf16_panels": [
+      "2a0accf268422a264679f2f177cb72ace9ab83fe",
+      "eae83c01a45725414a1b0cb1b726ec7d33398290"
+    ],
+    "router_wait": [
+      "810a8e75616e0e629dd3276f33af5b6d00794073"
+    ],
+    "causal_ple": [
+      "16127114dd9db140fb537930f55aefdf1d2fea4c"
+    ],
+    "workspace_reuse": [
+      "d8bb42b1f33e875cb8de72a9235bb36e3d27b7f5",
+      "4f8f69a772b9108fb992bc32fa9d620c15475c91",
+      "c8351af76ceb2778489fedecd863ca683d56fa7c",
+      "3f8c483890eae403251144bb1a38e3f467ff30f7"
+    ],
+    "validation": [
+      "cdf3ff7cde91b4d0651e3acbb16b7ee4b6eaf561",
+      "fc157392ef5caf339a9635c29caff160ed2ea7f3",
+      "a92862c71b86d73c4d09792b93d16cbc51f2156c"
+    ],
+    "diagnostics": [
+      "a6e4ec731c2c420b88bbcbee8f4082be83e0022e",
+      "59cad0ee409af49e63c54080ae11ee51df68ccaf",
+      "61cfd193e59fbba618d26e909959e4e2a73479fa",
+      "b6e64d776a07f0082bf0e2ca7b2fe69ecc135069"
+    ]
+  },
+  "golden_evidence": "evidence/wave8/develop.json",
+  "golden_auditor": "scripts/q4_wave8_check.py"
+}

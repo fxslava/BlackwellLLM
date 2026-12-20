@@ -86,6 +86,61 @@ The four prefix cases require explicit BLACKWELL_MOE_DUMPS_4 and BLACKWELL_MOE_D
 
 The frozen fast-decode screen ran three transcripts per process. Median rates in order were 16.12 tokens/s on develop, 16.20 on the saved Wave 8 executable and 16.45 on develop again. All transcripts matched. The contemporaneous Wave 8 control fell between the two develop measurements. Its historical median was 16.65. This is a short regression check. It cannot establish sustained decode performance.
 
+### Frozen prefill regression
+
+Use the [versioned manifest](../../benchmarks/prefill-wave8.json) for **baseline/prefill-wave8**. Both annotated tags point at the integrated revisions in the manifest. The Engine documentation commit following the tag adds this record. The original Wave 8 result of 542.25 tokens/s remains a historical measurement. The reference for future regressions is **541.56 tokens/s**, measured on the clean develop build.
+
+| Trial | Prefill ms | Tokens/s |
+|---|---:|---:|
+| p1 | 22,690.032 | 541.56 |
+| p2 | 22,668.959 | 542.06 |
+| p3 | 22,760.519 | 539.88 |
+
+**Measurement.** Run each trial in a new single-session CLI process on an otherwise idle RTX 5070. Use the first turn, no profiler and no discarded trials. The separate fast-decode check between p1 and p2 contributes no samples. [InferenceSession timing](../../src/core/q4_inference.cpp) starts after formatting and admission checks. It ends when [generation](../../src/core/q4_generation.h) records readiness immediately after prompt execution, before greedy selection. Model loading, first-token selection, decode and teardown are excluded. Divide 12,288 by the median of the three unrounded durations in seconds. Use 22,690.032 ms for calculations and 22.690 s for display. A positive time delta means slower prefill. The observed spread is descriptive. No timing tolerance has been adopted.
+
+**Input and execution.** The pinned Golden driver reads the sorted source archive at the corpus revision in the manifest, normalizes whitespace and fits a natural code prefix, decimal discriminator and fixed request to 12,265 tokens. The template adds 23. The input hash covers the UTF-8 CLI transcript, including LF, exit and the final LF. Use the specified NVFP4 checkpoint and 12,320 context positions, eight reply tokens maximum and greedy selection. Twelve 1,024-row tiles run strict BF16 model arithmetic, exact index selection and reference attention including overflow. The fixed pool holds 2,048 × 32 KiB of original BF16 KV payload with asynchronous RAM restoration. Its 64 MiB excludes descriptors and staging. The hybrid PLE cache has its own 64 MiB allowance.
+
+**Accepted dispatch.** Keep 768 replicated expert slots with late streaming, two alternating 256-record device banks and two pinned halves of eight records. The [router wait](dma-submission.md) precedes blocking readback. [Grouped MoE](moe-tiles.md) uses ordered 8 × 2 dots, stable scatter and a sticky layer status. [GDN](gdn.md) carries FP32 state columns across ordered rows. Aligned BF16 projections use 8 × 8 panels with the original reduction order. [Causal PLE](../wave4/execution.md) advances history once per slice of up to 64 rows. [Owner workspaces](allocations.md) reuse routing, hash and lookup storage. Graph capture, extra buffering, query hints, Tensor Core MoE and reordered recurrence remain experimental.
+
+**Reproduction.** Keep this manifest in a separate checkout if building the exact tag. Use the Release draft build above with research disabled and the model, toolchain and flags in the manifest. Resolve $manifest to the JSON file, $golden to the paired Golden checkout and $src to an Engine checkout with the corpus revision available. Use a fresh private $logs directory. Run only on a reserved, idle board. The driver takes the GPU lease. To check completed runs offline, load $baseline and skip the launch loop.
+
+~~~powershell
+$baseline = Get-Content $manifest -Raw | ConvertFrom-Json -AsHashtable
+foreach ($id in 'p1','p2','p3') {
+    python -B "$golden/$($baseline.driver)" $src $cli $model "$logs/$id" --length 12288
+    if ($LASTEXITCODE) { throw "Trial failed at $id" }
+}
+~~~
+
+The offline comparison below checks the resolved plan, exact input, output, expert and KV counters and single-binary requirement before reporting a timing delta. The archived binary hash identifies the measured build. A fresh build may have a different hash. Investigate signature differences before comparing timings. The 12K screen complements the separate bytewise lifecycle tests.
+
+~~~powershell
+$runs = @("$logs/p1","$logs/p2","$logs/p3")
+$audit = python -B "$golden/$($baseline.golden_auditor)" 12288 @runs
+if ($LASTEXITCODE) { throw 'Inconsistent or incomplete trials' }
+$report = $audit | ConvertFrom-Json -AsHashtable
+if (($report.runs.binary | Sort-Object -Unique).Count -ne 1) { throw 'Mixed executables' }
+$times = foreach ($dir in $runs) {
+    $run = Get-Content "$dir/turn.json" -Raw | ConvertFrom-Json -AsHashtable
+    $row = $run.rows[0]
+    foreach ($key in $baseline.resolved_plan.Keys) {
+        if ($run.plan[$key] -cne $baseline.resolved_plan[$key]) { throw "Plan changed at $key" }
+    }
+    foreach ($key in $baseline.expected.Keys) {
+        $actual = if ($key -eq 'input_sha256') { $report.common[$key] } else { $row[$key] }
+        if (($actual -join ',') -cne ($baseline.expected[$key] -join ',')) { throw "Mismatch at $key" }
+    }
+    [double]$row.prefill_ms
+}
+$ms = ($times | Sort-Object)[1]
+$rate = 1000 * $baseline.workload.prompt_tokens / $ms
+[pscustomobject]@{
+    MedianMs = $ms
+    TokensPerSecond = [math]::Round($rate, 2)
+    TimeDeltaPct = [math]::Round(100 * ($ms / $baseline.measurement.median_prefill_ms - 1), 3)
+}
+~~~
+
 ## Historical Wave 6.1 verification
 
 | Build | Selected validation | Integration | Golden |
