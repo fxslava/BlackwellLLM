@@ -21,7 +21,7 @@ struct Gather {
         #pragma unroll
         for (int i=0; i<4; ++i) {
             const int j = start+(threadIdx.x%32)/8+4*i;
-            address[i] = j<count ? intra_row(op,ids.ids[j],0) : nullptr;
+            address[i] = j<count ? intra_row(op,ids.id(j),0) : nullptr;
         }
     }
 };
@@ -139,7 +139,7 @@ __global__ void normalize(const CompactRow* rows, Plane* scores, int start) {
     __shared__ unsigned short ranks[2051];
     __shared__ float weight[2051], peak, denominator;
     for (int i = d; i < count; i += 256) {
-        ranks[i] = selection.ranks[i];
+        ranks[i] = selection.rank(i);
         weight[i] = __bfloat162float(plane[i])/16.f;
     }
     __syncthreads();
@@ -223,7 +223,7 @@ void tensor_prefill(blackwell::qwen4::PagedAttention op, float* scratch, cudaStr
     using namespace blackwell::qwen4::tensor_detail;
     auto* rows = reinterpret_cast<blackwell::qwen4::CompactRow*>(scratch);
     auto* scores = reinterpret_cast<Plane*>(rows+op.tokens);
-    blackwell::qwen4::compact_selection<<<op.tokens,256,0,stream>>>(op,rows);
+    blackwell::qwen4::launch_selection(op,rows,stream);
     if (cudaPeekAtLastError() != cudaSuccess) return;
     for (int start = 0; start < op.tokens; start += slice) {
         const int n = op.tokens-start < slice ? op.tokens-start : slice;

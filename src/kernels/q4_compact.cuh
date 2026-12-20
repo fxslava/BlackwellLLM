@@ -1,17 +1,21 @@
 #pragma once
 #include <type_traits>
 #include <cub/block/block_scan.cuh>
+#include <cub/block/block_radix_sort.cuh>
 
 // Included in the paged BF16 attention translation unit.
 namespace blackwell::qwen4 {
 namespace {
 
-// One record per query. All 65536 uint16 token values are legal. Only the
-// rank count (at most 2051) can carry an invalid-table sentinel.
+// Each CSR rank is at most 2050, so its upper nibble can carry the
+// corresponding physical ID's high bits. A compact record covers 2^20
+// positions without increasing scratch or changing the short path layout.
 struct alignas(4) CompactRow {
-    unsigned short ids[2051];     // distinct, ascending physical positions
+    unsigned short ids[2051];     // low 16 bits of distinct ascending positions
     unsigned short offsets[257];  // CSR offsets by physical position mod 256
-    unsigned short ranks[2051];   // ascending indices into ids for each residue
+    unsigned short ranks[2051];   // low 12 bits are ranks by residue
+    __device__ int id(int i) const { return ids[i] | ((ranks[i] & 0xf000) << 4); }
+    __device__ int rank(int i) const { return ranks[i] & 0xfff; }
 };
 static_assert(sizeof(CompactRow) == 8720);
 
@@ -78,11 +82,91 @@ __global__ void compact_selection(PagedAttention op, CompactRow* rows, bool spil
     }
 }
 
+// For a long prefix, sort just the 2051 support IDs. A second sort
+// groups their ascending physical ranks by residue, preserving the original
+// thread-local denominator order. Neither scan depends on the context size.
+__global__ void long_selection(PagedAttention op, CompactRow* rows, bool spill) {
+    constexpr int items = 9;
+    constexpr unsigned sentinel = 1u << 20;
+    using Sort = cub::BlockRadixSort<unsigned,256,items>;
+    using Scan = cub::BlockScan<int,256>;
+    __shared__ union {
+        typename Sort::TempStorage sort;
+        typename Scan::TempStorage scan;
+    } work;
+    __shared__ unsigned sorted[256*items], ids[2051];
+    __shared__ int counts[256];
+    const int row = blockIdx.x, d = threadIdx.x, pos = op.start + row;
+    CompactRow& out = rows[row];
+    bool bad = pos >= int(sentinel);
+    unsigned keys[items];
+    counts[d] = 0;
+    for (int i=0; i<items; ++i) {
+        const int j = items*d+i;
+        const int id = j<2051 ? op.ids.data[row*2051+j] : -1;
+        keys[i] = sentinel;
+        if (id<0 || id>pos) continue;
+        keys[i] = unsigned(id);
+        if (op.sparse) {
+            const auto page = op.pages.data[id / op.page_rows];
+            bad |= (!page.data && !spill) || page.format != kv::Format::bf16 ||
+                   page.rows <= id % op.page_rows || page.rows > op.page_rows ||
+                   reinterpret_cast<uintptr_t>(page.data) % alignof(__nv_bfloat16);
+        }
+    }
+    if (__syncthreads_or(bad) || (!op.sparse && !valid_pages<false>(op))) {
+        if (!d) {
+            atomicExch(op.invalid.data,1);
+            out.offsets[256] = 0xffff;
+        }
+        return;
+    }
+    Sort(work.sort).Sort(keys,0,21);
+    for (int i=0; i<items; ++i) sorted[d*items+i] = keys[i];
+    __syncthreads();
+    int count = 0;
+    for (int i=0; i<items; ++i) {
+        const int j = d*items+i;
+        if (keys[i]==sentinel || (j && keys[i]==sorted[j-1])) keys[i] = sentinel;
+        else ++count;
+    }
+    int start;
+    Scan(work.scan).ExclusiveSum(count,start);
+    __syncthreads();
+    for (int i=0; i<items; ++i) {
+        const unsigned id = keys[i];
+        if (id==sentinel) continue;
+        ids[start] = id;
+        atomicAdd(counts+(id&255),1);
+        keys[i] = ((id&255)<<12) | unsigned(start++);
+    }
+    __syncthreads();
+    Sort(work.sort).Sort(keys,0,21);
+    __syncthreads();
+    int offset, total;
+    Scan(work.scan).ExclusiveSum(counts[d],offset,total);
+    out.offsets[d] = static_cast<unsigned short>(offset);
+    if (!d) out.offsets[256] = static_cast<unsigned short>(total);
+    for (int i=0; i<items; ++i) {
+        const int j = d*items+i;
+        if (j>=total) break;
+        out.ids[j] = static_cast<unsigned short>(ids[j]);
+        out.ranks[j] = static_cast<unsigned short>(((ids[j]>>16)<<12) | (keys[i]&0xfff));
+    }
+}
+
+inline void launch_selection(PagedAttention op, CompactRow* rows, cudaStream_t stream, bool spill=false) {
+    if (op.start+op.tokens<=65536)
+        compact_selection<<<op.tokens,256,0,stream>>>(op,rows,spill);
+    else
+        long_selection<<<op.tokens,256,0,stream>>>(op,rows,spill);
+}
+
 // A resolved row is borrowed from the already validated, leased BF16 table.
 // The pointed specialization spends an extra 2051*(8-2) shared bytes per CTA
 // to move the page quotient, remainder and descriptor lookup out of QK and PV.
 // Keep the original specialization as the occupancy and timing control.
-__device__ inline float compact_value(const PagedAttention& op, unsigned short id, int element) {
+__device__ inline float compact_value(const PagedAttention& op, int id, int element) {
     return read_element<false>(op, id, element);
 }
 
@@ -98,12 +182,12 @@ __global__ void compact_attend(PagedAttention op, const CompactRow* rows,
     const CompactRow& selected = rows[row];
     const int count = selected.offsets[256];
     if (count == 0xffff) return;
-    using Key = std::conditional_t<Pointed, const __nv_bfloat16*, unsigned short>;
+    using Key = std::conditional_t<Pointed, const __nv_bfloat16*, int>;
     __shared__ Key keys[2051];
     __shared__ unsigned short ranks[2051];
     __shared__ float weight[2051];
     for (int i = d; i < count; i += 256) {
-        const unsigned short id = selected.ids[i];
+        const int id = selected.id(i);
         if constexpr (Pointed) {
             const int page = id / op.page_rows;
             const int within = id - page * op.page_rows;
@@ -113,7 +197,7 @@ __global__ void compact_attend(PagedAttention op, const CompactRow* rows,
         } else {
             keys[i] = id;
         }
-        ranks[i] = selected.ranks[i];
+        ranks[i] = selected.rank(i);
     }
     const int first = selected.offsets[d], end = selected.offsets[d+1];
     __syncthreads();
@@ -169,7 +253,7 @@ __global__ void compact_attend(PagedAttention op, const CompactRow* rows,
 template<bool Pointed>
 static void launch_compact(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t stream) {
     auto* rows = reinterpret_cast<blackwell::qwen4::CompactRow*>(scratch);
-    blackwell::qwen4::compact_selection<<<op.tokens,256,0,stream>>>(op, rows);
+    blackwell::qwen4::launch_selection(op,rows,stream);
     if (cudaPeekAtLastError() != cudaSuccess) return;
     blackwell::qwen4::compact_attend<Pointed><<<dim3(16,op.tokens),256,0,stream>>>(op, rows);
 }
@@ -185,7 +269,7 @@ void pointed(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t s
 namespace blackwell::qwen4 {
 void spill_pointed(PagedAttention op, float* scratch, const __nv_bfloat16* missing) {
     auto* rows = reinterpret_cast<CompactRow*>(scratch);
-    compact_selection<<<1,256>>>(op, rows, true);
+    launch_selection(op,rows,nullptr,true);
     if (cudaPeekAtLastError() != cudaSuccess) return;
     compact_attend<true,true><<<16,256>>>(op, rows, missing);
 }
