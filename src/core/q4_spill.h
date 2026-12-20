@@ -75,7 +75,7 @@ class SpillStore {
     std::vector<unsigned char> selected_;
     std::vector<int> demand_, trace_pages_;
     std::array<std::vector<int>,layers> last_;
-    std::ofstream trace_;
+    std::ofstream trace_, groups_;
     int slots_ = 0, used_ = 0, oldest_ = -1, newest_ = -1;
     int position_ = 0, end_ = 0;
     uint64_t generation_ = 0;
@@ -178,6 +178,26 @@ class SpillStore {
         const int cutoff = position_/page_rows;
         for (int i=0; i<op.tokens; ++i) {
             if (trace_.is_open()) trace_pages_.clear();
+            if (groups_.is_open()) {
+                // Each selected complete group and the incomplete causal tail
+                // include their first row. Keep selector order, including ties.
+                std::array<int,517> record;
+                record.fill(-1);
+                record[0] = layer;
+                record[1] = op.start+i;
+                record[2] = position_;
+                record[3] = op.phase==kv::Phase::decode;
+                size_t next = 4;
+                for (int j=0; j<ranks; ++j) {
+                    const int id = ids[i*ranks+j];
+                    if (id>=0 && id<=op.start+i && id%4==0) {
+                        if (next==record.size()) throw std::logic_error("Invalid QSA group count");
+                        record[next++] = id/4;
+                    }
+                }
+                groups_.write(reinterpret_cast<const char*>(record.data()),sizeof(record));
+                if (!groups_) throw std::runtime_error("Cannot write BW_QSA_GROUP_TRACE");
+            }
             for (int j=0; j<ranks; ++j) {
                 const int id = ids[i*ranks+j];
                 if (id<0 || id>op.start+i) continue;
@@ -269,6 +289,10 @@ public:
             trace_.open(path,std::ios::out|std::ios::app);
             if (!trace_) throw std::runtime_error("Cannot append BW_QSA_TRACE");
             if (trace_.tellp()==0) trace_ << "layer,start,pages,chunk,phase\n";
+        }
+        if (const char* path = std::getenv("BW_QSA_GROUP_TRACE"); path && *path) {
+            groups_.open(path,std::ios::binary|std::ios::app);
+            if (!groups_) throw std::runtime_error("Cannot append BW_QSA_GROUP_TRACE");
         }
         if (async_) CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_,cudaStreamNonBlocking));
     }
@@ -432,6 +456,7 @@ public:
                 pages_[key].generation = ++generation_;
             }
         if (trace_.is_open()) trace_.flush();
+        if (groups_.is_open()) groups_.flush();
         position_=end_;
         active_=sealed_=false;
     }
