@@ -242,6 +242,8 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
                 plan.prefill_mode!=PrefillMode::wide || plan.transfer!=ExpertTransfer::demand) throw;
             plan.prefill_mode=PrefillMode::small_batch;
             plan.prefill_width=8;
+            if (p.residency.value_or(ExpertResidency::automatic)==ExpertResidency::automatic)
+                plan.residency=ExpertResidency::exclusive;
             plan.fallback="wide_budget";
             plan_chat_resources(plan,context,requested,adaptive);
         }
