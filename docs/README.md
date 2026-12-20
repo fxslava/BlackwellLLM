@@ -9,7 +9,7 @@ the *shape* behind them.
 Start with [the Wave 5.5 integration report](workspace/DEVELOP_INTEGRATION_REPORT.md) and [development workflow](workspace/DEVELOPMENT_WORKFLOW.md).
 See [layout](workspace/WORKSPACE_LAYOUT.md), [slot lifecycle](workspace/CODEX_SESSION_SLOTS.md), [branch governance](workspace/BRANCHING_STRATEGY.md), [GPU lease](workspace/GPU_LEASE_PROTOCOL.md), [archive](workspace/EXPERIMENT_ARCHIVE.md) and [recovery](workspace/REPOSITORY_RECOVERY.md).
 Read [attention](workspace/TENSOR_CORE_ATTENTION.md) and [acceptance](workspace/NUMERICAL_ACCEPTANCE.md) before selecting arithmetic.
-[Wave 6 handoff](workspace/WAVE6_HANDOFF.md) records future work.
+See [Wave 6 execution](workspace/WAVE6_EXECUTION.md) and the [local handoff](workspace/WAVE6_HANDOFF.md).
 
 ## Qwen4 draft execution reference
 
