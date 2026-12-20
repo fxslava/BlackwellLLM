@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <numeric>
 #include <random>
 #include <span>
@@ -19,6 +20,15 @@ class Generation {
 public:
     static constexpr size_t limit = 384;
     static constexpr size_t vocab = decoder_detail::Step::V;
+    // A tile has already joined its producer, consumers and page transaction
+    // when it returns. Observe that boundary without tracing individual logits.
+    using Clock = std::chrono::steady_clock;
+    struct Timing {
+        bool detailed = false;
+        Clock::time_point ready{}, selected{};
+        moe::CacheStats prefilled{};
+        double first_decode_ms = 0;
+    };
     struct Result {
         std::vector<uint32_t> tokens;
         bool eos = false;
@@ -64,7 +74,8 @@ public:
                     std::stop_token stop = {}, const Trace& trace = {},
                     HybridMode prefill = HybridMode::first, HybridMode decode = HybridMode::first,
                     std::span<const uint32_t> stop_sequence = {},
-                    float temperature = 0.f, float top_p = 1.f, size_t top_k = 20, uint32_t seed = 0) {
+                    float temperature = 0.f, float top_p = 1.f, size_t top_k = 20, uint32_t seed = 0,
+                    Timing* timing = nullptr) {
         check_idle();
         admit(size_t(session_.capacity()), committed_, prompt.size(), max_new);
         if (stop_sequence.size() > limit || !std::isfinite(temperature) || temperature < 0 ||
@@ -101,12 +112,25 @@ public:
             }
         };
         try {
-            auto* next = session_.run_prompt(std::span(ids_).subspan(committed_,prompt.size()),
-                reader_,hash_,scale_,experts_,weights_,trace,stop);
+            const float* next;
+            {
+                QSA_RANGE("wave3.prefill");
+                next = session_.run_prompt(std::span(ids_).subspan(committed_,prompt.size()),
+                    reader_,hash_,scale_,experts_,weights_,trace,stop);
+            }
+            if (timing) timing->ready = Clock::now();
             experts_.set_mode(decode);
             for (size_t step = 0; step < max_new; ++step) {
                 check();
-                const auto id = select(next,temperature,top_p,top_k,rng);
+                uint32_t id;
+                if (step == 0) {
+                    QSA_RANGE("wave3.greedy");
+                    id = select(next,temperature,top_p,top_k,rng);
+                    if (timing && timing->detailed) {
+                        timing->selected = Clock::now();
+                        timing->prefilled = experts_.stats();
+                    }
+                } else id = select(next,temperature,top_p,top_k,rng);
                 append(id,decode,kv::Phase::decode);
                 if (is_eos(id)) {
                     result.eos = true;
@@ -126,8 +150,12 @@ public:
                     }
                 }
                 check();
+                const bool measure = step == 0 && timing && timing->detailed;
+                const auto start = measure ? Clock::now() : Clock::time_point{};
                 next = session_.run(std::span(ids_).subspan(used-1,1),
                     reader_,hash_,scale_,experts_,weights_,trace,stop,kv::Phase::decode);
+                if (measure)
+                    timing->first_decode_ms = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
                 if (result.eos || result.stopped) break;
             }
             flush(result.tokens.size());
