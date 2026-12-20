@@ -1,0 +1,14 @@
+# Blackwell workspace rules
+
+Read the existing project guidance in CLAUDE.md where present. Preserve the single-engine-thread model, capability checks, tiered configuration, allocation lifetimes and error contracts. Respect the separate Golden numerical and quality gates. The canonical workspace contains paired Engine and Golden repositories. Use PowerShell 7 from the workspace root.
+
+1. Run `./Tools/bw.ps1 doctor` and `./Tools/bw.ps1 slots list`. Acquire a pair with `./Tools/bw.ps1 slots acquire -Task name -Type feature -Base develop -Owner owner`. Check the returned slot identifier. The source of the manager is in Engine/scripts/workspace.
+2. Only edit your own Slots/Snn/Engine and Slots/Snn/Golden. Give each subagent another pair with its own owner and `-Parent Snn`. Agree on interface ownership before editing. The integration owner reviews and integrates named commits. Only that owner updates canonical develop and Tools/pair.json.
+3. Use feature/, fix/, experiment/, integration/, release/ and archive/ branches by responsibility. Keep main and other stable release history untouched. Keep drafts OFF by default. Do not promote new arithmetic without its independent numerical, performance and quality review.
+4. Build under Builds/Snn using revision and configuration directories. Use a fresh directory after CUDA header changes. Write test logs, timings, hashes and handoffs to the assigned Evidence directory. Keep model storage external and read-only. Exclude credentials, private prompts, machine settings, model bytes, binaries, dumps and build caches from Git.
+5. Every GPU job requires the independent Local\BWQ4PrecisionGPU mutex through child exit. Use private redirected streams for tests. The visible chat launcher obtains its own lease. Never kill a user job, bypass a pause marker or start competing jobs.
+6. Review status and diffs, stage only named reviewed paths and commit coherent work. Checkpoint both repositories. Verify remote identity before an authorized Engine push and compare remote hashes afterward. Golden stays local with verified bundles. Never force-push, delete remote branches or publish a release as a side effect of slot operations.
+7. Update the handoff with both HEADs, commands, evidence, limitations and remaining work. Pause unfinished sessions with `slots pause Snn -Owner owner -Handoff path`. Never reclaim dirty, paused or stale work automatically. Keep S08 and its external precision work untouched unless explicitly resumed.
+8. After integration or verified archival, run `slots checkpoint Snn -Owner owner`, leave both trees, then preview `slots release Snn -Owner owner -DryRun` and repeat without the preview flag. Resolve blockers by preserving data. Never force-remove trees or manually rewrite Git registration files.
+
+See Engine/docs/workspace/CODEX_SESSION_SLOTS.md and GPU_LEASE_PROTOCOL.md for full commands. Golden tests must use the compatible Engine revision from the pair manifest.

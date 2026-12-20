@@ -1,10 +1,12 @@
 # QSA page reuse
 
+> Historical Wave 5 snapshot. Original paths and commands describe that run. Use the [canonical workflow](../workspace/DEVELOPMENT_WORKFLOW.md) and [archive map](../workspace/EXPERIMENT_ARCHIVE.md) for current builds and archived inputs.
+
 ## Scope
 
 The checkpoint uses one selected list per layer and query across 16 query heads and two KV heads. A 16-row original BF16 K/V page contains 32,768 bytes across both KV groups. The four indexer heads score groups of four keys together. Multiplying unique requested pages by query heads would overstate traffic. The indexer consumes compressed key metadata and the raw tail before payload fetch. A synchronous readback of its selection joins that producer. Overlap must come from other independent work, a prior prediction, or the next tile after its demand becomes available.
 
-The paired Golden revision 8849821 includes the [machine-readable replay](../../../G/evidence/wave5/reuse-code4096.json). It reads two historical Wave 3 native BF16 code captures covering 4096 positions in layers 3 and 11. The source loader verifies XML completion, mask geometry, group and tail validity, ordering of capture timestamps and job identity. The JSON includes mask digests. Replay assumes the original eight-row decoder transactions within a 512-row scheduler window and omits the eight unobserved layers. It provides logical estimates only. No timing, PCIe measurements or end-to-end speedup follow from these counts.
+The paired Golden revision 8849821 includes the [machine-readable replay](../../../Golden/evidence/wave5/reuse-code4096.json). It reads two historical Wave 3 native BF16 code captures covering 4096 positions in layers 3 and 11. The source loader verifies XML completion, mask geometry, group and tail validity, ordering of capture timestamps and job identity. The JSON includes mask digests. Replay assumes the original eight-row decoder transactions within a 512-row scheduler window and omits the eight unobserved layers. It provides logical estimates only. No timing, PCIe measurements or end-to-end speedup follow from these counts.
 
 ## Grouping opportunity
 
@@ -39,7 +41,7 @@ LFU benefited from the early dense prefix and repeated access to old pages. At 5
 
 ~~~powershell
 python -B scripts/test_q4_wave5_reuse.py
-python -B scripts/q4_wave5_reuse.py D:/Projects/BW-Golden-QSA-Prefill/out/wave3/real.json --wave3 --slots 128 256 384 512 --out out/code.json
+python -B scripts/q4_wave5_reuse.py $env:BW_ARCHIVE/historical/BW-Golden-QSA-Prefill/out/wave3/real.json --wave3 --slots 128 256 384 512 --out out/code.json
 python -B scripts/q4_wave5_reuse.py out/trace.csv --slots 128 512 2048 --out out/replay.json
 ~~~
 
@@ -47,7 +49,7 @@ For new traces use one uninterrupted session per file. CSV columns are layer, st
 
 ## Wave 5 two-turn prose trace
 
-[Golden 2504ed8](../../../G/evidence/wave5/reuse-prose.json) cross-checks all 42,880 trace rows against the actual console transcript. Each ordinal layer 0–9 corresponds to model layer 3, 7, …, 39. The repeated train report used 4,249 prompt positions, then 12 reply tokens, a 15-position follow-up and 12 further reply tokens. The session ran with 8192 logical positions, wide 1024, reference BF16, dynamic residency, 128 initial KV slots and asynchronous transfers. This was one instrumented observation. Trace writing and selection readback are included.
+[Golden 2504ed8](../../../Golden/evidence/wave5/reuse-prose.json) cross-checks all 42,880 trace rows against the actual console transcript. Each ordinal layer 0–9 corresponds to model layer 3, 7, …, 39. The repeated train report used 4,249 prompt positions, then 12 reply tokens, a 15-position follow-up and 12 further reply tokens. The session ran with 8192 logical positions, wide 1024, reference BF16, dynamic residency, 128 initial KV slots and asynchronous transfers. This was one instrumented observation. Trace writing and selection readback are included.
 
 | Turn | Sealed page requests / hits / faults | Predicted / useful | Recorded fault service | KV H2D / D2H bytes | Payload H2D bytes |
 |---|---|---|---:|---|---:|
@@ -68,12 +70,12 @@ Each full prefill transaction has multiple attention slices of at most 64 querie
 Mean adjacent page Jaccard across the ten layers was .8980 then .8911 on the two decode runs. Full-page requests before caching consumed 1.866× and 1.852× the selected row bytes. Active page traffic depends on the evolving pool size. In the separate transaction-level offline replay with 2048 retained slots, only 9 of 56,907 decode requests hit LRU, against 41,804 for LFU, 18,983 for hybrid and 49,152 for the oracle. The replay uses fixed retention and idealized bypass. The real system grew to 2688 slots. This large sensitivity to capacity warrants a matched hardware comparison before changing eviction policy.
 
 ~~~powershell
-python -B scripts/q4_wave5_reuse.py D:/Projects/w5/prose.csv --slots 128 1024 2048 2688 --log D:/Projects/w5/prose.log --out out/prose.json
+python -B scripts/q4_wave5_reuse.py evidence/wave5/prose.csv.gz --slots 128 1024 2048 2688 --log evidence/wave5/runs/prose.log --out out/prose.json
 ~~~
 
 ## Wave 5 code and forced overflow
 
-[Golden 1faf47d](../../../G/evidence/wave5/reuse-code.json) covers all ten layers on repeated integer-addition code. This session used a 512-row prefill width, an 8300 MiB VRAM budget and eight initial slots with dynamic asynchronous RAM backing. The two prompts consumed 2010 and 16 positions, with two 12-token replies. At position 2050 the last two rows are a raw indexer tail. No completed group has yet been excluded. Use the longer prose trace and historical code masks for sparse locality.
+[Golden 1faf47d](../../../Golden/evidence/wave5/reuse-code.json) covers all ten layers on repeated integer-addition code. This session used a 512-row prefill width, an 8300 MiB VRAM budget and eight initial slots with dynamic asynchronous RAM backing. The two prompts consumed 2010 and 16 positions, with two 12-token replies. At position 2050 the last two rows are a raw indexer tail. No completed group has yet been excluded. Use the longer prose trace and historical code masks for sparse locality.
 
 | Turn | Sealed requests / hits / faults | Predicted / useful | Recorded fault service | KV H2D / D2H bytes | Payload H2D bytes |
 |---|---|---|---:|---|---:|
@@ -85,8 +87,8 @@ With only eight slots, the second prefill transaction needed all 32 sealed pages
 Mean adjacent page Jaccard was .99928 and .99930 for the two replies. Mean prefill occupancy on 128, 256, 512 and 1024 suffix queries was .9692, .9375, .8740 and .7470. Position growth explains the drop. The physical-slice reconstruction matched every request count and the independent transcript audit checked positions, stop conditions and budgets.
 
 ~~~powershell
-python -B scripts/q4_wave5_reuse.py evidence/wave5/code.csv.gz --log D:/Projects/w5/bench/code.log --slots 8 128 1024 2048 --out out/code-recheck.json
-python -B scripts/q4_wave5_reuse.py evidence/wave5/prose.csv.gz --log D:/Projects/w5/prose.log --slots 128 1024 2048 2688 --out out/prose-recheck.json
+python -B scripts/q4_wave5_reuse.py evidence/wave5/code.csv.gz --log evidence/wave5/runs/code.log --slots 8 128 1024 2048 --out out/code-recheck.json
+python -B scripts/q4_wave5_reuse.py evidence/wave5/prose.csv.gz --log evidence/wave5/runs/prose.log --slots 128 1024 2048 2688 --out out/prose-recheck.json
 ~~~
 
 Both traces are archived as gzip. Source hashes cover decompressed bytes. The paired log option also accepts gzip.

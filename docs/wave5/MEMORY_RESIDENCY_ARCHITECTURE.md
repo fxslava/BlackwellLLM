@@ -22,7 +22,7 @@ Release always precedes admission. No pending free is counted as credit. The nex
 
 ## Allocation examples
 
-[Machine-readable plans](../../../G/evidence/wave5/runs/plans.json) use width 128, host cap 44,000 MiB, device cap 9,216 MiB and up to 1,024 experts. Numbers below are bytes. Device totals include the fixed 5,650,704,640-byte dense model and 1,073,741,824-byte allowance.
+[Machine-readable plans](../../../Golden/evidence/wave5/runs/plans.json) use width 128, host cap 44,000 MiB, device cap 9,216 MiB and up to 1,024 experts. Numbers below are bytes. Device totals include the fixed 5,650,704,640-byte dense model and 1,073,741,824-byte allowance.
 
 | Capacity | KV | Expert slots | KV device | Recurrent and indexer | Device scratch and staging | Pinned | Device total | Host total |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|

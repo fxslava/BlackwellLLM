@@ -1,5 +1,7 @@
 # Tensor Core QSA prefill results
 
+> Historical Wave 5 snapshot. Original paths and commands describe that run. Use the [canonical workflow](../workspace/DEVELOPMENT_WORKFLOW.md) and [archive map](../workspace/EXPERIMENT_ARCHIVE.md) for current builds and archived inputs.
+
 **Keep the ordered reference as default.** SM120 MMA accelerated isolated attention in all 24 median comparisons, but changed 42,173 of 34,603,008 gated BF16-grid values on captured inputs. The historical zero-difference gate fails. No cosine threshold has been substituted. Native BF16 upstream parity and the inherited answer failures remain separate open issues.
 
 Engine e2b9f6536ab89ccffe0a72cbcb1c56a75ffdb71a supplied the measured CUDA code. The Wave 5 integration picked it up as b9eead95c7ae5de8124e23b456060a29f0f0bcd3. Golden 8f866a97ecd45baaf3e91b4e67543d1bf50b4f31 contains the standalone replay, frozen inputs manifest, per-head measurements, timing trials and report. This comparison precedes the integration of sparse RAM descriptors. It isolates the original GPU BF16 table and excludes the indexer, model loading, other layers, PCIe traffic, sampling and output projection. Use the integration acceptance record for full-model tests.
@@ -56,7 +58,7 @@ PTXAS reported zero spills. QK, normalization and PV used 48 / 40 / 48 registers
 
 ## Integrated TTFT and generation
 
-The [full-model sweep](../../../G/evidence/wave5/runs/widths.json) used synchronous dynamic BF16 RAM backing, 256 initial clean slots, 768 replicated expert slots, capacity 4,096 and a tile ceiling of 1,024. The four successive digit prompts included formatting and used exactly one physical tile each. The model generated one token after each prompt. Each backend completed one warmup sequence and two timed repetitions with reset. Both used the same executable and no overflow query. Median TTFT excludes loading.
+The [full-model sweep](../../../Golden/evidence/wave5/runs/widths.json) used synchronous dynamic BF16 RAM backing, 256 initial clean slots, 768 replicated expert slots, capacity 4,096 and a tile ceiling of 1,024. The four successive digit prompts included formatting and used exactly one physical tile each. The model generated one token after each prompt. Each backend completed one warmup sequence and two timed repetitions with reset. Both used the same executable and no overflow query. Median TTFT excludes loading.
 
 | Physical width | Prior positions | Reference ms | Tensor ms | Reference / tensor output ID |
 |---:|---:|---:|---:|---|

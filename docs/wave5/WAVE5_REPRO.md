@@ -1,5 +1,7 @@
 # Reproducing Wave 5 on Windows
 
+> Historical Wave 5 snapshot. Original paths and commands describe that run. Use the [canonical workflow](../workspace/DEVELOPMENT_WORKFLOW.md) and [archive map](../workspace/EXPERIMENT_ARCHIVE.md) for current builds and archived inputs.
+
 The machine used an RTX 5070 with 12,227 MiB reported by the driver, SM120, CUDA 13.2.51, driver 595.79, VS 2022 Community, MSVC 14.43.34808 and PowerShell 7. The source pair is D:/Projects/w5/main/E and D:/Projects/w5/main/G. Keep the four checkpoint shards in F:/AI/models/Qwen4-35B-A3B-NVFP4 read-only. Do not start a GPU experiment during a conversation. Each application launcher acquires the shared Windows mutex. Avoid wrapping a launcher in a second process holding the same mutex.
 
 ## Existing Release launches
@@ -57,11 +59,12 @@ try {
 
 ## Isolated measurements
 
-Use Python 3.11 with psutil, NVML and NumPy for Golden analysis. These are test dependencies only. The driver creates a private input file, redirects both output streams and uses CREATE_NO_WINDOW. It refuses to benchmark while another application or lease is present. Use a fresh destination for each rerun. Board usage is sampled at approximately 50 ms and may miss brief peaks. Sample columns are elapsed seconds, board bytes, process RSS, private bytes and transcript size. Inter-token quantiles are nearest-rank statistics over visible callback intervals. Rows with one visible token have no measured intervals. Token progress is provisional until the final turn commits.
+Use the current paired Golden checkout with BW_ARCHIVE set as in the [archive map](../workspace/EXPERIMENT_ARCHIVE.md). Use Python 3.11 with psutil, NVML and NumPy for Golden analysis. These are test dependencies only. The driver creates a private input file, redirects both output streams and uses CREATE_NO_WINDOW. It refuses to benchmark while another application or lease is present. Use a fresh destination for each rerun. Board usage is sampled at approximately 50 ms and may miss brief peaks. Sample columns are elapsed seconds, board bytes, process RSS, private bytes and transcript size. Inter-token quantiles are nearest-rank statistics over visible callback intervals. Rows with one visible token have no measured intervals. Token progress is provisional until the final turn commits.
 
 ~~~powershell
 Set-Location D:/Projects/w5/main/G
 $dest='out/wave5-'+(Get-Date -Format yyyyMMdd-HHmmss)
+$env:BW_WAVE5_ARCHIVE=Join-Path $env:BW_ARCHIVE 'historical/w5/main/E'
 foreach($task in 'matrix','forced','code','long','fill','widths','competition'){
     python -B scripts/q4_wave5_matrix.py $dest --task $task
     if ($LASTEXITCODE) {throw $task}

@@ -1,5 +1,7 @@
 # Wave 5 integration
 
+> Historical Wave 5 snapshot. Original paths and commands describe that run. Use the [canonical workflow](../workspace/DEVELOPMENT_WORKFLOW.md) and [archive map](../workspace/EXPERIMENT_ARCHIVE.md) for current builds and archived inputs.
+
 The local Windows pair lives in D:/Projects/w5/main/E and D:/Projects/w5/main/G on codex/q4-wave5-main. The verified Wave 4 parents are Engine fdb4e896c3290e7c87bd52ab2c5a68a4a87b5f84 and Golden 228e8db0653b1fbc35f66ad2b9bf91055f3bd2bf. Engine descends from the wide prefill line at 22d1e20. Both parents were clean. No precision checkpoint was imported. All work is local. The existing develop branches, unrelated worktrees, model shards and D:/Projects/q4w were left alone.
 
 ## Running chat

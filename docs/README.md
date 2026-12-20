@@ -4,9 +4,16 @@ The definitive guide to how this engine is put together, for humans and AI agent
 Read [CLAUDE.md](../CLAUDE.md) first for the working rules; this Atlas is the *why* and
 the *shape* behind them.
 
+## Current workspace and develop integration
+
+Start with [the Wave 5.5 integration report](workspace/DEVELOP_INTEGRATION_REPORT.md) and [development workflow](workspace/DEVELOPMENT_WORKFLOW.md).
+See [layout](workspace/WORKSPACE_LAYOUT.md), [slot lifecycle](workspace/CODEX_SESSION_SLOTS.md), [branch governance](workspace/BRANCHING_STRATEGY.md), [GPU lease](workspace/GPU_LEASE_PROTOCOL.md), [archive](workspace/EXPERIMENT_ARCHIVE.md) and [recovery](workspace/REPOSITORY_RECOVERY.md).
+Read [attention](workspace/TENSOR_CORE_ATTENTION.md) and [acceptance](workspace/NUMERICAL_ACCEPTANCE.md) before selecting arithmetic.
+[Wave 6 handoff](workspace/WAVE6_HANDOFF.md) records future work.
+
 ## Qwen4 draft execution reference
 
-For this branch start with [Wave 5 launch profiles and session limits](wave5/WAVE5_INTEGRATION.md).
+The historical Wave 5 snapshot includes [Wave 5 launch profiles and session limits](wave5/WAVE5_INTEGRATION.md).
 See [admission decisions](wave5/WAVE5_ACCEPTANCE.md) and [reproduction](wave5/WAVE5_REPRO.md).
 The Wave 4 materials below describe the historical baseline.
 

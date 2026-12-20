@@ -1,5 +1,7 @@
 # Wave 5 handoff
 
+> Historical Wave 5 snapshot. Original paths and commands describe that run. Use the [canonical workflow](../workspace/DEVELOPMENT_WORKFLOW.md) and [archive map](../workspace/EXPERIMENT_ARCHIVE.md) for current builds and archived inputs.
+
 The integration is local on codex/q4-wave5-main in both D:/Projects/w5/main/E (Engine) and D:/Projects/w5/main/G (Golden). The original checkout, unrelated branches, checkpoint shards and paused precision investigation were excluded from the work. No development merge or remote push was performed.
 
 ## Start a session
@@ -31,7 +33,7 @@ The old interactive build was used for early chat and the short control. Its inc
 * Verified parents were Engine fdb4e896c3290e7c87bd52ab2c5a68a4a87b5f84 and Golden 228e8db0653b1fbc35f66ad2b9bf91055f3bd2bf. Local track worktrees under D:/Projects/w5 cover app, budget, kv, kvlong, reuse, tensor and verify. The coordinator integrated the changes in main and serialized GPU work. Independent audits use the paired Golden checkout.
 * Engine fe91385243e1fc7eca15a96c4e554fcf6a9faec4 introduced [budget arbitration](MEMORY_RESIDENCY_ARCHITECTURE.md). Engine f96ab534dab302dbb4124c20d8c29d5618ef0cfd implemented [KV backing](KV_PAGE_OFFLOAD.md). Engine 5d4c458ecf5e223df5d35e8c713a7ce49a1249d0 joined the pools to the normal session API. Engine 5f43b0f0a9f3698dd8692e19016a400ce6d123fb extended high positions after selector changes at 38cbf61038462a78d2946fe615237ecfd24b6966.
 * Golden 5ac4a498b0a0ebba0ceaa7760ac59847f576ec06 contains [tensor diagnostics](TENSOR_CORE_QSA_RESULTS.md). See [page replay](QSA_PAGE_REUSE.md) for historical and real traces. Golden de3ca37158db746ef6b89d9d59fb2b873a72bad4 archived the primary production matrix. Golden 2aabaf715ccee01cfd112257b5be833a2f939915 contains the [long trials](LONG_GENERATION_RESULTS.md) and b42c4b6cb0e30079382881629c1497f005f45608 contains the width sweep.
-* Golden daab357213e8f2a416d37d88034e38bc633623ae contains the [complete records](../../../G/evidence/wave5/runs/) including [budget competition](EXPERT_KV_BUDGET_TRADEOFF.md) and startup checks.
+* Golden daab357213e8f2a416d37d88034e38bc633623ae contains the [complete records](../../../Golden/evidence/wave5/runs/) including [budget competition](EXPERT_KV_BUDGET_TRADEOFF.md) and startup checks.
 
 ## Decision and open work
 
