@@ -1,0 +1,32 @@
+# Wave 10 independent correctness review
+
+Reviewed the delta from Wave 9 Engine f51fb9e through 4c4724c and the single-row status change with its configuration through c17b9fc. This is a source and test review. The slot owner runs the GPU checks and connected comparisons separately. I found no blocking ordering or arithmetic defect in the fixed, replicated GPU plan.
+
+## Storage and admission
+
+* [The resource planner](../../src/core/inference_config.cpp) charges 10,240 × 1,769,504 = **18,119,720,960 bytes** once as host record storage and once against the separate pin limit. These limits constrain the same physical allocation. The direct plan drops the staged path's 28,312,064-byte ring. The 16 MiB dense load arena ends before session pools exist. The peak request is the larger of that arena and the sum of expert, KV, workspace and auxiliary reservations.
+* The 96 MiB default pin limit cannot admit a fully pinned model. The explicit direct option requires replicas and blocks automatic fallback. Windows admission checks both physical and commit availability. The layer loop rechecks remaining payload plus 8 GiB headroom. External memory pressure can change between checks. Budget numbers count CUDA allocation payloads. Allocator granularity, file cache and WDDM charges require separate working-set and commit observations.
+* [The field reader](../../src/core/q4_record.h) validates twelve extents and reads directly into each final record. The cache writes eight padding bytes once. [The batch owner](../../src/core/q4_offload.h) preserves six scalar launch arguments per expert, 245,760 bytes total. There is no second permanent record bank. Pageable route and rank metadata remain separate from expert weights.
+* [The cache constructor](../../src/core/moe_storage.cpp) verifies the CUDA memory type, identical host pointer and 16-byte alignment for every direct source. A record aliases its layer's shared allocation. An incomplete construction unwinds the owners, and a surviving synthetic CPU lease keeps its layer alive. A wide upload stays within one contiguous layer even at a partial final batch. The destructor joins workers and last-use events and drains the transfer stream before destroying the sources.
+
+## Submission, visibility and recovery
+
+1. The single CPU owner validates the complete route and rejects duplicates before publication. In early mode it reserves every hit first, then selects distinct victims excluding those reservations. This can prevent later-rank hit eviction, so a change in upload volume can contribute to the timing difference.
+2. Transfer waits on each previous reader's event. The owner submits all missing ranks before shared setup. The legacy stream prepares rounded scores, shared projections, permutation and provisional buffers. The expert stream waits on that input event, then each matching ready event or previous reader event. Consumption remains in increasing expert ID order with original scatter ranks. The deferred callbacks are synchronous and references do not escape.
+3. The final upload event covers earlier writes on the same transfer FIFO. Projected keys change before commit, while external lookup and migration reentry are barred. The owner publishes slot tags only after that event, fault hooks and cancellation checks. Replicas need no victim save. A successful rollback drains consumers and outstanding uploads, clears the inverse map and invalidates tags. A drain failure keeps the session unavailable. Simulated failures after enqueue establish different evidence from a fatal CUDA context loss.
+4. The last two 256-record banks share the preallocated VRAM tail. Returning them to demand waits on both bank readers and exposes empty tags. Restoring them queues all occupied tail readers before overwrites, invalidates their mappings and retains lower-index slots. The active key vector shrinks and grows within its original capacity. The streaming worker cannot select demand victims. An unstreamed small prefill tail can also trigger reclaim.
+5. [Decoder transactions](../../src/core/q4_state.h) join the legacy stream before committing. [Session failure handling](../../src/core/q4_session.h) joins the PLE producer and drains expert execution. [Generation rollback](../../src/core/q4_generation.h) resets and reconstructs the committed prefix with decode steps preserved. A continuation starts from the committed logits without starting a new prefill.
+
+## Status reuse and test boundaries
+
+In [the single-row FFN](../../src/core/q4_forward.h), scratch places all 56 status words after the down row and before the expert workspace. The retained contiguous clear covers this region. The input fence orders it before every consumer. Each rank advances through seven distinct status words. A later successful rank cannot erase an earlier failure. The batch status copy and stream join precede residual publication. This proves the redundancy of 2,240 individual resets per full GPU token under this layout. It gives no license to remove the routed accumulator, provisional output or final row initialization.
+
+| Evidence inspected | Contract tested |
+|---|---|
+| [Pinned fixtures](../../tests/validation/test_q4_pinned.cpp) | Exact and one-byte-short budgets, partial construction, surviving lease, padding, cancellation, injected post-enqueue failures, retry and teardown |
+| [Migration fixtures](../../tests/validation/test_moe_storage.cpp) | All misses queued before consumption, late-rank hits preserved, all-hit reuse, eager and late bank transitions, small grouped tails and interrupted tail uploads |
+| [Status fixture](../../tests/validation/test_q4_wide.cpp) | Poisoned scratch, both issue orders, bytewise comparison, invalid first block and final status word |
+
+The initial fixtures exercised early selection and inverse-map rollback separately. A combined fault after multiple direct submissions is a useful additional check. Compare continuation, cancellation followed by retry, reset and the next wide turn against matching token IDs. Keep semantic quality gates independent of transcript equivalence.
+
+The no-allocation conclusion applies to fixed expert delivery. Elastic pools may resize slabs, PLE starts an asynchronous producer and KV backing can grow at transaction boundaries. The counters for direct and staged bytes describe demand transfers. Streaming prefill has separate byte counters. Avoid adding those counters to a total that already includes them.
