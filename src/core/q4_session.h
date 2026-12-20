@@ -43,6 +43,10 @@ public:
         return staging_for(width) + scratch_for(width)*sizeof(float);
     }
 private:
+    // run() drains the PLE reader before reuse, including exceptions.
+    std::vector<std::array<uint64_t,16>> hashes_ =
+        std::vector<std::array<uint64_t,16>>(extent());
+    std::string weight_key_;
     PinnedHostPool staging_{extent()*row};
     DeviceBuffer<uint8_t> rows_{extent()*row};
     DeviceBuffer<float> scratch_{scratch_for(batched_ ? prompt_chunk_ : 1) + extra_scores(prompt_chunk_,state_.capacity())};
@@ -165,9 +169,7 @@ public:
         const bool native_small = batched_ && prompt_chunk_>8 && ids.size()<=8 && capacity()<=4096;
         if (grouped && (ids.size() > prompt_chunk_ || experts.hybrid() || !experts.stream()))
             throw std::invalid_argument("Invalid batched prefill tile or expert mode");
-        std::array<std::array<uint64_t,16>,tile> local;
-        std::vector<std::array<uint64_t,16>> wide(ids.size()>tile ? ids.size() : 0);
-        auto* hashes = wide.empty() ? local.data() : wide.data();
+        auto* hashes = hashes_.data();
         auto history = state_.previous();
         for (size_t i = 0; i < ids.size(); ++i) {
             hashes[i] = hash.rows(ids[i], history);
@@ -203,14 +205,14 @@ public:
                 state_.transaction(ids, [&](int p) {
                     check();
                     experts.begin_token(sequence_,ids.size());
-                    result = forward_tile(ids,p,state_,experts,weights,rows_.get(),scale,
+                    result = forward_tile(ids,p,state_,experts,weights,weight_key_,rows_.get(),scale,
                                           {scratch_.get(),scratch_.count()},trace,wait,arithmetic_,stop,group_,native_small);
                     check();
                 },phase);
             } else state_.run(ids, [&](size_t i, int p) {
                 check();
                 experts.begin_token(sequence_);
-                result = forward_tile(ids.subspan(i,1), p, state_, experts, weights, rows_.get() + i*row,
+                result = forward_tile(ids.subspan(i,1), p, state_, experts, weights, weight_key_, rows_.get() + i*row,
                                      scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop, group_, native_small);
                 check();
             },phase);
