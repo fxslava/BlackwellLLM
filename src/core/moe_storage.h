@@ -39,6 +39,7 @@ struct CacheStats {
     // Transient slots are reserved separately from device_experts.
     // stream_bytes is part of upload_bytes. Wait is exposed owner time.
     size_t transient_slots = 0, stream_bytes = 0, stream_useful_bytes = 0;
+    uint64_t demand_wait_ns = 0;
     uint64_t stream_wait_ns = 0, stream_upload_ns = 0;
 };
 
@@ -153,6 +154,7 @@ public:
         bool stream_layers = false; // reserve two transient layer banks
         bool eager = false; // opportunistic lookahead before current layer compute
         bool serial = false; // control: issue and join at the first real layer demand
+        bool elastic = false;  // Demand replicas only. Tail slabs can be returned to CUDA.
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
     uint64_t begin_token(uint64_t sequence, size_t rows = 1);
@@ -181,6 +183,8 @@ public:
     size_t host_completions(size_t layer, int expert) const;
     void touch_host(size_t layer, int expert);
     size_t free_slots() const;
+    static constexpr size_t slab_slots = 16;
+    void resize_replicas(size_t slots);
     bool on_device(size_t layer, int expert) const;
     size_t pinned_bytes() const;
     size_t device_bytes() const;

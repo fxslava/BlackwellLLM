@@ -304,6 +304,7 @@ struct ExpertCache::Impl {
     Slot* restore = nullptr; // victim saved in pinned memory if H2D fails
     const size_t stride;
     DeviceBuffer<uint8_t> device;
+    std::vector<DeviceBuffer<uint8_t>> slabs;
     PinnedHostPool pinned;
     std::vector<Slot> slots;
     // Two host buffers, up to 8 expert ranges each. Alternate halves on
@@ -330,8 +331,13 @@ struct ExpertCache::Impl {
         : count(source.experts_per_layer), host(source.records),
           completions(std::make_shared<std::atomic<size_t>[]>(source.records)), raw(source.raw_bytes),
           stride(aligned_stride(source.raw_bytes)),
-          device(capacity * stride), pinned(2 * (config ? kBatch : 1) * stride),
+          device(config && config->elastic ? 0 : capacity * stride), pinned(2 * (config ? kBatch : 1) * stride),
           slots(capacity - (config && config->stream_layers ? 2 * count : 0)) {
+        if (config && config->elastic) {
+            slabs.reserve((capacity+slab_slots-1)/slab_slots);
+            for (size_t i=0; i<capacity; i+=slab_slots)
+                slabs.emplace_back((std::min)(slab_slots,capacity-i)*stride);
+        }
         if (config) migration = std::make_unique<Migration>(source.records, slots.size(), *config);
         if (config && config->stream_layers) {
             pipeline = std::make_unique<LayerStream>(count);
@@ -373,7 +379,9 @@ struct ExpertCache::Impl {
     }
 
     uint8_t* address(Slot& slot) {
-        return device.get() + static_cast<size_t>(&slot - slots.data()) * stride;
+        const size_t i = &slot - slots.data();
+        if (!slabs.empty()) return slabs[i/slab_slots].get() + i%slab_slots*stride;
+        return device.get() + i*stride;
     }
 
     uint8_t* staging(size_t rank, bool download) {
@@ -718,6 +726,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         source.experts_per_layer > INT_MAX || source.records % source.experts_per_layer ||
         !slots || slots > (config ? kMaxMigrationSlots : kDefaultSlots) ||
         slots > source.records || slots > budget / stride || ranges > kBudgetBytes / stride ||
+        (config && config->elastic && (!config->replicate || config->stream_layers)) ||
         (config && config->protection > 2) ||
         (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
         (config && config->eager && !config->stream_layers) ||
@@ -827,7 +836,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         throw;
     }
 
-    for (size_t i = 0; i < c.slots.size(); ++i) {
+    for (size_t i = 0; i < m.keys.size(); ++i) {
         const auto& slot = c.slots[i];
         m.keys[i] = slot.expert < 0 ? empty_key : c.index(slot.layer,slot.expert);
     }
@@ -889,7 +898,11 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         // upload event therefore joins both directions, including one-slot reuse.
         if (pipeline)
             CUDA_CHECK_THROW(cudaEventRecord(pipeline->last_use[layer%2].value,compute));
-        if (terminal) CUDA_CHECK_THROW(cudaEventSynchronize(terminal));
+        if (terminal) {
+            const auto joined = LayerStream::Clock::now();
+            CUDA_CHECK_THROW(cudaEventSynchronize(terminal));
+            c.counters.demand_wait_ns += LayerStream::elapsed(joined);
+        }
         if (m.config.inject) m.config.inject(FaultPoint::Commit,ids.size()-1);
         check_cancel();
         for (size_t r = 0; r < ids.size(); ++r) m.queue.complete(handles[r]);
@@ -949,7 +962,7 @@ size_t ExpertCache::free_slots() const {
     const auto& c = *impl_;
     if (c.host.empty() || c.faulted || (c.migration && c.migration->active))
         throw std::logic_error("MoE: unavailable exclusive cache");
-    return c.slots.size() - c.counters.device_experts;
+    return (c.migration ? c.migration->keys.size() : c.slots.size()) - c.counters.device_experts;
 }
 
 bool ExpertCache::on_device(size_t layer, int expert) const {
@@ -969,7 +982,42 @@ bool ExpertCache::on_device(size_t layer, int expert) const {
 }
 
 size_t ExpertCache::pinned_bytes() const { return impl_->pinned.capacity(); }
-size_t ExpertCache::device_bytes() const { return impl_->device.size_bytes(); }
+size_t ExpertCache::device_bytes() const {
+    size_t bytes = impl_->device.size_bytes();
+    for (const auto& slab : impl_->slabs) bytes += slab.size_bytes();
+    return bytes;
+}
+
+// Fixed event table. Only the active prefix participates in victim selection.
+// Every retired slot remains backed by its immutable preload.
+void ExpertCache::resize_replicas(size_t n) {
+    auto& c = *impl_;
+    if (c.slabs.empty() || !c.migration || c.faulted || c.migration->active ||
+        c.migration->poisoned || !n || n>c.slots.size() || (n!=c.slots.size() && n%slab_slots))
+        throw std::logic_error("MoE: invalid replica resize");
+    auto& keys = c.migration->keys;
+    if (n < keys.size()) {
+        for (size_t i=n; i<keys.size(); ++i)
+            CUDA_CHECK_THROW(cudaEventSynchronize(c.slots[i].last_use.value));
+        for (size_t i=n; i<keys.size(); ++i) {
+            if (c.slots[i].expert < 0) continue;
+            c.slots[i].expert = -1;
+            --c.counters.device_experts;
+            ++c.counters.evictions;
+        }
+        c.slabs.resize(n/slab_slots);
+    } else {
+        const auto old = c.slabs.size();
+        try {
+            for (size_t i=keys.size(); i<n; i+=slab_slots)
+                c.slabs.emplace_back((std::min)(slab_slots,n-i)*c.stride);
+        } catch (...) {
+            c.slabs.resize(old);
+            throw;
+        }
+    }
+    keys.resize(n); // reserved at construction
+}
 
 ExpertView ExpertCache::acquire(size_t layer, int expert) {
     if (!impl_->host.empty()) throw std::logic_error("MoE: expected a BF16 bank");
