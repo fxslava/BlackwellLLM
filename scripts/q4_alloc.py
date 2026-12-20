@@ -1,0 +1,64 @@
+"""Audit host probe CSV and a separate complete Nsight trace. No GPU."""
+import argparse
+from collections import Counter, defaultdict
+import csv
+import json
+from pathlib import Path
+import sqlite3
+
+def host(path):
+    phases = defaultdict(Counter)
+    chunks = defaultdict(Counter)
+    layers = defaultdict(Counter)
+    sites = defaultdict(Counter)
+    with path.open(encoding="utf-8") as file:
+        if next(file).strip() != "lost=0":
+            raise ValueError("Heap table overflow")
+        for r in csv.DictReader(file):
+            phase, rest = divmod(int(r["scope"]), 1000000)
+            chunk, layer = divmod(rest, 100)
+            name = ["init","prefill","decode","teardown"][phase]
+            calls = int(r["calls"])
+            kind = r["kind"]
+            row = Counter({kind:calls, "us":float(r["us"])})
+            if kind in ("malloc","new","calloc","realloc"):
+                row["allocated"] = calls
+                row["bytes"] = int(r["bytes"])
+            else:
+                row["released"] = calls
+            phases[name].update(row)
+            if chunk:
+                chunks[f"{name}/{chunk}"].update(row)
+            if layer:
+                layers[f"{name}/{layer-1}"].update(row)
+            sites[f"{name}/{r['file']}:{r['line']}"].update(row)
+    return dict(phases=phases, chunks=chunks, layers=layers, sites=sites)
+
+def cuda(path):
+    with sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True) as db:
+        if any('CUPTI dropped' in str(row) for row in db.execute("SELECT * FROM DIAGNOSTIC_EVENT")):
+            raise ValueError("Dropped trace records")
+        (start, end), = db.execute("SELECT start,end FROM NVTX_EVENTS WHERE text='wave3.prefill'")
+        last, = db.execute("SELECT max(end) FROM NVTX_EVENTS WHERE text='QSA.kv_publish'").fetchone()
+        if last <= end:
+            raise ValueError("No decode interval")
+        totals = defaultdict(Counter)
+        for t, api, n, ns, size, gpu in db.execute("""
+            SELECT CASE WHEN r.start<? THEN 'init' WHEN r.start<? THEN 'prefill'
+              WHEN r.start<=? THEN 'decode' ELSE 'teardown' END AS period,
+              s.value,count(*),sum(r.end-r.start),sum(m.bytes),sum(m.end-m.start)
+            FROM CUPTI_ACTIVITY_KIND_RUNTIME r JOIN StringIds s ON s.id=r.nameId
+            LEFT JOIN CUPTI_ACTIVITY_KIND_MEMSET m USING(correlationId)
+            WHERE s.value LIKE '%lloc%' OR s.value LIKE '%ree%' OR s.value LIKE '%egister%'
+               OR s.value LIKE '%reate%' OR s.value LIKE '%estroy%' OR s.value LIKE '%emset%'
+            GROUP BY period,s.value""", (start,end,last)):
+            totals[t][api] = dict(calls=n, ns=ns, reset_bytes=size, gpu_ns=gpu)
+    return totals
+
+if __name__ == "__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--trace",type=Path)
+    p.add_argument("--heap",type=Path)
+    args=p.parse_args()
+    print(json.dumps(dict(cuda=cuda(args.trace) if args.trace else None,
+                          host=host(args.heap) if args.heap else None),indent=2))
