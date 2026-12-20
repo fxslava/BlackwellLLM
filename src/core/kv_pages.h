@@ -19,6 +19,8 @@ struct Budget {
 };
 struct Traffic {
     size_t h2d = 0, d2h = 0, cow = 0, packed = 0;
+    uint64_t requests = 0, hits = 0, faults = 0, evictions = 0, fault_ns = 0;
+    uint64_t prefetches = 0, useful = 0, tiled_queries = 0, payload_h2d = 0;
     size_t peak_device = 0, peak_pinned = 0; // live page bytes, excluding fixed scratch
     size_t live_device = 0, live_pinned = 0;
     size_t available_device = 0, available_pinned = 0; // free payload, not releasable arenas

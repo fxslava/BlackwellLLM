@@ -181,6 +181,7 @@ struct Step {
         auto* gate = tmp.take(4096);
         // Paged storage only needs temporary FP32 projection outputs.
         auto* cache = state.cache();
+        if (cache) cache->prefetch(layer/4);
         if (cache && !native) throw std::logic_error("Paged QSA requires BF16");
         auto* k = cache ? tmp.take(512) : state.k(layer) + position*512;
         auto* v = cache ? tmp.take(512) : state.v(layer) + position*512;

@@ -47,11 +47,12 @@ public:
         return (10 * plane(capacity,paged,research) + 2 * mutable_size) * sizeof(float);
     }
 
-    explicit DecoderState(int capacity, KvMode mode = KvMode::legacy, QsaPath path = QsaPath::normal)
+    explicit DecoderState(int capacity, KvMode mode = KvMode::legacy, QsaPath path = QsaPath::normal,
+                          size_t kv_slots = 128, bool kv_async = false)
         : capacity_(capacity), path_(path), cursor_(size_t(capacity), 1),
           appended_(10 * plane(capacity, mode != KvMode::legacy,qsa_wide_path(path,mode))),
           live_(mutable_size), pending_(mutable_size) {
-        if (mode != KvMode::legacy) cache_ = std::make_unique<QsaCache>(capacity,mode,path);
+        if (mode != KvMode::legacy) cache_ = std::make_unique<QsaCache>(capacity,mode,path,kv_slots,kv_async);
         reset();
     }
     QsaPath path() const { return path_; }

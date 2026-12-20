@@ -20,7 +20,8 @@ TEST(Q4WideCpu, WideOptInDoesNotChangeAdmission) {
     EXPECT_THROW(validate(1025),std::invalid_argument);
     EXPECT_THROW(validate(128,KvMode::gpu,QsaPath::normal),std::invalid_argument);
     EXPECT_THROW(validate(128,KvMode::gpu,QsaPath::pointer,Arithmetic::numpy),std::invalid_argument);
-    for(auto mode : {KvMode::legacy,KvMode::gpu_int8,KvMode::ram,KvMode::ram_int8})
+    EXPECT_EQ(validate(128,KvMode::ram),4096);
+    for(auto mode : {KvMode::legacy,KvMode::gpu_int8,KvMode::ram_int8})
         EXPECT_THROW(validate(128,mode),std::invalid_argument);
 }
 

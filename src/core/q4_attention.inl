@@ -4,6 +4,7 @@ void connected_full(const float* x, float* result, Scratch tmp, int rows) const 
     auto* cache = state.cache();
     if (!cache || !native || rows < 1 || rows > 64)
         throw std::invalid_argument("Wide QSA requires native GPU pages");
+    cache->prefetch(layer/4);
     const auto base = prefix + "self_attn.";
     const size_t t = size_t(rows);
     auto* qg = tmp.take(t*D);

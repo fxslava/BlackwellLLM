@@ -16,7 +16,13 @@ struct PagedAttention {
     MixView<float> output;      // gated [T,16,256]
     kv::Phase phase;
     MixView<int> invalid;       // one device word, caller clears once per tile
+    // Internal BF16 path. Only selected page pointers are mandatory.
+    bool sparse = false;
 };
+
+// One-query overflow path. Missing pages have their selected rows packed
+// by ascending physical rank, with no change to position residues or scores.
+void spill_pointed(PagedAttention op, float* scratch, const __nv_bfloat16* rows);
 
 // Append to an unpublished row in [K0,K1,V0,V1] order.
 [[nodiscard]] cudaError_t launch_append_bf16(MixView<const float> k,
