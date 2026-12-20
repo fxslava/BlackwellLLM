@@ -1,6 +1,7 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "common/cuda_test_utils.h"
 #include "core/q4_generation.h"
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -115,6 +116,59 @@ TEST_F(Q4WideCuda, OrderedRecurrentColumns) {
     state.download(a);
     shadow.download(b);
     EXPECT_EQ(0,std::memcmp(a.data(),b.data(),n*d*sizeof(float)));
+}
+
+TEST_F(Q4WideCuda, WideAndNativeShareCausalBf16HistoryAcrossDecode) {
+    using blackwell::kv::Phase;
+    // 3 legacy rows, one 64-row intra-head slice, one decode and a ragged
+    // pointer continuation. Queries after decode consume every prior page.
+    constexpr int n=77;
+    CudaVector<float> keys(n*512),values(n*512),query(n*4096),gate(n*4096),output(n*4096);
+    CudaVector<int> selected(n*2051);
+    CudaVector<float> scratch(64*8720/sizeof(float));
+    keys.upload(test_utils::random_uniform(n*512,201));
+    values.upload(test_utils::random_uniform(n*512,301));
+    query.upload(test_utils::random_uniform(n*4096,401));
+    gate.upload(test_utils::random_uniform(n*4096,501));
+    std::vector<int> ids(n*2051,-1);
+    for (int p=0;p<n;++p)
+        for (int t=0;t<=p;++t) ids[p*2051+t]=p-t;
+    selected.upload(ids);
+    std::vector<float> control;
+    for (bool wide : {false,true}) {
+        QsaCache cache(n,KvMode::gpu,wide ? QsaPath::pointer : QsaPath::normal);
+        ASSERT_EQ(cudaMemsetAsync(output.d_ptr,0xff,n*4096*sizeof(float)),cudaSuccess);
+        int start=0;
+        for (int rows : {3,64,1,9}) {
+            cache.begin(start,rows,rows==1 ? Phase::decode : Phase::prefill);
+            for (int layer=0;layer<10;++layer) {
+                if (wide && rows>8) {
+                    cache.connected(layer,start,rows,keys.d_ptr+512*start,values.d_ptr+512*start,
+                        query.d_ptr+4096*start,selected.d_ptr+2051*start,gate.d_ptr+4096*start,
+                        output.d_ptr+4096*start,{scratch.d_ptr,scratch.num_elements},
+                        rows==64 ? QsaPath::intra_heads : QsaPath::pointer);
+                } else {
+                    for (int i=start;i<start+rows;++i)
+                        cache.attend(layer,i,keys.d_ptr+512*i,values.d_ptr+512*i,query.d_ptr+4096*i,
+                            selected.d_ptr+2051*i,gate.d_ptr+4096*i,output.d_ptr+4096*i);
+                }
+            }
+            cache.seal();
+            ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+            cache.commit();
+            start+=rows;
+        }
+        EXPECT_EQ(cache.stats().d2h,4*sizeof(int));
+        EXPECT_EQ(cache.stats().packed,0u);
+        if (!wide) {
+            output.download(control);
+            for (float v : control) ASSERT_TRUE(std::isfinite(v));
+        } else {
+            std::vector<float> actual;
+            output.download(actual);
+            EXPECT_EQ(std::memcmp(control.data(),actual.data(),n*4096*sizeof(float)),0);
+        }
+    }
 }
 
 TEST_F(Q4WideCuda, WideTransactionRollsBackPagesAndRecurrence) {
