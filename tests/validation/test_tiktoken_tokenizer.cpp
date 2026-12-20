@@ -559,6 +559,21 @@ TEST(Q4CpuChat, EffortOffAndLiteralContent) {
     EXPECT_THROW(blackwell::qwen4::encode_chat(*ranks, {{"user","\xc0\x80"}}), std::invalid_argument);
 }
 
+TEST(Q4CpuChat, ReasoningEffortOpensThinkWithoutClosingIt) {
+    auto ranks = make_synthetic();
+    const blackwell::qwen4::TextTurns messages{{"user","hi"}};
+    for (const auto* effort : {"low","high","xhigh"}) {
+        const auto ids = blackwell::qwen4::encode_chat(*ranks, messages, effort);
+        const auto instruction = std::string("system\nReasoning effort is set to ") + effort + ".";
+        std::vector<uint32_t> expected{248045};
+        expected.insert(expected.end(), instruction.begin(), instruction.end());
+        expected.insert(expected.end(), {248046,'\n',248045,'u','s','e','r','\n','h','i',
+                                        248046,'\n',248045,'a','s','s','i','s','t','a','n','t','\n',248068});
+        EXPECT_EQ(ids, expected);
+    }
+    EXPECT_THROW(blackwell::qwen4::encode_chat(*ranks, messages, "invalid"), std::invalid_argument);
+}
+
 TEST(Q4CpuChat, SingleDigitAndCombiningMarks) {
     const std::string marked = "a\xcc\x81z";
     TempFile file(synthetic_rank_file() + b64_encode("12") + " 260\n" + b64_encode(marked) + " 261\n");
