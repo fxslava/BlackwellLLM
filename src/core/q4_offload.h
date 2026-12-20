@@ -72,7 +72,7 @@ public:
         : experts_(checked_count(source.experts_per_layer)), cache_(source, slots) {}
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config)
-        : stream_layers_(config.stream_layers), experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source)),
+        : stream_layers_(config.stream_layers), group_decode_(config.group_decode), experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source)),
           cache_(batch_->bind(source),slots,config) {}
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config,
@@ -119,11 +119,24 @@ public:
     // The nonblocking stream can start only after all route inputs are
     // published. No result or scratch is reused until every status passes.
     void check_batch(const int* flags) {
-        auto* dst = static_cast<int*>(batch_->flags.base());
-        CUDA_CHECK_THROW(cudaMemcpyAsync(dst,flags,batch_flags*sizeof(int),cudaMemcpyDeviceToHost,stream()));
+        copy_status(flags);
         CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
-        if (std::any_of(dst,dst+batch_flags,[](int status){ return status != 0; }))
-            throw std::runtime_error("Invalid Q4 expert batch");
+        verify_status();
+    }
+    bool group_decode() const { return group_decode_; }
+    template<class Setup,class Launch>
+    void dispatch_decode(size_t layer, std::span<const int> ids, std::span<const float> scores,
+                         const int* flags, Setup&& setup, Launch&& launch, std::stop_token stop) {
+        validate(ids,scores);
+        if (!group_decode_ || !flags || !batch_ || hybrid())
+            throw std::logic_error("Q4: invalid grouped decoder");
+        auto prepare = [&] { setup(); fence_inputs(); };
+        auto issue = [&](std::span<const uint8_t* const> records) {
+            launch(records);
+            copy_status(flags);
+        };
+        cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue));
+        verify_status();
     }
     void resize_replicas(size_t slots) {
         if (tile_active_) throw std::logic_error("Cannot resize leased experts");
@@ -228,6 +241,15 @@ public:
         cache_.migrate(layer,ids,stream(),std::ref(consume),stop,{},usage);
     }
 private:
+    void copy_status(const int* flags) {
+        CUDA_CHECK_THROW(cudaMemcpyAsync(batch_->flags.base(),flags,batch_flags*sizeof(int),
+                                        cudaMemcpyDeviceToHost,stream()));
+    }
+    void verify_status() const {
+        const auto* dst = static_cast<const int*>(batch_->flags.base());
+        if (std::any_of(dst,dst+batch_flags,[](int status){ return status != 0; }))
+            throw std::runtime_error("Invalid Q4 expert batch");
+    }
     void fence_inputs() {
         CUDA_CHECK_THROW(cudaEventRecord(batch_->inputs,nullptr));
         CUDA_CHECK_THROW(cudaStreamWaitEvent(stream(),batch_->inputs,0));
@@ -259,7 +281,7 @@ private:
     std::array<std::unique_ptr<cpu::Team>,4> singleton_;
 #endif
     bool tile_active_ = false;
-    bool stream_layers_ = false;
+    bool stream_layers_ = false, group_decode_ = false;
     size_t experts_;
     std::unique_ptr<Batch> batch_;
     Cache cache_;

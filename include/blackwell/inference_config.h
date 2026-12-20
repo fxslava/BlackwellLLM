@@ -36,6 +36,7 @@ struct Q4Overrides {
     // The Wave 5 tensor flag is retained for existing callers.
     std::optional<AttentionBackend> attention_backend;
     bool pinned_experts = false, early_demand = false, reclaim_banks = false, precleared = false;
+    bool group_decode = false;
 };
 
 struct ChatOptions {
@@ -94,6 +95,7 @@ struct Q4Plan {
     std::string fallback;
     AttentionBackend attention_backend = AttentionBackend::reference;
     bool pinned_experts = false, early_demand = false, reclaim_banks = false, precleared = false;
+    bool group_decode = false;
     size_t expert_pin = 0, kv_pin = 0, workspace_pin = 0, other_pin = 0;
 };
 

@@ -471,7 +471,37 @@ struct Step {
             else moe::scatter_add(row, routes + rank, scores, 1, H, 8, routed, stream);
             check(cudaGetLastError());
         };
-        if (hybrid) {
+        if (experts.group_decode()) {
+            if (!native || !early) throw std::logic_error("Invalid Q4 grouped arithmetic or schedule");
+            // Single row, eight distinct records, one stable expert-ID order.
+            // Every provisional buffer is fully written by the group. The
+            // sticky status alone needs a clear before the input fence.
+            BankGroup bank{};
+            bank.count = 8;
+            bank.input = x;
+            bank.invalid = flags;
+            if (uintptr_t(tmp.free.data()) % alignof(float2)) tmp.take(1);
+            bank.restored = tmp.take(16*H);
+            bank.gate_up = tmp.take(16*I);
+            bank.down = tmp.take(8*H);
+            bank.scales = tmp.take(8*Nvfp4Record::scales);
+            experts.dispatch_decode(layer,ordered,weights,flags,[&] {
+                prepare_scores();
+                check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
+            },[&](std::span<const uint8_t* const> records) {
+                QSA_RANGE("QSA.expert_gpu");
+                for (int j=0; j<8; ++j) {
+                    auto& entry = bank.experts[j];
+                    entry.record = records[j];
+                    entry.end = j+1;
+                    std::copy_n(experts.factors(layer,ordered[j]),6,entry.factors);
+                }
+                {
+                    QSA_RANGE("QSA.decode_group");
+                    check(launch_decode_group(bank,ranks.data(),scores,routed,compute));
+                }
+            },stop);
+        } else if (hybrid) {
             const auto offsets = experts.hybrid_dispatch(layer, ordered, weights, x, down, flags,
                 prepare, [&](int id, const uint8_t* record, float* row, int* status) {
                     expert(record, x, row, tmp, compute, experts.factors(layer,id), status);

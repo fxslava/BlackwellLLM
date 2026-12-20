@@ -32,8 +32,8 @@ struct GenerationResult {
     size_t stream_bytes = 0, stream_useful_bytes = 0, stream_wait_ns = 0;
     size_t kv_requests=0, kv_hits=0, kv_faults=0, kv_ns=0, kv_h2d=0, kv_d2h=0, kv_payload=0;
     size_t predicted=0, useful=0, tiled=0, kv_device=0, expert_device=0, changes=0, failures=0, expert_wait_ns=0;
-    size_t direct_bytes = 0, staged_bytes = 0;
     size_t decode_hits = 0, decode_misses = 0, decode_upload = 0, decode_download = 0;
+    size_t direct_bytes = 0, staged_bytes = 0;
 };
 
 // In-process C++ API. One session owns one model and one conversation.

@@ -863,6 +863,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
         (config && config->reclaim_banks && !config->stream_layers) ||
         (config && config->early_demand && !config->replicate) ||
+        (config && config->group_decode && !config->early_demand) ||
         (config && config->eager && !config->stream_layers) ||
         (config && config->serial && (!config->stream_layers || config->eager)) ||
         source.records > source.host_budget / stride)
@@ -931,11 +932,11 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                           const std::function<void(size_t, const uint8_t*)>& consume,
                           std::stop_token stop, std::span<const uint8_t> row_masks,
                           std::span<const RowUse> usage,
-                          const std::function<void()>& after_submit) {
+                          const std::function<void()>& after_submit, const GroupConsumer& group) {
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active || !c.migration->generation)
         throw std::logic_error("MoE: begin a token before migration");
-    if (!compute || !consume || ids.empty() || ids.size() > kBatch || layer >= c.host.size()/c.count)
+    if (!compute || bool(consume)==bool(group) || ids.empty() || ids.size() > kBatch || layer >= c.host.size()/c.count)
         throw std::invalid_argument("MoE: invalid migration batch");
     unsigned flags = 0;
     CUDA_CHECK_THROW(cudaStreamGetFlags(compute,&flags));
@@ -955,6 +956,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     }
     const bool early = m.config.early_demand && m.rows == 1 && usage.empty() && row_masks.empty()
                        && (!c.pipeline || c.pipeline->requested == empty_key);
+    if (group && (!m.config.group_decode || !early || !after_submit || ids.size()!=kBatch))
+        throw std::invalid_argument("MoE: grouped demand needs eight reserved ranks");
     if ((after_submit && !early) || (early && (!m.config.replicate || ids.size() > m.keys.size())))
         throw std::invalid_argument("MoE: early demand needs a replicated slot per rank");
     size_t saved = 0;
@@ -1034,6 +1037,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             check_cancel();
             if (after_submit) after_submit();
         }
+        std::array<const uint8_t*,kBatch> records{};
         for (size_t r = 0; r < ids.size(); ++r) {
             check_cancel();
             if (!early && m.queue.next() != handles[r]) throw std::logic_error("MoE: unordered demand");
@@ -1067,10 +1071,13 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 } else if (early) {
                     CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,move.ready.value,0));
                 }
-                consume(r,c.address(slot));
-                CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,compute));
+                if (group) records[r] = c.address(slot);
+                else {
+                    consume(r,c.address(slot));
+                    CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,compute));
+                    if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
+                }
             }
-            if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
             if (!early) m.assign_slot(move.slot,move.key);
             if (!usage.empty()) {
                 auto u = usage[r];
@@ -1088,7 +1095,19 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         // upload event therefore joins both directions, including one-slot reuse.
         if (pipeline)
             CUDA_CHECK_THROW(cudaEventRecord(pipeline->last_use[layer%2].value,compute));
-        if (terminal) {
+        if (group) {
+            // Every ready/last-use wait precedes this one group. Recording a
+            // reader event per callback before the launch would be too early.
+            check_cancel();
+            group(records);
+            for (size_t r = 0; r < kBatch; ++r) {
+                CUDA_CHECK_THROW(cudaEventRecord(c.slots[m.moves[r].slot].last_use.value,compute));
+                if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
+            }
+            // The common status readback needs this join anyway. It also
+            // proves completion of every incoming record, including the last.
+            CUDA_CHECK_THROW(cudaStreamSynchronize(compute));
+        } else if (terminal) {
             const auto joined = LayerStream::Clock::now();
             CUDA_CHECK_THROW(cudaEventSynchronize(terminal));
             c.counters.demand_wait_ns += LayerStream::elapsed(joined);

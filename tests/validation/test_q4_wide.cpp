@@ -32,7 +32,7 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
     using Cache = blackwell::moe::ExpertCache;
     using Record = Nvfp4Record;
     DecoderState state(4);
-    CudaVector<float> x(Step::H), result(Step::H), scratch(524288);
+    CudaVector<float> x(Step::H), result(Step::H), scratch(2*1024*1024);
     std::vector<float> input(Step::H);
     input[0] = 6;
     x.upload(input);
@@ -47,8 +47,10 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
     std::string key;
     Step step{lookup,trace,state,0,false,true,{},0,key};
     std::vector<float> reference;
-    for (bool early : {false,true}) for (bool precleared : {false,true}) {
+    for (bool early : {false,true}) for (bool precleared : {false,true}) for (bool grouped : {false,true}) {
+        if (grouped && !early) continue;
         Cache::MigrationConfig cfg{};
+        cfg.group_decode = grouped;
         cfg.replicate = true;
         cfg.early_demand = early;
         cfg.precleared = precleared;

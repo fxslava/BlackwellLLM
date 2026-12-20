@@ -160,6 +160,7 @@ public:
         bool serial = false; // control: issue and join at the first real layer demand
         bool elastic = false;  // Demand replicas only. Tail slabs can be returned to CUDA.
         bool early_demand = false, reclaim_banks = false, precleared = false;
+        bool group_decode = false;
         size_t direct_budget = 0; // zero selects the original staged path
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
@@ -173,11 +174,16 @@ public:
     // ownership. The caller still owns completion of its compute stream.
     // Multirow batches carry a nonempty bitmask of actual rows for each ID.
     struct RowUse { unsigned count, last; }; // zero-based last token within generation
+    // A group holds all eight distinct reservations until its common
+    // consumer has been enqueued. The owner joins that stream before
+    // publication. All pointers are borrowed only during this callback.
+    using GroupConsumer = std::function<void(std::span<const uint8_t* const>)>;
     void migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                  const std::function<void(size_t, const uint8_t*)>& consume,
                  std::stop_token stop = {}, std::span<const uint8_t> row_masks = {},
                  std::span<const RowUse> usage = {},
-                 const std::function<void()>& after_submit = {});
+                 const std::function<void()>& after_submit = {},
+                 const GroupConsumer& group = {});
     static constexpr size_t aligned_stride(size_t bytes) {
         if (!bytes || bytes > kBudgetBytes / 2)
             throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");

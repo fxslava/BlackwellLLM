@@ -158,6 +158,55 @@ TEST_F(Q4CudaPinned, DirectEvictionFailedUploadCancellationAndRetry) {
         ASSERT_EQ(data[i],i%stride<raw ? int(per_layer)+route[i/stride]+1 : 0);
 }
 
+TEST_F(Q4CudaPinned, GroupFailureAfterEarlyUploadsClearsBothMaps) {
+    Bank bank;
+    ExpertCache::MigrationConfig cfg{};
+    cfg.direct_budget = bank_bytes;
+    cfg.stream_layers = cfg.replicate = cfg.reclaim_banks = cfg.early_demand = cfg.group_decode = true;
+    using Point = ExpertCache::FaultPoint;
+    auto fail_at = Point::Uploaded;
+    bool fail = false;
+    cfg.inject = [&](Point point,size_t rank) {
+        if (fail && fail_at==point && rank==7) throw std::runtime_error("injected group failure");
+    };
+    constexpr size_t n = 8;
+    ExpertCache cache(bank.source(),2*per_layer+n,cfg);
+    CudaVector<uint8_t> data(n*stride);
+    const std::array<int,n> ids{0,1,2,3,4,5,6,7};
+    auto batch = [&](size_t layer) {
+        cache.begin_token(1);
+        cache.migrate(layer,ids,stream,{}, {},{},{},[] {},
+            [&](std::span<const uint8_t* const> src) {
+                for (size_t j=0;j<n;++j)
+                    EXPECT_EQ(cudaSuccess,cudaMemcpyAsync(data.d_ptr+j*stride,src[j],stride,
+                                                         cudaMemcpyDeviceToDevice,stream));
+            });
+    };
+    for (Point step : {Point::Uploaded,Point::Consumed,Point::Commit}) {
+        cache.begin_token(1);
+        cache.prepare_layer(0);
+        cache.migrate(0,ids,stream,[](size_t,const uint8_t*) {});
+        batch(0);
+        fail_at = step;
+        fail = true;
+        EXPECT_THROW(batch(1),std::runtime_error);
+        EXPECT_EQ(cache.free_slots(),n);
+        for (size_t layer : {0u,1u}) for (int id : ids) EXPECT_FALSE(cache.on_device(layer,id));
+        fail = false;
+        batch(1);
+        EXPECT_EQ(cache.stats().last_hit_mask,0u);
+        batch(1);
+        EXPECT_EQ(cache.stats().last_hit_mask,255u);
+        std::vector<uint8_t> output;
+        data.download(output);
+        for (size_t i=0;i<output.size();++i)
+            ASSERT_EQ(output[i],i%stride<raw ? per_layer+i/stride+1 : 0);
+        cache.clear();
+    }
+    EXPECT_EQ(cache.stats().staged_bytes,0u);
+    EXPECT_EQ(cache.stats().download_bytes,0u);
+}
+
 TEST_F(Q4CudaPinned, DirectLayerTailAndOutstandingUploadAtTeardown) {
     Bank bank;
     ExpertCache::MigrationConfig cfg{};
