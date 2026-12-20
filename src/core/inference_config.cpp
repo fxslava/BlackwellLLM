@@ -328,7 +328,9 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
     const auto ple = NgramReader::resident_bytes(ple_mode(plan.ple),TextWeights::ple_bytes,plan.ple_bytes);
     const size_t extra_pin = DecoderSession::staging_for(width) + ExclusiveExperts::auxiliary_pinned(hybrid) + pages.pinned;
     // The load-only pinned upload is gone before session construction.
-    const auto migration_pin = 2*Cache::kBatch*Nvfp4Record::stride;
+    const auto extra_bank_pin = (plan.transfer==ExpertTransfer::eager || plan.transfer==ExpertTransfer::late)
+        ? (Cache::ring()-2)*Cache::kBatch*Nvfp4Record::stride : 0;
+    const auto migration_pin = 2*Cache::kBatch*Nvfp4Record::stride + extra_bank_pin;
     plan.pinned_bytes = (std::max)(TextWeights::upload_bytes,extra_pin+migration_pin);
     require(plan.pinned_budget>=plan.pinned_bytes, "Qwen4 needs at least " +
             std::to_string(plan.pinned_bytes) + " bytes of pinned staging");
@@ -341,7 +343,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
     // Preserve driver and metadata slack separately from known payloads.
     plan.host_allowance = 2048*MiB + 96*MiB;
     plan.device_allowance = 1024*MiB;
-    const auto host = plan.host_allowance + plan.host_workspace + ple + extra_pin + pages.host
+    const auto host = plan.host_allowance + plan.host_workspace + ple + extra_pin + extra_bank_pin + pages.host
                     + TextWeights::records*6*sizeof(float);
     // plan_prefix includes the two mixer rows already inside decoder scratch.
     constexpr size_t mix = 2*4*2048*sizeof(float);

@@ -40,6 +40,7 @@ private:
         cudaEvent_t inputs = nullptr;
         PinnedHostPool flags{batch_flags*sizeof(int)};
         Routes routes;
+        cudaGraphExec_t executable[9]{};
 
         explicit Batch(const Cache::Preload& source) {
             if (source.raw_bytes != Nvfp4Record::raw || !source.read ||
@@ -56,6 +57,7 @@ private:
         }
         ~Batch() {
             cudaStreamSynchronize(compute);
+            for (auto g:executable) if(g) cudaGraphExecDestroy(g);
             cudaEventDestroy(inputs);
             cudaStreamDestroy(compute);
         }
@@ -204,6 +206,31 @@ public:
     void touch_singleton(size_t layer, int id) { cache_.touch_host(layer,id); }
 #endif
     bool stream_layers() const { return stream_layers_; }
+    // Capture only kernels. Event waits, validation, DMA and status
+    // remain in their normal positions outside this nonblocking stream region.
+    template<class Fn>
+    void issue_group(size_t count, Fn run) {
+        if (Cache::probe()!=3) return run();
+        auto& exec = batch_->executable[count];
+        struct Guard {
+            cudaGraph_t graph = nullptr;
+            ~Guard(){ if(graph) cudaGraphDestroy(graph); }
+        } guard;
+        CUDA_CHECK_THROW(cudaStreamBeginCapture(stream(),cudaStreamCaptureModeThreadLocal));
+        try { run(); }
+        catch (...) {
+            cudaStreamEndCapture(stream(),&guard.graph);
+            throw;
+        }
+        CUDA_CHECK_THROW(cudaStreamEndCapture(stream(),&guard.graph));
+        if (!exec) {
+            CUDA_CHECK_THROW(cudaGraphInstantiate(&exec,guard.graph,0));
+        } else {
+            cudaGraphExecUpdateResultInfo update{};
+            CUDA_CHECK_THROW(cudaGraphExecUpdate(exec,guard.graph,&update));
+        }
+        CUDA_CHECK_THROW(cudaGraphLaunch(exec,stream()));
+    }
     Routes& routes() { return batch_->routes; }
     void prepare_layer(size_t layer, std::stop_token stop) { cache_.prepare_layer(layer,stop); }
     template<class Consume>

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 
 #include <array>
 #include <atomic>
@@ -143,6 +144,20 @@ public:
     static constexpr size_t kMaxMigrationBytes = 2048ull << 20;
     static constexpr size_t kBatch = MigrationQueue::capacity;
     enum class FaultPoint { Saved, Uploaded, Consumed, Commit };
+    // Isolated Wave 8 CLI comparison only. The driver fixes the process
+    // environment before construction and keeps it immutable through exit.
+    static int probe() {
+#ifdef BLACKWELL_QSA_RESEARCH
+        static const int mode = [] {
+            const char* p = std::getenv("BW8_RING");
+            return p && p[0]>='1' && p[0]<='3' && !p[1] ? p[0]-'0' : 0;
+        }();
+        return mode;
+#else
+        return 0;
+#endif
+    }
+    static size_t ring() { return probe()==1 ? 3 : 2; }
     struct MigrationConfig {
         unsigned protection = 0;
         size_t device_budget = kBudgetBytes;

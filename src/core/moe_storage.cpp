@@ -212,7 +212,7 @@ struct LayerStream {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
     }
 
-    Event last_use[2], copied[2];
+    Event last_use[2], copied[3];
     int device = 0;
     size_t requested = empty_key, pending = empty_key, ready = empty_key;
     struct Upload { size_t bytes; uint64_t ns; bool cancelled; };
@@ -331,7 +331,7 @@ struct ExpertCache::Impl {
         : count(source.experts_per_layer), host(source.records),
           completions(std::make_shared<std::atomic<size_t>[]>(source.records)), raw(source.raw_bytes),
           stride(aligned_stride(source.raw_bytes)),
-          device(config && config->elastic ? 0 : capacity * stride), pinned(2 * (config ? kBatch : 1) * stride),
+          device(config && config->elastic ? 0 : capacity * stride), pinned((config && config->stream_layers ? ring() : 2) * (config ? kBatch : 1) * stride),
           slots(capacity - (config && config->stream_layers ? 2 * count : 0)) {
         if (config && config->elastic) {
             slabs.reserve((capacity+slab_slots-1)/slab_slots);
@@ -412,7 +412,7 @@ struct ExpertCache::Impl {
             CUDA_CHECK_THROW(cudaStreamWaitEvent(transfer,stream.last_use[layer%2].value,0));
             size_t uploaded = 0;
             for (size_t i = 0; i < count && !stop.stop_requested(); i += kBatch) {
-                const size_t half = (i / kBatch) % 2;
+                const size_t half = (i / kBatch) % ring();
                 const size_t n = (std::min)(count-i,kBatch);
                 auto* src = static_cast<uint8_t*>(pinned.base()) + half*kBatch*stride;
                 const auto copied_event = stream.copied[half].value;
@@ -425,6 +425,10 @@ struct ExpertCache::Impl {
                 CUDA_CHECK_THROW(cudaMemcpyAsync(bank(layer)+i*stride,src,n*stride,
                                                cudaMemcpyHostToDevice,transfer));
                 CUDA_CHECK_THROW(cudaEventRecord(copied_event,transfer));
+                if (probe()==2) {
+                    const auto status = cudaStreamQuery(transfer);
+                    if (status != cudaErrorNotReady) CUDA_CHECK_THROW(status);
+                }
                 uploaded += n*stride;
             }
             CUDA_CHECK_THROW(cudaStreamSynchronize(transfer));
@@ -724,7 +728,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
 #endif
     const auto stride = aligned_stride(source.raw_bytes);
     const auto budget = config ? (std::min)(kMaxMigrationBytes, config->device_budget) : kBudgetBytes;
-    const auto ranges = 2 * (config ? kBatch : 1);
+    const auto ranges = (config && config->stream_layers ? ring() : 2) * (config ? kBatch : 1);
     if (!source.read || !source.records || !source.experts_per_layer ||
         source.experts_per_layer > INT_MAX || source.records % source.experts_per_layer ||
         !slots || slots > (config ? kMaxMigrationSlots : kDefaultSlots) ||

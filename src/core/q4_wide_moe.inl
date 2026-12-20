@@ -125,16 +125,18 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
                         QSA_RANGE("QSA.expert_gpu");
                         bank.count = int(count);
                         bank.ranks = permutation+offset[demand[0]];
-                        check(launch_bank_group(bank,compute));
-                        // One stream preserves BF16 index_add order for tokens
-                        // that route to several experts in this batch.
-                        int begin = 0;
-                        for (size_t i=0;i<count;++i) {
-                            portable::scatter_rows(down+begin*H,routed,scores,bank.ranks+begin,
-                                                   int(usage[i].count),compute);
-                            check(cudaGetLastError());
-                            begin = bank.experts[i].end;
-                        }
+                        experts.issue_group(count,[&] {
+                            check(launch_bank_group(bank,compute));
+                            // One stream preserves BF16 index_add order for tokens
+                            // that route to several experts in this batch.
+                            int begin = 0;
+                            for (size_t i=0;i<count;++i) {
+                                portable::scatter_rows(down+begin*H,routed,scores,bank.ranks+begin,
+                                                       int(usage[i].count),compute);
+                                check(cudaGetLastError());
+                                begin = bank.experts[i].end;
+                            }
+                        });
                         return;
                     }
                     portable::gather_rows(x,input,ranks,m,compute);
