@@ -1,8 +1,10 @@
 """CPU-only invariants for the offline Q4 replay."""
 import unittest
 from collections import Counter
+from functools import partial
 
-from q4_replay import Clock, Job, SCENARIOS, advance, classify, join, union_ns
+from q4_replay import (Clock, Job, SCENARIOS, advance, classify, join, joint_profiles,
+                       projections, sensitivities, union_ns)
 
 
 class ReplayTest(unittest.TestCase):
@@ -30,6 +32,31 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(t["no_expert"], 5400)
         with self.assertRaises(ValueError):
             advance(self.origin, -1, "invalid")
+
+    def test_joint_exposure(self):
+        profiles = joint_profiles(25, 25, 55, 40)
+        step = partial(advance, extra=sensitivities(profiles))
+        start = Clock((0,)*(len(SCENARIOS)+3*len(profiles)), Counter())
+        # Observed bank service fits under 12 us of work. Tightening gaps
+        # leaves slack. Faster math plus tighter scheduling exposes 3.2 us.
+        dma = step(start, 8000, "expert_H2D", "expert")
+        work = step(start, 2000, "device_gap")
+        work = step(work, 2000, "other_reset")
+        work = step(work, 4000, "moe")
+        work = step(work, 4000, "gdn")
+        end = step(join(work, dma), 1000, "sync_tail")
+        observed = dict(zip(SCENARIOS, end.times))
+        rows = projections(profiles, end.times[len(SCENARIOS):], 0, observed["observed"])
+        self.assertEqual(observed["observed"], 13000)
+        self.assertEqual(observed["no_expert"], 13000)
+        self.assertEqual(rows["no_gaps"]["wall_ns"], observed["no_launch_gaps"])
+        self.assertEqual(rows["scheduling"]["exposed_expert_ns"], 0)
+        self.assertEqual(rows["compute"]["exposed_expert_ns"], 200)
+        self.assertEqual(rows["joint"]["wall_ns"], 9000)
+        self.assertEqual(rows["joint"]["exposed_expert_ns"], 3200)
+        self.assertEqual(rows["joint"]["double_expert_saved_ns"], 3200)
+        self.assertEqual(rows["joint_no_gaps"]["exposed_expert_ns"], 3700)
+        self.assertEqual(rows["joint_no_gaps"]["double_expert_saved_ns"], 3500)
 
     def test_union_and_attribution(self):
         self.assertEqual(union_ns([(5, 10), (2, 4), (3, 6), (12, 14)]), 10)
