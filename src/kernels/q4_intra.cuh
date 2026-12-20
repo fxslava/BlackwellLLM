@@ -40,7 +40,7 @@ __global__ void intra_attend(PagedAttention op, const CompactRow* rows) {
 
     __shared__ IntraHeads weights[2051];
     __shared__ unsigned short ranks[2051];
-    for (int i = d; i < count; i += 256) ranks[i] = selected.ranks[i];
+    for (int i = d; i < count; i += 256) ranks[i] = selected.rank(i);
     const int first = selected.offsets[d], end = selected.offsets[d+1];
 
     // Keep the original eight products per lane, with independent head
@@ -54,7 +54,7 @@ __global__ void intra_attend(PagedAttention op, const CompactRow* rows) {
             q[h][j] = op.q.data[base + h*256 + j*32 + lane];
     }
     for (int i = d/32; i < count; i += 8) {
-        const auto* key = intra_row(op, selected.ids[i], kv_head);
+        const auto* key = intra_row(op, selected.id(i), kv_head);
         float dot[8] = {};
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -115,7 +115,7 @@ __global__ void intra_attend(PagedAttention op, const CompactRow* rows) {
     for (int start = 0; start < count; start += tile) {
         const int length = min(tile, count - start);
         for (int i = d; i < length; i += 256)
-            values[i] = intra_row(op, selected.ids[start+i], kv_head) + 512;
+            values[i] = intra_row(op, selected.id(start+i), kv_head) + 512;
         __syncthreads();
         #pragma unroll 4
         for (int i = 0; i < length; ++i) {
@@ -144,7 +144,7 @@ __global__ void intra_attend(PagedAttention op, const CompactRow* rows) {
 // caller-side launch checks as pointed(). No added global workspace.
 void intra(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t stream) {
     auto* rows = reinterpret_cast<blackwell::qwen4::CompactRow*>(scratch);
-    blackwell::qwen4::compact_selection<<<op.tokens,256,0,stream>>>(op, rows);
+    blackwell::qwen4::launch_selection(op,rows,stream);
     if (cudaPeekAtLastError() != cudaSuccess) return;
     blackwell::qwen4::intra_attend<<<dim3(2,op.tokens),256,0,stream>>>(op, rows);
 }
