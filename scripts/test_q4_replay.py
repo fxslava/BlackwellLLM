@@ -4,7 +4,7 @@ from collections import Counter
 from functools import partial
 
 from q4_replay import (Clock, Job, SCENARIOS, advance, classify, join, joint_profiles,
-                       projections, sensitivities, union_ns)
+                       pipeline_profiles, projections, sensitivities, union_ns)
 
 
 class ReplayTest(unittest.TestCase):
@@ -57,6 +57,31 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(rows["joint"]["double_expert_saved_ns"], 3200)
         self.assertEqual(rows["joint_no_gaps"]["exposed_expert_ns"], 3700)
         self.assertEqual(rows["joint_no_gaps"]["double_expert_saved_ns"], 3500)
+
+    def test_pipeline_switch_and_scope(self):
+        profiles = joint_profiles(25, 25, 55, 40) | pipeline_profiles(50, 50, 50, 50)
+        step = partial(advance, extra=sensitivities(profiles))
+        start = Clock((0,)*(len(SCENARIOS)+3*len(profiles)), Counter())
+        # Two independent 10 us branches. Halving either branch's 4 us
+        # overhead in isolation saves nothing. Halving both saves 2 us.
+        bank = step(start, 2000, "bank_pack")
+        api = step(bank, 2000, "api", target="expert_api")
+        dma = step(bank, 2000, "dma_gap", target="expert_gap")
+        dma = step(dma, 6000, "expert_H2D", "expert")
+        work = step(start, 2000, "launch", target="graph_launch")
+        work = step(work, 2000, "device_gap", target="graph_gap")
+        work = step(work, 6000, "gdn")
+        end = step(join(work, join(api, dma)), 1000, "device_gap")
+        end = step(end, 1000, "dma_gap")
+        rows = projections(profiles, end.times[len(SCENARIOS):], 0, end.times[0])
+        self.assertEqual(rows["producer"]["saved_ns"], 0)
+        self.assertEqual(rows["graph"]["saved_ns"], 0)
+        self.assertEqual(rows["graph"]["double_expert_saved_ns"], 2000)
+        self.assertEqual(rows["pipeline"]["saved_ns"], 2000)
+        self.assertEqual(rows["pipeline"]["exposed_expert_ns"], 0)
+        self.assertEqual(rows["pipeline"]["wall_ns"], 10000)
+        self.assertEqual(rows["no_gaps"]["wall_ns"], end.times[SCENARIOS.index("no_launch_gaps")])
+        self.assertEqual(api.times[len(SCENARIOS)+3*list(profiles).index("issue_api")], 3000)
 
     def test_union_and_attribution(self):
         self.assertEqual(union_ns([(5, 10), (2, 4), (3, 6), (12, 14)]), 10)
