@@ -1,4 +1,5 @@
 #pragma once
+#include "q4_status.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +32,7 @@ struct Nvfp4Activation {
 // Native restores codes with local scales only. Pass the original input_scale
 // to the corresponding GEMM in this mode, otherwise pass 1.
 [[nodiscard]] cudaError_t launch_nvfp4_activation(Nvfp4Activation op, cudaStream_t stream,
-                                                  bool native = false) noexcept;
+                                                  bool native = false, StatusInit init = StatusInit::reset) noexcept;
 
 struct E2m1Gemm {
     int m, n, k;                           // positive, k divisible by 16
@@ -50,6 +51,6 @@ struct E2m1Gemm {
 // Native uses local scales in the FP32 dot, applies both tensor scales once
 // and rounds to BF16. It is mutually exclusive with the fp64 diagnostic.
 [[nodiscard]] cudaError_t launch_e2m1_gemm(E2m1Gemm op, cudaStream_t stream, bool fp64 = false,
-                                          bool native = false, bool reuse = false) noexcept;
+                                          bool native = false, bool reuse = false, StatusInit init = StatusInit::reset) noexcept;
 
 } // namespace blackwell::qwen4

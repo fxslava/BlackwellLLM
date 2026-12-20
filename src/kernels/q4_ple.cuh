@@ -1,4 +1,5 @@
 #pragma once
+#include "q4_status.cuh"
 #include "q4_mix.cuh"
 
 namespace blackwell::qwen4 {
@@ -8,7 +9,7 @@ namespace blackwell::qwen4 {
 // A NaN in the input sets it to one, otherwise it is reset to zero.
 [[nodiscard]] cudaError_t launch_ple_decode(MixView<const uint8_t> rows,
     MixView<float> embedding, float scale, MixView<int> invalid, cudaStream_t stream,
-    bool native = false) noexcept;
+    bool native = false, StatusInit init = StatusInit::reset) noexcept;
 
 // T=tokens, H=2048, D=4H. All views disjoint with exact element counts.
 // Initialize history to zero, oldest row first. Keep pending next_history

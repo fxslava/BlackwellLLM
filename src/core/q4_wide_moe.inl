@@ -90,10 +90,13 @@ void wide_group(const float* x, float* routed, float* scores, const int* ids,
                     auto* ranks = permutation+offset[demand[j]];
                     portable::gather_rows(x,input,ranks,m,compute);
                     check(cudaGetLastError());
-                    clear_expert(down,tmp,m,compute);
-                    expert(record,input,down,tmp,compute,experts.factors(layer,demand[j]),
-                           flags+j*ExclusiveExperts::flags_per_expert,m);
-                    portable::scatter_rows(down,routed,scores,ranks,m,compute);
+                    // Only the last m rows adjoin the scratch region. Keep
+                    // the provisional clear bounded to the live span.
+                    auto* group_down = down + (rows-m)*H;
+                    clear_expert(group_down,tmp,m,compute);
+                    expert(record,input,group_down,tmp,compute,experts.factors(layer,demand[j]),
+                           flags+j*ExclusiveExperts::flags_per_expert,m,StatusInit::precleared);
+                    portable::scatter_rows(group_down,routed,scores,ranks,m,compute);
                     check(cudaGetLastError());
                 },stop);
             experts.check_batch(flags);
