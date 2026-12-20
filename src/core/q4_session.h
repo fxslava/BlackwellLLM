@@ -69,7 +69,7 @@ public:
 
     static int validate(int capacity, Arithmetic arithmetic, KvMode mode, size_t chunk, bool batched,
                         QsaPath path = QsaPath::normal) {
-        if (batched && path==QsaPath::pointer && mode==KvMode::gpu && arithmetic==Arithmetic::bf16 &&
+        if (batched && wide_prefill_path(path) && mode==KvMode::gpu && arithmetic==Arithmetic::bf16 &&
             chunk>8 && chunk<=1024) return capacity;
         if (batched && (mode == KvMode::legacy || chunk < 2 || chunk > moe::ExpertCache::kBatch))
             throw std::invalid_argument("Batched Q4 requires paged BF16 arithmetic and chunk 2..8");

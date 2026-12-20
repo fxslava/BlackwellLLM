@@ -487,7 +487,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     const bool numpy = arithmetic == Arithmetic::numpy;
     const auto t = tokens.size();
     size_t max_rows = moe::ExpertCache::kBatch;
-    if (state.path()==QsaPath::pointer) max_rows = 1024;
+    if (wide_prefill_path(state.path())) max_rows = 1024;
     if (!t || t > max_rows || p < 0 || p >= state.capacity() ||
         t > size_t(state.capacity()-p) || (numpy && (p >= 4 || experts.stream())) ||
         (t > 1 && (arithmetic != Arithmetic::bf16 || !state.cache() || experts.hybrid() || !experts.stream())) ||

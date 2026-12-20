@@ -168,8 +168,7 @@ public:
         if (rows < 1 || rows > 64 || position < 0 || position > int(geometry_.capacity)-rows ||
             !valid_wide_path(path) ||
             geometry_.ram || geometry_.packed_row_bytes ||
-            scratch.size_bytes() < (compact_path(path) ? size_t(rows)*8720 :
-                geometry_.capacity*16*sizeof(float))) throw std::invalid_argument("QSA tile");
+            scratch.size_bytes() < attention_scratch(path,rows,geometry_.capacity)) throw std::invalid_argument("QSA tile");
         size_t count;
         {
             QSA_RANGE("QSA.append");
@@ -186,7 +185,9 @@ public:
             PagedAttention op{position+i,stride,int(geometry_.capacity),page_rows,
                 {table_.get(),pages},{q+i*4096,t*4096},{ids+i*2051,t*2051},
                 {gate+i*4096,t*4096},{out+i*4096,t*4096},phase_,{invalid_.get(),1}};
-            if (path == QsaPath::pointer) pointed(op,scratch.data(),nullptr);
+            if (path == QsaPath::tensor && phase_ == kv::Phase::prefill)
+                tensor_prefill(op,scratch.data(),nullptr);
+            else if (wide_prefill_path(path)) pointed(op,scratch.data(),nullptr);
             else if (path == QsaPath::intra_heads) intra(op,scratch.data(),nullptr);
 #ifdef BLACKWELL_QSA_RESEARCH
             else physical(op,scratch.data(),nullptr);
