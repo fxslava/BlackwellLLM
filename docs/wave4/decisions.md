@@ -18,6 +18,10 @@ These decisions concern the in-process Engine. The default build still excludes 
 
 **Consequence.** No new layer streaming is submitted for decode. A configured wide session owns its workspace across turns. A serial session does not pay for wide activations or transient banks. Retained decode residency and first-token latency must both be compared before any default change. CPU singleton dispatch during wide prefill stays experimental.
 
+### Automatic width within a GPU session
+
+Keep the width ceiling independent of transfer timing. Auto fits the initial prompt capacity after generation reserve, capped by the requested scheduler chunk. At 320 formatted code positions and 1024 slots, a 256-row bound split the prompt and sent 18.90 GB. One 320-row transaction under a 512-row bound sent 12.64 GB and improved median prefill from 105.81 to 153.31 tokens/s. This comparison used identical visible IDs. The resolver still honors explicit widths and rejects incompatible overrides. A wide plan can allocate more workspace than a small first turn uses. Short residuals and decode retain the specialized path.
+
 ## ADR 3 — Keep immutable replicas independent of transfer timing
 
 **Decision.** Expose exclusive ownership and immutable replication separately from demand versus streamed transfers. Only a valid retained host source permits dropping a GPU copy without a writeback. Keep the existing host budget and physical availability checks for the entire preload.

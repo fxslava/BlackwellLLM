@@ -24,7 +24,7 @@ Inspection reads metadata and checks resource availability. It does not preload 
 |---|---|---|
 | --execution, --schedule | first, dynamic, gpu | Schedule overrides execution, which overrides preference. Balanced and quality start CPU-first, performance starts dynamic. CPU-capable scheduling requires AVX-512F/DQ and serial prefill. |
 | --prefill-mode | auto, serial, small, wide | Omission keeps serial unless width or the old batched flag is supplied. Auto uses the [resolved plan](execution.md#automatic-selection). Use GPU execution to opt into grouping. |
-| --prefill-width | 1–1024 | Maximum rows. One selects serial, 2–8 small, 9–1024 wide. Defaults by mode are 1, 8 and 256. A specified width must agree with the selected mode. |
+| --prefill-width | 1–1024 | Maximum rows. One selects serial, 2–8 small, 9–1024 wide. Explicit serial, small and wide default to 1, 8 and 256. GPU auto with original BF16 uses context minus generation reserve, capped by any explicit chunk. A specified width must agree with the selected mode. |
 | --chunk | Positive positions | Logical scheduler maximum. Serial defaults to 64 and accepts up to 64. New batched modes default to width and accept up to 1024. A smaller chunk limits actual width. |
 | --batched-prefill | Off, no value | Existing small GPU mode with chunk 2–8, default 8. Conflicts with explicit mode and width. |
 | --expert-residency | auto, exclusive, replicated | Wide defaults to immutable replicas and other modes to exclusive. Replication requires GPU experts. All require the initial host bank. |

@@ -8,7 +8,7 @@ These measurements apply to an RTX 5070 12 GB, Ryzen 5 7500F and roughly 64 GiB 
 |---|---|---|
 | Decode-heavy conversation | Existing CPU-first or dynamic scheduling with serial prefill | AVX-512 availability, CPU contention and continuation latency |
 | Small GPU prefill | Small mode with up to eight rows | Per-token dispatch overhead and weight reuse |
-| Longer GPU prefill | Wide BF16, demand replicas, maximum width 128 or 256 | Prompt length is bounded by the 384-position session capacity, including generated tokens |
+| Longer GPU prefill | GPU auto, BF16, demand replicas. Fit the prompt in one tile where feasible | Prompt length is bounded by the 384-position session capacity, including generated tokens |
 | Reduced steady-state host retention | Exclusive demand | Each occupied victim requires a save. Initial preload must still fit |
 | Testing overlap | Explicit late or eager with replicated wide prefill | Spare bandwidth, unused uploads, first decode and the reduced persistent pool |
 
@@ -24,6 +24,8 @@ The ordinary path keeps CPU-first scheduling available independently of wide pre
 ## Actual CLI execution
 
 On 128 formatted prose tokens with eight generated tokens, width 128, demand replicas, GPU experts and 1024 slots, the integrated CLI measured **77.10 ± 2.24 prefill tokens/s** and **1660.37 ± 46.77 ms TTFT**. First decode took 74.02 ± 0.58 ms and visible decode ran at 13.61 ± 0.11 tokens/s. Values are median ± median absolute deviation across three empty-pool rounds. The first cold TTFT was 1782.60 ms. Plan `wide128` grouped 40,960 assignments into 5,469 demands (7.49 rows per dispatch), uploaded 9.68 GB with zero expert D2H and hit 1348 of 2560 decode assignments. These prose IDs differ from the private width sweep.
+
+Using the [benchmark example](cli.md#workload-examples) holds placement fixed. The 123-position prompt with 1024 immutable replica slots reached 24.75 tokens/s at width eight and 107.50 at actual width 123, a 4.34× increase. Medians were taken across one cold turn and two resets. Both CLI sessions returned the same eight IDs each time. Expert uploads fell from 24.69 to 8.28 GB. These timings isolate the change of decoder mode more closely than comparing the default placements of the two modes.
 
 ### Fast decode regression screen
 
