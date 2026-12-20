@@ -1,4 +1,4 @@
-"""Attribute the non-DMA release gaps in a complete QSA replay to observed intervals.
+"""Attribute release gaps in a complete QSA replay to observed intervals.
 
 Follow the winning FIFO, event, thread and transfer predecessors using the
 same observed timestamps and tie order as q4_replay. Retain only gap nodes.
@@ -14,7 +14,7 @@ import sqlite3
 from q4_replay import PREFIX, SYNCS, classify, host_events, layers_and_ranges, load_gpu
 
 
-def attribute(db):
+def attribute(db, *, transfers_only=False):
     (start, end, owner), = db.execute(
         "SELECT start,end,globalTid FROM NVTX_EVENTS WHERE text='wave3.prefill'")
     if any("CUPTI dropped" in str(row) for row in db.execute("SELECT * FROM DIAGNOSTIC_EVENT")):
@@ -95,8 +95,8 @@ def attribute(db):
                     reset_work[name] += job.b-job.a
                     reset_counts[name] += 1
                 edge, prev, source = task
-                if not dma and job.a > edge:
-                    prev = (prev, edge, job.a, b, source, stage, name)
+                if bool(dma) == transfers_only and job.a > edge:
+                    prev = (prev, edge, job.a, b, source, stage, role if dma else name)
                 streams[job.stream] = (job.b, prev, "stream")
                 if job.size:
                     transfers[cid] = streams[job.stream]
@@ -154,12 +154,14 @@ def attribute(db):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
+    parser.add_argument("--dma", action="store_true", help="Analyze transfer release gaps instead of compute and reset gaps")
     parser.add_argument("--replay", type=Path, help="Require agreement with q4_replay JSON")
     args = parser.parse_args()
     with sqlite3.connect(args.trace.resolve().as_uri()+"?mode=ro", uri=True) as db:
-        data = attribute(db)
+        data = attribute(db, transfers_only=args.dma)
     if args.replay:
         report = json.loads(args.replay.read_bytes())
-        if data["tiles"] != report["tiles"] or data["gap_ns"] != report["critical_ns"]["device_gap"]:
+        role = "dma_gap" if args.dma else "device_gap"
+        if data["tiles"] != report["tiles"] or data["gap_ns"] != report["critical_ns"].get(role, 0):
             raise ValueError("Mismatched winning chain")
     print(json.dumps(data, indent=2))
