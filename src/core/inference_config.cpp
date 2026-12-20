@@ -20,7 +20,7 @@ namespace blackwell {
 namespace {
 using Json = nlohmann::json;
 constexpr size_t MiB = 1u << 20;
-constexpr size_t chat_limit = 384;
+constexpr size_t chat_limit = 1048576;
 
 void require(bool ok, const std::string& reason) {
     if (!ok) throw std::invalid_argument(reason);
@@ -50,7 +50,7 @@ void check_q4_metadata(const Json& root) {
     const auto& rope = text.at("rope_parameters");
     require(rope.at("rope_theta")==10000000 && rope.at("partial_rotary_factor")==0.25 &&
             rope.at("rope_type")=="default" && text.at("max_position_embeddings").is_number_unsigned() &&
-            text.at("max_position_embeddings").get<size_t>() >= chat_limit,
+            text.at("max_position_embeddings").get<size_t>() >= 4,
             "Unsupported Qwen4 rotary geometry or positional range");
     const auto& q = root.at("quantization_config");
     require(q.at("quant_method")=="modelopt" && q.at("quant_algo")=="MIXED_PRECISION",
@@ -84,7 +84,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 #ifndef BLACKWELL_Q4_DRAFTS
             info.available=false;
 #endif
-            info.context_limit=chat_limit;
+            info.context_limit=(std::min)(chat_limit,root.at("text_config").at("max_position_embeddings").get<size_t>());
             info.capabilities.is_hybrid=true;
             info.capabilities.requires_ssm_subsystem=true;
             info.capabilities.num_full_attention_layers=10;
@@ -110,7 +110,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
-           o.residency || o.transfer || o.diagnostics;
+           o.residency || o.transfer || o.diagnostics || o.reasoning_effort!="off";
 }
 
 void validate_text_request(const ChatOptions& o) {
@@ -146,7 +146,7 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p, size_t prompt_capacity)
     // unpinned automatic tile by the usable prompt and scheduler window.
     size_t ceiling=1;
     if (mode==PrefillMode::automatic)
-        ceiling=(std::min)(prompt_capacity,p.chunk.value_or(prompt_capacity));
+        ceiling=(std::min)({size_t{1024},prompt_capacity,p.chunk.value_or(prompt_capacity)});
     else if (mode==PrefillMode::wide) ceiling=256;
     else if (mode==PrefillMode::small_batch) ceiling=p.batched_prefill ? p.chunk.value_or(8) : 8;
     const auto width=p.prefill_width.value_or(ceiling);
@@ -201,7 +201,13 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     plan.arithmetic=p.arithmetic.value_or(ArithmeticMode::bf16);
     plan.kv=p.kv.value_or(plan.arithmetic==ArithmeticMode::ordered ? KvStorage::legacy : KvStorage::gpu);
     plan.ple=p.ple.value_or(PleStorage::hybrid);
-    resolve_prefill(plan,p,context-o.max_new_tokens);
+    plan.reasoning_effort=p.reasoning_effort;
+    require(p.reasoning_effort=="off" || p.reasoning_effort=="low" || p.reasoning_effort=="high" ||
+            p.reasoning_effort=="xhigh","Invalid Qwen4 reasoning effort");
+    plan.fit_generation=p.fit_generation;
+    resolve_prefill(plan,p,context-(plan.fit_generation ? 1 : o.max_new_tokens));
+    require(context<=4096 || (plan.prefill_mode==PrefillMode::wide && context<=wide_capacity),
+            "Contexts over 4096 require --execution gpu --prefill-mode wide and fit the QSA position range");
     plan.protection=p.protection.value_or(1);
     require(plan.schedule>=Execution::cpu_first && plan.schedule<=Execution::dynamic,
             "Invalid Qwen4 scheduling policy");
@@ -246,7 +252,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
             plan_chat_resources(plan,context,requested,adaptive);
         } catch (const std::exception&) {
             if (p.prefill_mode!=PrefillMode::automatic || p.prefill_width ||
-                plan.prefill_mode!=PrefillMode::wide || plan.transfer!=ExpertTransfer::demand) throw;
+                context>4096 || plan.prefill_mode!=PrefillMode::wide || plan.transfer!=ExpertTransfer::demand) throw;
             plan.prefill_mode=PrefillMode::small_batch;
             plan.prefill_width=8;
             if (p.residency.value_or(ExpertResidency::automatic)==ExpertResidency::automatic)
@@ -286,7 +292,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
         wide ? QsaPath::pointer : QsaPath::normal);
     const auto pages = mode==KvMode::legacy ? kv::Budget{0,0,0} :
         QsaCache::estimate(static_cast<int>(context),mode,wide);
-    const auto state = DecoderState::bytes(static_cast<int>(context),mode!=KvMode::legacy);
+    const auto state = DecoderState::bytes(static_cast<int>(context),mode!=KvMode::legacy,wide);
     plan.ple_bytes = plan.ple==PleStorage::ram ? TextWeights::ple_bytes :
                      plan.ple==PleStorage::hybrid ? 64*MiB : 0;
     const auto ple = NgramReader::resident_bytes(ple_mode(plan.ple),TextWeights::ple_bytes,plan.ple_bytes);
@@ -298,7 +304,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
             std::to_string(plan.pinned_bytes) + " bytes of pinned staging");
 
     plan.host_workspace = NgramReader::workspace_bytes + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
-                        + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
+                        + Generation::history_bytes(context) + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
     plan.device_workspace = DecoderSession::workspace_for(width);
     // Preserve driver and metadata slack separately from known payloads.
     plan.host_allowance = 2048*MiB + 96*MiB;
@@ -337,7 +343,8 @@ EffectiveConfig resolve_chat(const ChatOptions& o) {
     cfg.autotune=o.autotune;
     const auto limit=cfg.model.context_limit;
     cfg.max_context_length=o.request.max_context_length ? o.request.max_context_length :
-        (limit ? (std::min)(size_t{16384},limit) : size_t{16384});
+        (cfg.model.qwen4 ? (std::min)(limit,size_t{4096}) :
+         limit ? (std::min)(size_t{16384},limit) : size_t{16384});
     require(cfg.max_context_length<=size_t{INT32_MAX} && (!limit || cfg.max_context_length<=limit),
             "Requested context exceeds " + cfg.model.architecture + " limit of " +
             std::to_string(limit ? limit : INT32_MAX) + " total positions");
@@ -398,6 +405,7 @@ std::string describe(const EffectiveConfig& c) {
           << "none"
 #endif
           << " top_k=" << c.top_k << " seed=" << c.seed << " experimental=1"
+          << " reasoning_effort=" << q.reasoning_effort
           << " arithmetic=" << (q.arithmetic==ArithmeticMode::bf16 ? "bf16" : "ordered")
           << " schedule=" << (q.schedule==Execution::gpu ? "gpu" : q.schedule==Execution::dynamic ? "dynamic" : "first")
           << " teams=" << q.teams << " threads=" << q.threads << " slots=" << q.slots

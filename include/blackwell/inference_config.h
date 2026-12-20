@@ -27,6 +27,8 @@ struct Q4Overrides {
     std::optional<ExpertResidency> residency;
     std::optional<ExpertTransfer> transfer;
     bool diagnostics = false;
+    bool fit_generation = false;
+    std::string reasoning_effort = "off";
 };
 
 struct ChatOptions {
@@ -76,6 +78,8 @@ struct Q4Plan {
     ExpertResidency residency = ExpertResidency::exclusive;
     ExpertTransfer transfer = ExpertTransfer::demand;
     bool diagnostics = false;
+    bool fit_generation = false;
+    std::string reasoning_effort = "off";
     std::string fallback;
 };
 

@@ -31,6 +31,7 @@ namespace {
 
 struct Options {
     blackwell::ChatOptions chat;
+    bool lazy = false;
     bool serve = false;
     bool inspect = false;
     bool trace_tokens = false;
@@ -56,6 +57,8 @@ void print_usage(const char* exe) {
         "  --autotune auto|manual  --preference balanced|performance|quality\n"
         "  --trace-tokens         show visible token IDs after each response\n"
         "\nLocal Qwen4 chat (requires a draft-enabled build)\n"
+        "  --lazy    wait for first input before reserving GPU and loading weights\n"
+        "  --reasoning-effort off|low|high|xhigh\n"
         "  --execution first|gpu|dynamic  --schedule first|gpu|dynamic (override)\n"
         "  --teams N  --threads N  --slots N  --protection 0|1|2  --chunk N\n"
         "  --batched-prefill   experimental GPU, paged BF16 arithmetic, --chunk 2..8\n"
@@ -106,6 +109,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
     using KV = BlackwellEngine::KVCacheMode;
     auto& chat = opt.chat;
     auto& q = chat.q4;
+    q.fit_generation = true;
     bool model_set = false, explicit_chat = false, prefill_set = false;
     std::string chat_only;
     for (int i = 1; i < argc; ++i) {
@@ -150,6 +154,11 @@ bool parse_args(int argc, char** argv, Options& opt) {
         } else {
             chat_only = name;
             if (name == "--max-new-tokens") chat.max_new_tokens = count();
+            else if (name == "--lazy") {
+                if (eq != arg.npos) bad_usage("--lazy takes no value");
+                opt.lazy = true;
+            }
+            else if (name == "--reasoning-effort") q.reasoning_effort = value();
             else if (name == "--temperature") chat.request.temperature = number<float>(value(),name,true);
             else if (name == "--top-p") chat.request.top_p = number<float>(value(), name);
             else if (name == "--top-k") chat.top_k = count();
