@@ -54,6 +54,21 @@ RTX 5070 SM120, CUDA 13.2, two warmup rounds and six alternating-order paired ro
 
 PTXAS reported zero spills. QK, normalization and PV used 48 / 40 / 48 registers per thread and 18,432 / 12,360 / 9,216 shared bytes per block respectively. Achieved Tensor Core utilization, bandwidth and occupancy were not profiled in this run.
 
+## Integrated TTFT and generation
+
+The [full-model sweep](../../../G/evidence/wave5/runs/widths.json) used synchronous dynamic BF16 RAM backing, 256 initial clean slots, 768 replicated expert slots, capacity 4,096 and a tile ceiling of 1,024. The four successive digit prompts included formatting and used exactly one physical tile each. The model generated one token after each prompt. Each backend completed one warmup sequence and two timed repetitions with reset. Both used the same executable and no overflow query. Median TTFT excludes loading.
+
+| Physical width | Prior positions | Reference ms | Tensor ms | Reference / tensor output ID |
+|---:|---:|---:|---:|---|
+| 128 | 0 | 1,041.80 | 1,041.85 | 4639 / 4639 |
+| 256 | 129 | 1,461.36 | 1,439.53 | 2064 / 4639 |
+| 512 | 386 | 2,215.41 | 2,190.79 | 2064 / 4639 |
+| 1,024 | 899 | 3,673.34 | 3,618.26 | 760 / 2064 |
+
+Visible IDs were stable across all three repetitions of each backend. They diverged on the second turn. The two later comparisons have the same lengths but different generated histories, so the timings include possible routing and expert-traffic differences. The observed 0–1.5% differences in TTFT provide insufficient evidence of an end-to-end benefit.
+
+The separate [short matrix](EXPERT_KV_BUDGET_TRADEOFF.md) used identical prompts after each reset. All three 12-token greedy trials agreed for the first five tokens, then diverged at token six. The reference chose 2468 and both tensor profiles chose 635. Prefill expert misses changed from 3,868 to 3,864. This indicates changed expert demand. No complete ordered router trace or independent quality score was obtained. Both the strict numerical and generation gates remain closed.
+
 ## Reproduction
 
 In the paired Golden checkout, the offline command verifies all 142,432 per-head rows and 288 timing intervals and reconstructs per-query metrics. Use Python with NumPy. The archived replay directory is read-only. Compare its file hashes with evidence/wave5/tensor/inputs.json before a fresh GPU replay. Use a fresh output directory or preserve existing results. The harness writes heads.csv and times.csv into the working directory. Coordinate the GPU with the integration owner and wait until interactive traffic is idle.
