@@ -11,7 +11,7 @@ cover the existing local C++ tier. Start with the [C++20 example](wave4/session_
 For implementation details see [prefill execution and diagrams](wave4/execution.md),
 [expert placement and transfer timelines](wave4/residency.md),
 [memory planning](wave4/memory.md), [performance and tuning](wave4/performance.md)
-and [architecture decisions](wave4/decisions.md). Draft support defaults off.
+[architecture decisions](wave4/decisions.md) and the [integration handoff](handoffs/qsa-wave4-integration.md). Draft support defaults off.
 The experimental 384-position chat guard and public release gates still apply.
 
 ## The one-paragraph map

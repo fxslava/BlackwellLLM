@@ -27,6 +27,10 @@ On 128 formatted prose tokens with eight generated tokens, width 128, demand rep
 
 Using the [benchmark example](cli.md#workload-examples) holds placement fixed. The 123-position prompt with 1024 immutable replica slots reached 24.75 tokens/s at width eight and 107.50 at actual width 123, a 4.34× increase. Medians were taken across one cold turn and two resets. Both CLI sessions returned the same eight IDs each time. Expert uploads fell from 24.69 to 8.28 GB. These timings isolate the change of decoder mode more closely than comparing the default placements of the two modes.
 
+The final unpinned GPU auto plan on 320 code positions reserved eight for generation. It admitted up to 376 rows and processed 320. The three TTFTs were 2217.88 ms cold and 2121.81 / 2111.11 ms after reset. Median prefill was **150.83 ± 0.77 tokens/s** and median first decode 60.68 ms. It uploaded 12.64 GB and wrote back zero expert bytes. A 256 ceiling split this prompt, used 18.90 GB and achieved 105.81 ± 0.49 tokens/s. An explicit 512 ceiling used the same actual 320 rows as final auto and measured 153.31 ± 1.00. All output IDs agreed.
+
+For the same code, late and eager reached 159.82 and 165.45 tokens/s, but each sent 18.12 GB including 5.47 GB unused. First decode took 86.47 and 82.61 ms. Each stream had 893/2560 decode hits versus 1089 for single-tile demand. A structured document at 192 formatted positions with a 256 bound measured 1622.19 ms median TTFT. Real workloads and cache warmth can reverse small differences between transfer policies.
+
 ### Fast decode regression screen
 
 The same 64-token counting prompt and a 16-position follow-up were sent to the pre-integration draft CLI and to the integrated CLI. Both generated exactly the same 16 visible IDs per turn. Each process ran three rounds with an empty expert pool at each initial turn and retained state during each follow-up. Both used 1024 slots, protection one, GPU BF16 KV and greedy sampling. Baseline runs had token tracing only. Integrated runs also recorded phase counters. The following tables use medians and median absolute deviations. Zero MAD may reflect rounded CLI rates.

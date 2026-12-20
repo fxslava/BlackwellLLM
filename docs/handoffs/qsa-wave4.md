@@ -1,5 +1,7 @@
 # Qwen4 single-session wide prefill
 
+Historical research design. See the [draft integration handoff](qsa-wave4-integration.md) for the current API path, decisions, tests and remaining release gates.
+
 Local experiments start at Engine 22d1e20 and Golden dc5733b. The integration pair lives in D:/Projects/w4/main/E and G on codex/w4-main. Separate suite, demand and transfer pairs hold the independent investigations. Use the paired Golden WAVE4_RUNBOOK.md for checkout-specific commands. The [Wave 3 handoff](qsa-wave3.md) and its numerical gates still apply.
 
 ## Why these candidates
