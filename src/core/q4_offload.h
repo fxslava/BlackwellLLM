@@ -114,6 +114,10 @@ public:
         if (std::any_of(dst,dst+batch_flags,[](int status){ return status != 0; }))
             throw std::runtime_error("Invalid Q4 expert batch");
     }
+    void resize_replicas(size_t slots) {
+        if (tile_active_) throw std::logic_error("Cannot resize leased experts");
+        cache_.resize_replicas(slots);
+    }
     size_t device_bytes() const { return cache_.device_bytes(); }
     bool on_device(size_t layer, int expert) const { return cache_.on_device(layer, expert); }
     moe::CacheStats stats() const { return cache_.stats(); }
