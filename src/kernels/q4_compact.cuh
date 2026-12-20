@@ -15,12 +15,25 @@ struct alignas(4) CompactRow {
 };
 static_assert(sizeof(CompactRow) == 8720);
 
-__global__ void compact_selection(PagedAttention op, CompactRow* rows) {
+__global__ void compact_selection(PagedAttention op, CompactRow* rows, bool spill = false) {
     const int row = blockIdx.x, d = threadIdx.x, pos = op.start + row;
     CompactRow& out = rows[row];
     __shared__ unsigned mask[65536/32];
     for (int i = d; i < 65536/32; i += 256) mask[i] = 0;
-    if (!valid_pages<false>(op)) {
+    // The overflow path supplies absent rows in a separate validated buffer.
+    // The ordinary sparse path must cover every selected physical position.
+    bool bad = false;
+    if (op.sparse) {
+        for (int j = d; j < 2051; j += 256) {
+            const int id = op.ids.data[row*2051+j];
+            if (id < 0 || id > pos) continue;
+            const auto page = op.pages.data[id / op.page_rows];
+            bad |= (!page.data && !spill) || page.format != kv::Format::bf16 ||
+                   page.rows <= id % op.page_rows || page.rows > op.page_rows ||
+                   reinterpret_cast<uintptr_t>(page.data) % alignof(__nv_bfloat16);
+        }
+    }
+    if (op.sparse ? __syncthreads_or(bad) : !valid_pages<false>(op)) {
         if (d == 0) {
             atomicExch(op.invalid.data, 1);
             out.offsets[256] = 0xffff;
@@ -77,8 +90,9 @@ __device__ inline float compact_value(const PagedAttention&, const __nv_bfloat16
     return __bfloat162float(row[element]);
 }
 
-template<bool Pointed>
-__global__ void compact_attend(PagedAttention op, const CompactRow* rows) {
+template<bool Pointed, bool Spill = false>
+__global__ void compact_attend(PagedAttention op, const CompactRow* rows,
+                               const __nv_bfloat16* missing = nullptr) {
     const int row = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
     const int base = (row*16+h)*256, head_offset = (h / 8) * 256;
     const CompactRow& selected = rows[row];
@@ -93,7 +107,9 @@ __global__ void compact_attend(PagedAttention op, const CompactRow* rows) {
         if constexpr (Pointed) {
             const int page = id / op.page_rows;
             const int within = id - page * op.page_rows;
-            keys[i] = static_cast<const __nv_bfloat16*>(op.pages.data[page].data) + within*1024;
+            const auto* data = static_cast<const __nv_bfloat16*>(op.pages.data[page].data);
+            if constexpr (Spill) keys[i] = data ? data + within*1024 : missing + i*1024;
+            else keys[i] = data + within*1024;
         } else {
             keys[i] = id;
         }
@@ -165,3 +181,12 @@ void compact(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t s
 void pointed(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t stream) {
     launch_compact<true>(op, scratch, stream);
 }
+
+namespace blackwell::qwen4 {
+void spill_pointed(PagedAttention op, float* scratch, const __nv_bfloat16* missing) {
+    auto* rows = reinterpret_cast<CompactRow*>(scratch);
+    compact_selection<<<1,256>>>(op, rows, true);
+    if (cudaPeekAtLastError() != cudaSuccess) return;
+    compact_attend<true,true><<<16,256>>>(op, rows, missing);
+}
+} // namespace blackwell::qwen4

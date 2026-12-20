@@ -1,0 +1,453 @@
+#pragma once
+#ifdef BLACKWELL_Q4_DRAFTS
+#include "kv_pages.h"
+#include "kernels/q4_wide.h"
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <cstdlib>
+#include <fstream>
+#include <span>
+
+namespace blackwell::qwen4 {
+
+// One writer. A sealed page has a single immutable pageable original and
+// zero or one clean GPU replica. Mutable pages live in the append ring until
+// the whole transaction is durable. Readers can never observe staged writes.
+class SpillStore {
+    using Clock = std::chrono::steady_clock;
+    static constexpr int page_rows = 16, row_bytes = 2048, bytes = page_rows*row_bytes;
+    static constexpr int layers = 10, ranks = 2051, slice = 64, block = 128;
+    static constexpr int max_slots = 655360;
+    static constexpr size_t support = ranks*row_bytes;
+    struct Page {
+        uint64_t generation = 0;
+        int slot = -1, prev = -1, next = -1;
+        bool predicted = false;
+    };
+    struct Replica {
+        uint64_t generation = 0;
+        int key = -1;
+    };
+    struct Event {
+        cudaEvent_t value = nullptr;
+        Event() { CUDA_CHECK_THROW(cudaEventCreateWithFlags(&value,cudaEventDisableTiming)); }
+        ~Event() { cudaEventDestroy(value); }
+        void record(cudaStream_t s) { CUDA_CHECK_THROW(cudaEventRecord(value,s)); }
+        void wait(cudaStream_t s) { CUDA_CHECK_THROW(cudaStreamWaitEvent(s,value)); }
+        void sync() { CUDA_CHECK_THROW(cudaEventSynchronize(value)); }
+    };
+    struct Layout {
+        int capacity, pages, stride, chunk;
+        size_t dirty, sealed, descriptor, upload;
+        kv::Budget budget;
+    };
+    static Layout plan(int capacity, size_t slots) {
+        if (capacity < 4 || capacity > 1048576 || !slots || slots > max_slots)
+            throw std::invalid_argument("QSA RAM cache capacity or slot count");
+        const int n = (capacity+15)/16;
+        const int stride = (std::min)(65,n); // 1024 appends starting in an open tail
+        const int chunk = 1+int((slots-1)%block);
+        const size_t dirty = size_t(stride)*layers*bytes;
+        const size_t count = size_t(n)*layers;
+        const size_t sealed = count*bytes;
+        const size_t descriptor = n*sizeof(kv::PageView);
+        const size_t upload = (std::min)(block,n)*bytes;
+        // Reserve metadata for the maximum physical pool once. Resizing
+        // changes only whole device blocks, never the pinned or host charge.
+        const size_t host = sizeof(SpillStore)+sealed+count*(sizeof(Page)+sizeof(int))+
+            n*(sizeof(int)+1)+ranks*sizeof(int)+max_slots*sizeof(Replica)+
+            (1+max_slots/block)*sizeof(DeviceBuffer<unsigned char>);
+        return {capacity,n,stride,chunk,dirty,sealed,descriptor,upload,
+                {dirty+support+slots*bytes+8720,dirty+upload+support+descriptor+
+                 size_t(slice)*ranks*sizeof(int),host}};
+    }
+
+    Layout l_;
+    bool async_;
+    std::unique_ptr<unsigned char[]> backing_;
+    DeviceBuffer<unsigned char> ring_, fallback_;
+    DeviceBuffer<float> scratch_{8720/sizeof(float)};
+    PinnedHostPool dirty_, upload_, packed_, table_, ids_;
+    std::vector<Page> pages_;
+    std::vector<Replica> owners_{size_t(max_slots)};
+    std::vector<DeviceBuffer<unsigned char>> blocks_;
+    std::vector<unsigned char> selected_;
+    std::vector<int> demand_, trace_pages_;
+    std::array<std::vector<int>,layers> last_;
+    std::ofstream trace_;
+    int slots_ = 0, used_ = 0, oldest_ = -1, newest_ = -1;
+    int position_ = 0, end_ = 0;
+    uint64_t generation_ = 0;
+    std::array<int,layers> next_{};
+    bool active_ = false, sealed_ = false, healthy_ = true;
+    kv::Traffic t_;
+    cudaStream_t transfer_ = nullptr;
+    Event read_, ready_, consumed_, uploaded_;
+    size_t cursor_ = 0;
+
+    static uint64_t ns(Clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+    }
+    unsigned char* active(int layer, int page) {
+        return ring_.get()+(layer*l_.stride+page%l_.stride)*bytes;
+    }
+    unsigned char* replica(int key) {
+        const auto& p = pages_[key];
+        if (p.slot < 0 || p.slot >= slots_) throw std::logic_error("Missing QSA replica");
+        const auto& owner = owners_[p.slot];
+        if (!p.generation || owner.key != key || owner.generation != p.generation)
+            throw std::logic_error("Stale QSA replica");
+        if (p.slot < l_.chunk) return blocks_[0].get()+bytes*p.slot;
+        const int offset = p.slot-l_.chunk;
+        return blocks_[1+offset/block].get()+bytes*(offset%block);
+    }
+    void unlink(int key) {
+        auto& p = pages_[key];
+        if (p.prev >= 0) pages_[p.prev].next = p.next;
+        else oldest_ = p.next;
+        if (p.next >= 0) pages_[p.next].prev = p.prev;
+        else newest_ = p.prev;
+        p.prev = p.next = -1;
+    }
+    void touch(int key) {
+        auto& p = pages_[key];
+        if (newest_ == key) return;
+        if (p.prev >= 0 || p.next >= 0) unlink(key);
+        if (newest_ >= 0) pages_[newest_].next = key;
+        else oldest_ = key;
+        p.prev = newest_;
+        newest_ = key;
+    }
+    void clear_replicas() noexcept {
+        for (int i=0; i<used_; ++i) {
+            auto& p = pages_[owners_[i].key];
+            p.prev = p.next = p.slot = -1;
+            p.predicted = false;
+        }
+        oldest_ = newest_ = -1;
+        used_ = 0;
+    }
+    void restore(int key, bool predicted) {
+        auto& p = pages_[key];
+        if (!p.generation || p.slot != -1) throw std::logic_error("Invalid QSA restore");
+        if (used_ == slots_) {
+            auto& victim = pages_[oldest_];
+            p.slot = std::exchange(victim.slot,-1);
+            unlink(oldest_);
+            ++t_.evictions;
+        } else p.slot = used_++;
+        owners_[p.slot] = {p.generation,key};
+        touch(key);
+        p.predicted = predicted;
+        // One DMA lane. Only the producer can advance the upload cursor.
+        // Never overwrite pinned bytes still owned by an earlier transfer.
+        if (cursor_ == l_.upload) {
+            uploaded_.record(transfer_);
+            uploaded_.sync();
+            cursor_ = 0;
+        }
+        auto* src = static_cast<unsigned char*>(upload_.base())+cursor_;
+        cursor_ += bytes;
+        std::memcpy(src,backing_.get()+size_t(key)*bytes,bytes);
+        CUDA_CHECK_THROW(cudaMemcpyAsync(replica(key),src,bytes,cudaMemcpyHostToDevice,transfer_));
+        t_.payload_h2d += bytes;
+        t_.h2d += bytes;
+        if (predicted) ++t_.prefetches;
+        else ++t_.faults;
+    }
+    void select(int layer, const PagedAttention& op) {
+        if (layer<0 || layer>=layers || op.start+op.tokens != next_[layer])
+            throw std::logic_error("QSA RAM coverage");
+        const size_t n = size_t(op.tokens)*ranks*sizeof(int);
+        CUDA_CHECK_THROW(cudaMemcpyAsync(ids_.base(),op.ids.data,n,cudaMemcpyDeviceToHost,nullptr));
+        t_.d2h += n;
+        // This is also the read fence for the previous descriptor table and
+        // any replicas it leased, and joins a possible prediction transfer.
+        read_.record(nullptr);
+        read_.sync();
+        cursor_ = 0;
+        const auto* ids = static_cast<const int*>(ids_.base());
+        auto* views = static_cast<kv::PageView*>(table_.base());
+        const int count = int(op.pages.count);
+        std::fill_n(selected_.begin(),count,0);
+        const int cutoff = position_/page_rows;
+        for (int i=0; i<op.tokens; ++i) {
+            if (trace_.is_open()) trace_pages_.clear();
+            for (int j=0; j<ranks; ++j) {
+                const int id = ids[i*ranks+j];
+                if (id<0 || id>op.start+i) continue;
+                const int page = id/page_rows;
+                selected_[page] = 1;
+                if (trace_.is_open()) trace_pages_.push_back(page);
+            }
+            if (trace_.is_open()) {
+                std::sort(trace_pages_.begin(),trace_pages_.end());
+                trace_ << layer << ',' << op.start+i << ',';
+                int prev = -1;
+                for (int page : trace_pages_) if (page != prev) {
+                    if (prev != -1) trace_ << ' ';
+                    trace_ << page;
+                    prev = page;
+                }
+                trace_ << ',' << position_ << ',' << (op.phase==kv::Phase::decode?"decode":"prefill") << '\n';
+            }
+        }
+        demand_.clear();
+        for (int p=0; p<count; ++p) {
+            const int rows = (std::min)(page_rows,op.start+op.tokens-p*page_rows);
+            views[p] = {nullptr,rows,kv::Format::bf16};
+            if (!selected_[p]) continue;
+            if (p>=cutoff) views[p].data = active(layer,p);
+            else demand_.push_back(p);
+        }
+        last_[layer] = demand_;
+    }
+    // With more distinct pages than slots, process one query at a time.
+    // Upload at most 2051 BF16 rows by rank. Device code still indexes
+    // normal pages on hits and retains a single global softmax domain.
+    void overflow(int layer, PagedAttention op) {
+        const auto* views = static_cast<const kv::PageView*>(table_.base());
+        const auto* ids = static_cast<const int*>(ids_.base());
+        auto* dst = static_cast<unsigned char*>(packed_.base());
+        std::array<int,ranks> sorted;
+        for (int i=0; i<op.tokens; ++i) {
+            const auto start = Clock::now();
+            std::copy_n(ids+i*ranks,ranks,sorted.begin());
+            std::sort(sorted.begin(),sorted.end());
+            auto last = std::unique(sorted.begin(),sorted.end());
+            int rank = 0, end = 0, first = ranks;
+            for (auto it=sorted.begin(); it!=last; ++it) {
+                int id = *it;
+                if (id<0 || id>op.start+i) continue;
+                const int page = id/page_rows;
+                if (!views[page].data) {
+                    int key = layer*l_.pages+page;
+                    if (!pages_[key].generation) throw std::logic_error("Missing QSA host original");
+                    std::memcpy(dst+rank*row_bytes,backing_.get()+size_t(key)*bytes+(id%16)*row_bytes,row_bytes);
+                    first = (std::min)(first,rank);
+                    end = rank+1;
+                }
+                ++rank;
+            }
+            if (end) {
+                const size_t size = (end-first)*row_bytes;
+                CUDA_CHECK_THROW(cudaMemcpyAsync(fallback_.get()+first*row_bytes,dst+first*row_bytes,
+                    size,cudaMemcpyHostToDevice,nullptr));
+                t_.payload_h2d += size;
+                t_.h2d += size;
+                uploaded_.record(nullptr);
+                uploaded_.sync();
+                t_.fault_ns += ns(start);
+            }
+            const size_t off = size_t(i)*4096;
+            PagedAttention one{op.start+i,1,op.capacity,page_rows,op.pages,
+                {op.q.data+off,4096},{op.ids.data+i*ranks,ranks},
+                {op.gate.data+off,4096},{op.output.data+off,4096},op.phase,op.invalid,true};
+            spill_pointed(one,scratch_.get(),reinterpret_cast<const __nv_bfloat16*>(fallback_.get()));
+            CUDA_CHECK_THROW(cudaGetLastError());
+            ++t_.tiled_queries;
+        }
+    }
+public:
+    static kv::Budget estimate(int capacity, size_t slots) { return plan(capacity,slots).budget; }
+    SpillStore(int capacity, size_t slots, bool async)
+        : l_(plan(capacity,slots)),async_(async),backing_(new unsigned char[l_.sealed]),
+          ring_(l_.dirty),fallback_(support),dirty_(l_.dirty),upload_(l_.upload),
+          packed_(support),table_(l_.descriptor),ids_(size_t(slice)*ranks*sizeof(int)),
+          pages_(layers*l_.pages),selected_(l_.pages) {
+        blocks_.reserve(1+max_slots/block);
+        demand_.reserve(l_.pages);
+        trace_pages_.reserve(ranks);
+        for (auto& v:last_) v.reserve(l_.pages);
+        resize(slots);
+        if (const char* path = std::getenv("BW_QSA_TRACE"); path && *path) {
+            trace_.open(path,std::ios::out|std::ios::app);
+            if (!trace_) throw std::runtime_error("Cannot append BW_QSA_TRACE");
+            if (trace_.tellp()==0) trace_ << "layer,start,pages,chunk,phase\n";
+        }
+        if (async_) CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_,cudaStreamNonBlocking));
+    }
+    ~SpillStore() {
+        cancel();
+        if (transfer_) cudaStreamDestroy(transfer_);
+    }
+
+    void resize(size_t slots) {
+        const auto next = plan(l_.capacity,slots);
+        if (active_ || !healthy_ || next.chunk != l_.chunk)
+            throw std::invalid_argument("Resize idle QSA pool in steps of 128 slots");
+        const size_t count = 1+(slots-l_.chunk)/block;
+        const auto old = blocks_.size();
+        if (count < old) {
+            t_.evictions += used_;
+            clear_replicas();
+            blocks_.resize(count);
+        }
+        try {
+            while (blocks_.size()<count)
+                blocks_.emplace_back(size_t(bytes)*(blocks_.empty()?l_.chunk:block));
+        } catch (...) {
+            blocks_.resize(old);
+            throw;
+        }
+        slots_ = int(slots);
+        l_ = next;
+    }
+    size_t slots() const { return slots_; }
+    kv::Traffic stats() const {
+        auto result = t_;
+        result.live_device = size_t(used_)*bytes + l_.dirty;
+        result.peak_device = (std::max)(result.live_device,t_.peak_device);
+        result.available_device = size_t(slots_-used_)*bytes;
+        result.live_pinned = result.peak_pinned = l_.budget.pinned;
+        return result;
+    }
+
+    void begin(size_t start, size_t count) {
+        if (active_ || !healthy_ || start!=size_t(position_) || !count || count>1024 ||
+            count>size_t(l_.capacity-position_)) throw std::logic_error("Invalid RAM KV transaction");
+        end_ = position_+int(count);
+        next_.fill(position_);
+        active_ = true;
+    }
+    void* append(size_t layer, int pos) {
+        if (!active_ || sealed_ || layer>=layers || pos!=next_[layer] || pos>=end_)
+            throw std::logic_error("QSA RAM append");
+        ++next_[layer];
+        return active(int(layer),pos/16)+(pos%16)*row_bytes;
+    }
+
+    // Called before the projections, on the decoder's single owner thread.
+    // Only earlier observed selections can predict a future working set.
+    void prefetch(int layer) {
+        if (!async_ || last_[layer].empty() || last_[layer].size()>size_t(slots_)) return;
+        bool started = false;
+        for (int p:last_[layer]) {
+            int key = layer*l_.pages+p;
+            if (pages_[key].slot>=0) touch(key);
+        }
+        for (int p:last_[layer]) {
+            int key = layer*l_.pages+p;
+            if (pages_[key].slot>=0) continue;
+            if (!started) {
+                consumed_.record(nullptr);
+                consumed_.wait(transfer_);
+                // Previous attend joins demand DMA before dispatch. The
+                // CPU-side wait on its ticket releases the pinned lane.
+                if (cursor_) uploaded_.sync();
+                cursor_ = 0;
+                started = true;
+            }
+            restore(key,true);
+        }
+        if (started) ready_.record(transfer_);
+        pending_ = started;
+    }
+
+    template<class Launch>
+    void attend(int layer, PagedAttention op, kv::PageView* table, Launch launch) {
+        if (pending_) {
+            ready_.wait(nullptr);
+            pending_ = false;
+        }
+        select(layer,op);
+        const auto faults = t_.faults;
+        const auto start = Clock::now();
+        auto* views = static_cast<kv::PageView*>(table_.base());
+        const bool tiled = demand_.size()>size_t(slots_);
+        // Touch all hits first. No page in this slice can be chosen as a
+        // victim while admitting faults when its union fits the slot count.
+        for (int p:demand_) {
+            int key = layer*l_.pages+p;
+            auto& page = pages_[key];
+            ++t_.requests;
+            if (page.slot>=0) {
+                touch(key);
+                ++t_.hits;
+                if (std::exchange(page.predicted,false)) ++t_.useful;
+                views[p].data = replica(key);
+            }
+        }
+        for (int p:demand_) {
+            if (views[p].data) continue;
+            if (tiled) {
+                ++t_.faults;
+                continue;
+            }
+            int key = layer*l_.pages+p;
+            restore(key,false);
+            views[p].data = replica(key);
+        }
+        const size_t size = op.pages.count*sizeof(kv::PageView);
+        CUDA_CHECK_THROW(cudaMemcpyAsync(table,views,size,cudaMemcpyHostToDevice,nullptr));
+        t_.h2d += size;
+        t_.peak_device = (std::max)(t_.peak_device,l_.dirty+size_t(used_)*bytes);
+        op.sparse = true;
+        if (tiled) {
+            overflow(layer,op);
+            return;
+        }
+        if (t_.faults!=faults) {
+            uploaded_.record(transfer_);
+            uploaded_.sync();
+            t_.fault_ns += ns(start);
+        }
+        launch(op,scratch_.get());
+    }
+    void seal() {
+        if (!active_ || sealed_ || !std::all_of(next_.begin(),next_.end(),
+                [&](int n){return n==end_;})) throw std::logic_error("Incomplete QSA RAM tile");
+        // Preserve the tail in the ring. Even the largest unaligned tile
+        // touches at most 65 distinct pages. Cancel never changes visible rows.
+        for (int i=0;i<layers;++i)
+            for (int p=position_/16;p<end_/16;++p) {
+                auto* dst = static_cast<unsigned char*>(dirty_.base())+
+                    (i*l_.stride+p%l_.stride)*bytes;
+                CUDA_CHECK_THROW(cudaMemcpyAsync(dst,active(i,p),bytes,cudaMemcpyDeviceToHost,nullptr));
+                t_.d2h += bytes;
+            }
+        consumed_.record(nullptr);
+        sealed_ = true;
+    }
+    void commit(const int* status) {
+        if (!sealed_) throw std::logic_error("Unsealed QSA RAM tile");
+        CUDA_CHECK_THROW(cudaEventQuery(consumed_.value));
+        if (*status) throw std::runtime_error("Invalid QSA RAM consumer");
+        if (generation_>UINT64_MAX-layers*l_.stride) throw std::overflow_error("QSA RAM generation");
+        for (int i=0;i<layers;++i)
+            for (int p=position_/16;p<end_/16;++p) {
+                const auto* src = static_cast<const unsigned char*>(dirty_.base())+
+                    (i*l_.stride+p%l_.stride)*bytes;
+                const int key = i*l_.pages+p;
+                std::memcpy(backing_.get()+size_t(key)*bytes,src,bytes);
+                pages_[key].generation = ++generation_;
+            }
+        if (trace_.is_open()) trace_.flush();
+        position_=end_;
+        active_=sealed_=false;
+    }
+    bool cancel() noexcept {
+        if (active_) {
+            if (cudaStreamSynchronize(nullptr)!=cudaSuccess) healthy_=false;
+            if (transfer_ && cudaStreamSynchronize(transfer_)!=cudaSuccess) healthy_=false;
+            clear_replicas();
+            for (auto& v:last_) v.clear();
+            pending_=active_=sealed_=false;
+            cursor_=0;
+        }
+        return healthy_;
+    }
+    void reset() {
+        if (!cancel()) throw std::runtime_error("QSA RAM stream drain");
+        clear_replicas();
+        for (auto& v:last_) v.clear();
+        std::fill(pages_.begin(),pages_.end(),Page{});
+        position_=end_=0;
+        cursor_=0;
+    }
+private:
+    bool pending_ = false;
+};
+} // namespace blackwell::qwen4
+#endif

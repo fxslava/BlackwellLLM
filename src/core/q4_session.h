@@ -52,10 +52,11 @@ public:
     explicit DecoderSession(int capacity, Arithmetic arithmetic = Arithmetic::ordered,
                             KvMode mode = KvMode::legacy, size_t prompt_chunk = tile,
                             bool batched = false, QsaPath path = QsaPath::normal,
-                            bool group = true, size_t scheduler_chunk = 0)
+                            bool group = true, size_t scheduler_chunk = 0,
+                            size_t kv_slots = 128, bool kv_async = false)
         : arithmetic_(arithmetic), prompt_chunk_(prompt_chunk), batched_(batched),
           scheduler_chunk_(scheduler_chunk ? scheduler_chunk : prompt_chunk),
-          state_(validate(capacity,arithmetic,mode,prompt_chunk,batched,path),mode,path),
+          state_(validate(capacity,arithmetic,mode,prompt_chunk,batched,path),mode,path,kv_slots,kv_async),
           group_(group) {
         CUDA_CHECK_THROW(cudaGetDevice(&device_));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
@@ -69,7 +70,7 @@ public:
 
     static int validate(int capacity, Arithmetic arithmetic, KvMode mode, size_t chunk, bool batched,
                         QsaPath path = QsaPath::normal) {
-        if (batched && wide_prefill_path(path) && mode==KvMode::gpu && arithmetic==Arithmetic::bf16 &&
+        if (batched && wide_prefill_path(path) && (mode==KvMode::gpu || mode==KvMode::ram) && arithmetic==Arithmetic::bf16 &&
             chunk>8 && chunk<=1024) return capacity;
         if (batched && (mode == KvMode::legacy || chunk < 2 || chunk > moe::ExpertCache::kBatch))
             throw std::invalid_argument("Batched Q4 requires paged BF16 arithmetic and chunk 2..8");
@@ -92,6 +93,10 @@ public:
         if (running_ || !healthy_) throw std::logic_error("Unavailable Q4 session");
         state_.reset();
         sequence_ = next_sequence();
+    }
+    void resize_kv(size_t slots) {
+        if (running_ || !healthy_ || !state_.cache()) throw std::logic_error("Unavailable Q4 session");
+        state_.cache()->resize(slots);
     }
     size_t position() const { return state_.position(); }
     int capacity() const { return state_.capacity(); }
