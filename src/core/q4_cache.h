@@ -210,11 +210,13 @@ public:
             PagedAttention op{position+i,stride,int(geometry_.capacity),page_rows,
                 {table_.get(),pages},{q+i*4096,t*4096},{ids+i*2051,t*2051},
                 {gate+i*4096,t*4096},{out+i*4096,t*4096},phase_,{invalid_.get(),1}};
-            const auto launch = [&](PagedAttention selected,float*) {
-                dispatch(selected,scratch,path);
-            };
-            if (spill_) spill_->attend(int(layer),op,table_.get(),launch);
-            else launch(op,nullptr);
+            if (spill_) {
+                spill_->attend(int(layer),op,table_.get(),[&](PagedAttention selected,float* normal) {
+                    // Batch the ordered overflow fallback with the existing
+                    // full-slice scratch, including for explicit tensor plans.
+                    dispatch(selected,scratch,normal ? path : QsaPath::pointer);
+                });
+            } else dispatch(op,scratch,path);
         }
     }
 

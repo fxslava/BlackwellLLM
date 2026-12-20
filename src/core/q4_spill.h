@@ -85,6 +85,8 @@ class SpillStore {
     cudaStream_t transfer_ = nullptr;
     Event read_, ready_, consumed_, uploaded_;
     size_t cursor_ = 0;
+    size_t run_start_ = 0;
+    int run_slot_ = -1;
 
     static uint64_t ns(Clock::time_point start) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
@@ -128,6 +130,13 @@ class SpillStore {
         oldest_ = newest_ = -1;
         used_ = 0;
     }
+    void flush_run() {
+        if (run_slot_<0) return;
+        const auto* src = static_cast<unsigned char*>(upload_.base())+run_start_;
+        CUDA_CHECK_THROW(cudaMemcpyAsync(replica(owners_[run_slot_].key),src,
+            cursor_-run_start_,cudaMemcpyHostToDevice,transfer_));
+        run_slot_ = -1;
+    }
     void restore(int key, bool predicted) {
         auto& p = pages_[key];
         if (!p.generation || p.slot != -1) throw std::logic_error("Invalid QSA restore");
@@ -143,14 +152,23 @@ class SpillStore {
         // One DMA lane. Only the producer can advance the upload cursor.
         // Never overwrite pinned bytes still owned by an earlier transfer.
         if (cursor_ == l_.upload) {
+            flush_run();
             uploaded_.record(transfer_);
             uploaded_.sync();
             cursor_ = 0;
         }
+        // A run may never cross a slab boundary, even when two separate
+        // allocations happen to have adjacent virtual addresses. The LRU
+        // protects every admitted slot until this entire slice is submitted.
+        if (run_slot_>=0 && (p.slot!=run_slot_+int((cursor_-run_start_)/bytes) ||
+            (p.slot>=l_.chunk && (p.slot-l_.chunk)%block==0))) flush_run();
+        if (run_slot_<0) {
+            run_start_ = cursor_;
+            run_slot_ = p.slot;
+        }
         auto* src = static_cast<unsigned char*>(upload_.base())+cursor_;
         cursor_ += bytes;
         std::memcpy(src,backing_.get()+size_t(key)*bytes,bytes);
-        CUDA_CHECK_THROW(cudaMemcpyAsync(replica(key),src,bytes,cudaMemcpyHostToDevice,transfer_));
         t_.payload_h2d += bytes;
         t_.h2d += bytes;
         if (predicted) ++t_.prefetches;
@@ -371,7 +389,10 @@ public:
             }
             restore(key,true);
         }
-        if (started) ready_.record(transfer_);
+        if (started) {
+            flush_run();
+            ready_.record(transfer_);
+        }
         pending_ = started ? layer : -1;
     }
 
@@ -411,19 +432,47 @@ public:
             restore(key,false);
             views[p].data = replica(key);
         }
+        flush_run();
+        const auto missing = t_.faults-faults;
+        // Reuse the existing rank buffer as a transient page union. It
+        // has exactly one reader epoch, fenced by the next ID readback.
+        // Keep decode on the row gather to avoid full-page amplification.
+        const bool shared = tiled && op.tokens>=8 && missing<=support/bytes;
+        if (shared) {
+            size_t used = 0;
+            auto* dst = static_cast<unsigned char*>(packed_.base());
+            for (int p:demand_) {
+                if (views[p].data) continue;
+                const int key = layer*l_.pages+p;
+                if (!pages_[key].generation) throw std::logic_error("Missing sealed page");
+                std::memcpy(dst+used,backing_.get()+size_t(key)*bytes,bytes);
+                views[p].data = fallback_.get()+used;
+                used += bytes;
+            }
+            CUDA_CHECK_THROW(cudaMemcpyAsync(fallback_.get(),dst,used,cudaMemcpyHostToDevice,nullptr));
+            t_.payload_h2d += used;
+            t_.h2d += used;
+        }
         const size_t size = op.pages.count*sizeof(kv::PageView);
         CUDA_CHECK_THROW(cudaMemcpyAsync(table,views,size,cudaMemcpyHostToDevice,nullptr));
         t_.h2d += size;
         t_.peak_device = (std::max)(t_.peak_device,l_.dirty+size_t(used_)*bytes);
         op.sparse = true;
-        if (tiled) {
+        if (tiled && !shared) {
             overflow(layer,op);
             return;
         }
-        if (t_.faults!=faults) {
-            uploaded_.record(transfer_);
-            uploaded_.sync();
+        if (missing) {
+            uploaded_.record(shared ? nullptr : transfer_);
+            if (async_) uploaded_.wait(nullptr);
+            else uploaded_.sync();
             t_.fault_ns += ns(start);
+        }
+        if (shared) {
+            t_.tiled_queries += op.tokens;
+            // A null scratch tag requests ordered overflow arithmetic.
+            launch(op,nullptr);
+            return;
         }
         launch(op,scratch_.get());
     }
@@ -433,11 +482,13 @@ public:
         // Preserve the tail in the ring. Even the largest unaligned tile
         // touches at most 65 distinct pages. Cancel never changes visible rows.
         for (int i=0;i<layers;++i)
-            for (int p=position_/16;p<end_/16;++p) {
+            for (int p=position_/16;p<end_/16;) {
+                const int span = (std::min)(end_/16-p,l_.stride-p%l_.stride);
                 auto* dst = static_cast<unsigned char*>(dirty_.base())+
                     (i*l_.stride+p%l_.stride)*bytes;
-                CUDA_CHECK_THROW(cudaMemcpyAsync(dst,active(i,p),bytes,cudaMemcpyDeviceToHost,nullptr));
-                t_.d2h += bytes;
+                CUDA_CHECK_THROW(cudaMemcpyAsync(dst,active(i,p),span*bytes,cudaMemcpyDeviceToHost,nullptr));
+                t_.d2h += span*bytes;
+                p += span;
             }
         consumed_.record(nullptr);
         sealed_ = true;
@@ -467,6 +518,7 @@ public:
             clear_replicas();
             for (auto& v:last_) v.clear();
             pending_=-1;
+            run_slot_=-1;
             active_=sealed_=false;
             cursor_=0;
         }
