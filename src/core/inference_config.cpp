@@ -320,7 +320,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
 
     plan.host_workspace = NgramReader::workspace_bytes + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
                         + Generation::history_bytes(context) + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
-    plan.device_workspace = DecoderSession::workspace_for(width);
+    plan.device_workspace = DecoderSession::workspace_for(width) + sizeof(float)*DecoderSession::extra_scores(width,context);
     // Preserve driver and metadata slack separately from known payloads.
     plan.host_allowance = 2048*MiB + 96*MiB;
     plan.device_allowance = 1024*MiB;

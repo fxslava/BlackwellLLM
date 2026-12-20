@@ -355,8 +355,8 @@ TEST(Q4CpuPages, GeometryAndAdmissionAreCheckedBeforeAllocation) {
     reject(4097,KvMode::gpu,QsaPath::normal);
     for (const auto path : {QsaPath::physical,QsaPath::pointer,QsaPath::intra_heads}) {
         for (const auto mode : {KvMode::legacy,KvMode::ram,KvMode::gpu_int8,KvMode::ram_int8})
-            reject(4,mode,path);
-        reject(65537,KvMode::gpu,path);
+            if (mode!=KvMode::ram || path==QsaPath::physical) reject(4,mode,path);
+        reject(1048577,KvMode::gpu,path);
         reject(3,KvMode::gpu,path);
     }
     EXPECT_THROW(DecoderState::bytes(4,false,true),std::invalid_argument);

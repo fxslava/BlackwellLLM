@@ -1,4 +1,5 @@
 #include "q4_indexer.cuh"
+#include <algorithm>
 #include "q4_activation.h"
 #include "rmsnorm.cuh"
 #include <cub/block/block_radix_sort.cuh>

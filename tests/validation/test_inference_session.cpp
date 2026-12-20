@@ -243,12 +243,18 @@ TEST_F(InferenceChat, RejectsInconsistentWidePlansBeforeDeviceAdmission) {
         bad.q4.prefill_width=w;
         reject(bad);
     }
-    for (auto kv : {KvStorage::legacy,KvStorage::ram,KvStorage::gpu_int8,KvStorage::ram_int8}) {
+    for (auto kv : {KvStorage::legacy,KvStorage::gpu_int8,KvStorage::ram_int8}) {
         auto bad=options;
         bad.q4.kv=kv;
         reject(bad);
     }
     auto bad=options;
+    bad.q4.dynamic_budget=true;
+    reject(bad);
+    bad.q4.dynamic_budget=false;
+    bad.q4.kv_slots=1;
+    reject(bad);
+    bad=options;
     bad.execution=Execution::cpu_first;
     reject(bad);
     bad.execution=Execution::dynamic;

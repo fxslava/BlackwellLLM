@@ -1,4 +1,4 @@
-"""Run without an external GPU mutex. Each --lazy child holds the shared lease."""
+"""Run under the shared GPU mutex. Both children preload before prompting."""
 import argparse
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import subprocess
 
 
 def exercise(exe, model, count, turns):
-    cmd = [str(exe), "--model", model, "--lazy", "--execution", "gpu", "--ctx", "4096",
+    cmd = [str(exe), "--model", model, "--execution", "gpu", "--ctx", "4096",
            "--prefill-mode", "wide", "--prefill-width", "128", "--temperature", "0.8",
            "--seed", "109", "--trace-tokens", "--max-new-tokens", str(count)]
     result = subprocess.run(cmd, input="\n".join([*turns, "exit", ""]).encode(),

@@ -14,7 +14,7 @@ namespace blackwell::qwen4 {
 // The compressed copy, if requested, is always a separate device allocation.
 enum class KvMode { legacy, gpu, ram, gpu_int8, ram_int8 };
 
-inline constexpr int wide_capacity = 65536;
+inline constexpr int wide_capacity = 1048576;
 
 inline bool valid_wide_path(QsaPath path) {
 #ifdef BLACKWELL_QSA_RESEARCH

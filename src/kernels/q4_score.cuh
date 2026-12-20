@@ -60,6 +60,9 @@ __global__ void score_tile(Indexer op) {
 // queries, checks launch errors, and keeps the inputs live until completion.
 inline void tiled_score(blackwell::qwen4::Indexer op, cudaStream_t stream) {
     using namespace blackwell::qwen4::score_detail;
-    const dim3 grid((op.capacity / 4 + groups - 1) / groups, (op.tokens + rows - 1) / rows);
+    // Long ranking reads only complete 512-group batches up to this tile.
+    const int extent = op.capacity<=4096 ? op.capacity/4 :
+        (std::min)(op.capacity/4,512*(1+(op.start+op.tokens)/2048));
+    const dim3 grid((extent + groups - 1) / groups, (op.tokens + rows - 1) / rows);
     score_tile<<<grid, rows * 32, 0, stream>>>(op);
 }

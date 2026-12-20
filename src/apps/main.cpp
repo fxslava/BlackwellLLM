@@ -32,7 +32,6 @@ namespace {
 
 struct Options {
     blackwell::ChatOptions chat;
-    bool lazy = false;
     bool serve = false;
     bool inspect = false;
     bool trace_tokens = false;
@@ -58,7 +57,6 @@ void print_usage(const char* exe) {
         "  --autotune auto|manual  --preference balanced|performance|quality\n"
         "  --trace-tokens         show visible token IDs after each response\n"
         "\nLocal Qwen4 chat (requires a draft-enabled build)\n"
-        "  --lazy    wait for first input before reserving GPU and loading weights\n"
         "  --reasoning-effort off|low|high|xhigh\n"
         "  --attention reference|tensor   tensor is experimental, changes arithmetic\n"
         "  --kv-slots N --kv-transfer sync|async --residency fixed|dynamic --reserve-mib N\n"
@@ -157,10 +155,6 @@ bool parse_args(int argc, char** argv, Options& opt) {
         } else {
             chat_only = name;
             if (name == "--max-new-tokens") chat.max_new_tokens = count();
-            else if (name == "--lazy") {
-                if (eq != arg.npos) bad_usage("--lazy takes no value");
-                opt.lazy = true;
-            }
             else if (name == "--reasoning-effort") q.reasoning_effort = value();
             else if (name == "--kv-slots") q.kv_slots = count();
             else if (name == "--reserve-mib") q.reserve_mib = count();
@@ -690,34 +684,7 @@ int run_chat(const Options& opt) {
         return 0;
     }
     std::cout << "[System] Model: " << opt.chat.model_dir << '\n' << std::flush;
-    // A waiting console owns no model or CUDA context. On first input
-    // retain exclusive admission until all inference resources are gone.
-    struct ChatLease {
-        HANDLE handle = nullptr;
-        bool held = false;
-        ~ChatLease() {
-            if (held) ReleaseMutex(handle);
-            if (handle) CloseHandle(handle);
-        }
-    } lease;
-    std::string first;
-    if (opt.lazy) {
-        std::cout << "Enter a message to load the model, or exit to quit.\n";
-        do {
-            std::cout << "User > " << std::flush;
-            if (!read_user_line(first) || first == "exit" || first == "quit") return 0;
-        } while (first.empty());
-        lease.handle = CreateMutexW(nullptr, FALSE, L"Local\\BWQ4PrecisionGPU");
-        if (!lease.handle) throw std::runtime_error("Cannot open the shared GPU mutex");
-        auto status = WaitForSingleObject(lease.handle, 0);
-        if (status == WAIT_TIMEOUT) {
-            std::cout << "[System] Waiting for the current GPU job to finish...\n" << std::flush;
-            status = WaitForSingleObject(lease.handle, INFINITE);
-        }
-        lease.held = status == WAIT_OBJECT_0 || status == WAIT_ABANDONED;
-        if (!lease.held) throw std::runtime_error("Cannot acquire the shared GPU mutex");
-        std::cout << "[System] Loading model...\n" << std::flush;
-    }
+    std::cout << "[System] Loading model...\n" << std::flush;
     blackwell::InferenceSession session(opt.chat);
     std::cout << blackwell::describe(session.effective()) << '\n'
               << "Interactive chat. Ctrl+C cancels a turn, /reset clears history, exit quits.\n";
@@ -735,11 +702,8 @@ int run_chat(const Options& opt) {
         std::cout << "\n[context] used=" << session.position() << " capacity=" << capacity
                   << " remaining=" << capacity-session.position() << '\n';
         std::string line;
-        if (!first.empty()) line.swap(first);
-        else {
-            std::cout << "User > " << std::flush;
-            if (!read_user_line(line) || line == "exit" || line == "quit") break;
-        }
+        std::cout << "User > " << std::flush;
+        if (!read_user_line(line) || line == "exit" || line == "quit") break;
         if (line.empty()) continue;
         if (line == "/reset") {
             session.reset();

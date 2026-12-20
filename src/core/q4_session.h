@@ -36,13 +36,16 @@ public:
     static constexpr size_t scratch_for(size_t width) {
         return scratch_words + (width > 8 ? 40960*width : 0);
     }
+    static constexpr size_t extra_scores(size_t width, size_t capacity) {
+        return capacity>65536 ? (std::min)(width,tile)*(capacity/4-16384) : 0;
+    }
     static constexpr size_t workspace_for(size_t width) {
         return staging_for(width) + scratch_for(width)*sizeof(float);
     }
 private:
     PinnedHostPool staging_{extent()*row};
     DeviceBuffer<uint8_t> rows_{extent()*row};
-    DeviceBuffer<float> scratch_{scratch_for(batched_ ? prompt_chunk_ : 1)};
+    DeviceBuffer<float> scratch_{scratch_for(batched_ ? prompt_chunk_ : 1) + extra_scores(prompt_chunk_,state_.capacity())};
     cudaStream_t transfer_ = nullptr;
     cudaEvent_t ready_ = nullptr;
     int device_ = 0;

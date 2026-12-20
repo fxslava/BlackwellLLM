@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <chrono>
 #include <windows.h>
+#include <psapi.h>
 
 namespace blackwell::inference_detail {
 namespace {
@@ -110,6 +111,12 @@ public:
             throw std::runtime_error("Qwen4 allocation differs from planned staging or expert residency");
         size_t free = 0, total = 0;
         CUDA_CHECK_THROW(cudaMemGetInfo(&free,&total));
+        if (p.diagnostics) {
+            PROCESS_MEMORY_COUNTERS_EX pm{};
+            if (K32GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm),sizeof(pm)))
+                std::printf("[memory] gpu_total=%zu gpu_free=%zu process_rss=%zu process_commit=%zu\n",
+                            total,free,pm.WorkingSetSize,pm.PrivateUsage);
+        }
         if (free < p.reserve_mib*MiB)
             throw std::runtime_error("Qwen4 VRAM reserve exhausted. Reduce expert slots or close other GPU workloads");
     }
