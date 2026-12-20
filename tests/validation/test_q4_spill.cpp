@@ -104,8 +104,92 @@ TEST_F(Q4Spill, DirtyAppendRepeatedCleanEvictionAndRollback) {
     }
 }
 
+// Discard a sealed write, retry with distinct bits and exercise both cancel
+// and destruction with a prediction submitted and no explicit caller drain.
+TEST_F(Q4Spill, FailedSealRetryPredictionAndDestruction) {
+    constexpr int cap=35, stride=2048;
+    CudaVector<int> ids(2051);
+    CudaVector<kv::PageView> table(3);
+    std::vector<int> selection(2051,16);
+    selection[0]=31;
+    selection[1]=34; // future on both committed reads
+    selection[2]=-1;
+    ids.upload(selection);
+    for (int epoch:{1,2}) {
+        SpillStore store(cap,1,true);
+        auto stage=[&](int pos,int count,int tag) {
+            store.begin(pos,count);
+            for (int layer=0;layer<10;++layer) {
+                for (int i=pos;i<pos+count;++i) {
+                    CUDA_CHECK_THROW(cudaMemsetAsync(store.append(layer,i),
+                        tag+layer+i,stride,nullptr));
+                }
+            }
+            store.seal();
+        };
+        const int ok=0, failed=1, base=epoch*50;
+        stage(0,29,base);
+        CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+        store.commit(&ok);
+        stage(29,3,200);
+        CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+        EXPECT_THROW(store.commit(&failed),std::runtime_error);
+        ASSERT_TRUE(store.cancel());
+        stage(29,3,190);
+        ASSERT_TRUE(store.cancel());
+        EXPECT_THROW(store.resize(2),std::invalid_argument);
+        EXPECT_EQ(store.slots(),1u);
+        store.resize(129);
+        store.resize(1);
+        stage(29,3,base);
+        CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+        store.commit(&ok);
+        for (int pos:{32,33}) {
+            store.begin(pos,1);
+            for (int layer=0;layer<10;++layer) {
+                const auto before=store.stats();
+                store.prefetch(layer);
+                if (pos==33) {
+                    EXPECT_EQ(store.stats().prefetches-before.prefetches,1u);
+                    EXPECT_THROW(store.prefetch(layer),std::logic_error);
+                }
+                CUDA_CHECK_THROW(cudaMemsetAsync(store.append(layer,pos),0,stride,nullptr));
+                PagedAttention op{pos,1,cap,16,{table,3},{},{ids,2051},{},{},kv::Phase::decode,{}};
+                store.attend(layer,op,table.d_ptr,[&](PagedAttention,float*) {
+                    std::vector<kv::PageView> views;
+                    table.download(views);
+                    ASSERT_NE(views[1].data,nullptr);
+                    std::vector<uint8_t> bytes(16*stride);
+                    CUDA_CHECK_THROW(cudaMemcpy(bytes.data(),views[1].data,bytes.size(),
+                                                cudaMemcpyDeviceToHost));
+                    for (int row=0;row<16;++row) {
+                        const auto first=bytes.begin()+row*stride;
+                        ASSERT_TRUE(std::all_of(first,first+stride,[&](uint8_t b) {
+                            return b==base+layer+16+row;
+                        })) << "layer " << layer << " row " << row;
+                    }
+                });
+                const auto after=store.stats();
+                EXPECT_EQ(after.requests-before.requests,1u);
+                EXPECT_EQ(after.payload_h2d-before.payload_h2d,32768u);
+                EXPECT_EQ(after.useful-before.useful,pos==33 ? 1u : 0u);
+            }
+            store.seal();
+            CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+            store.commit(&ok);
+        }
+        EXPECT_THROW(store.begin(34,2),std::logic_error);
+        store.begin(34,1);
+        const auto predictions=store.stats().prefetches;
+        store.prefetch(0);
+        ASSERT_EQ(store.stats().prefetches,predictions+1);
+        if (epoch==1) ASSERT_TRUE(store.cancel());
+    }
+    CUDA_CHECK_THROW(cudaDeviceSynchronize());
+}
+
 TEST_F(Q4Spill, ExactResidentVsOverflowAndNormalRestore) {
-    constexpr int cap=128;
+    constexpr int cap=169;
     CudaVector<float> k(64*512),v(64*512),q(64*4096),gate(64*4096);
     CudaVector<float> out(64*4096),scratch(64*8720/4);
     CudaVector<int> ids(64*2051);
@@ -115,7 +199,7 @@ TEST_F(Q4Spill, ExactResidentVsOverflowAndNormalRestore) {
         QsaCache resident(cap,KvMode::gpu,QsaPath::pointer);
         QsaCache spill(cap,KvMode::ram,QsaPath::pointer,slots,async);
         int start=0;
-        for (int rows:{15,1,16,5,64,1}) {
+        for (int rows:{15,1,16,5,64,1,64,3}) {
             const auto phase=rows==1 ? kv::Phase::decode : kv::Phase::prefill;
             resident.begin(start,rows,phase);
             spill.begin(start,rows,phase);
@@ -123,7 +207,19 @@ TEST_F(Q4Spill, ExactResidentVsOverflowAndNormalRestore) {
                 std::vector<int> selection(64*2051,-1);
                 for (int i=0;i<rows;++i) {
                     int pos=start+i;
-                    for (int j=0;j<=pos;++j) selection[i*2051+j]=pos-j;
+                    if (start<102) {
+                        for (int j=0;j<=pos;++j) selection[i*2051+j]=pos-j;
+                    } else {
+                        // Mixed hits and holes, one-query and many-query unions,
+                        // and the preceding decode row inside an open page.
+                        for (int j=0;j<=i%6;++j) {
+                            const int page=(j+i/4)%6;
+                            for (int k=0;k<4;++k)
+                                selection[i*2051+4*j+k]=page*16+(i%4)*4+k;
+                        }
+                        selection[i*2051+100]=101;
+                        selection[i*2051+101]=selection[i*2051];
+                    }
                     selection[i*2051+2010]=pos+1;
                     selection[i*2051+2050]=pos;
                 }
