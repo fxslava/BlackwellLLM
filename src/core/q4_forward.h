@@ -17,6 +17,7 @@
 #include <functional>
 #include <type_traits>
 #include <string>
+#include <string_view>
 
 namespace blackwell::qwen4 {
 
@@ -64,7 +65,17 @@ struct Step {
     bool native;
     std::stop_token stop;
     int layer = 0;
-    std::string prefix = "model.language_model.";
+    struct Name { std::string_view section, field; };
+    static constexpr std::string_view root = "model.language_model.";
+    std::string& key;
+    size_t prefix_size = 0;
+
+    // WeightLookup consumes its key immediately. Never retain a view into
+    // this buffer across calls, including multiple lookups in one initializer.
+    void prefix(std::string_view base) {
+        key.assign(base);
+        prefix_size = key.size();
+    }
 
     template<class T>
     void emit(const char* name, const T* ptr, size_t count) const {
@@ -72,27 +83,30 @@ struct Step {
     }
 
     using Weight = MixView<const __nv_bfloat16>;
-    Weight weight(const std::string& key, size_t count) const {
+    Weight weight(Name name, size_t count, bool projection = false) const {
+        key.resize(prefix_size);
+        key.append(name.section).append(name.field);
+        if (projection) key.append(".weight");
         const auto w = lookup(key);
         if (!valid(w, count)) throw std::invalid_argument("Invalid Q4 weight " + key);
         return w;
     }
 
-    void project(const std::string& key, const float* x, float* y, int n, int k = H, int rows = 1) const {
-        const auto w = weight(key + ".weight", size_t(n)*k);
+    void project(Name name, const float* x, float* y, int n, int k = H, int rows = 1) const {
+        const auto w = weight(name, size_t(n)*k,true);
         if (numpy) portable::project(w.data,x,y,n,k);
         else launch_bf16_gemv_batched(w.data, x, y, n, k, rows, nullptr, native);
         check(cudaGetLastError());
     }
 
-    void read(const std::string& name, const float* x, float* mixed, float* injection, Scratch tmp, int rows = 1) const {
+    void read(std::string_view name, const float* x, float* mixed, float* injection, Scratch tmp, int rows = 1) const {
         const size_t t = rows;
         QSA_RANGE("QSA.hc_read");
-        const auto base = prefix + name + ".";
+        const auto base = name;
         HcRead op{rows, H, R, {x,t*D},
-            weight(base+"hc_norm.weight", D), weight(base+"input_mix_weight_down.weight", R*D),
-            weight(base+"input_mix_weight_up.weight", D*R),
-            injection ? weight(base+"block_inject_weight.weight", 4*D) : Weight{},
+            weight({base,"hc_norm.weight"}, D), weight({base,"input_mix_weight_down.weight"}, R*D),
+            weight({base,"input_mix_weight_up.weight"}, D*R),
+            injection ? weight({base,"block_inject_weight.weight"}, 4*D) : Weight{},
             {tmp.take(t*D), t*D}, {tmp.take(t*R), t*R}, {tmp.take(t*D), t*D}, {mixed,t*H},
             {injection, injection ? t*4 : 0u}};
         if (numpy) {
@@ -111,12 +125,12 @@ struct Step {
     }
 
     void ple(const uint8_t* rows, float scale, const float* x, float* y, Scratch tmp) const {
-        const auto base = prefix + "ple.";
+        constexpr std::string_view base = "ple.";
         auto* status = tmp.take<int>(1);
         Ple op{1, scale, {rows,H}, {x,D}, {state.ple(),9*D},
-            weight(base+"key_proj.weight", D*H), weight(base+"value_proj.weight", H*H),
-            weight(base+"norm_key.weight", D), weight(base+"norm_query.weight", D),
-            weight(base+"norm_conv.weight", D), weight(base+"conv1d.weight", D*4),
+            weight({base,"key_proj.weight"}, D*H), weight({base,"value_proj.weight"}, H*H),
+            weight({base,"norm_key.weight"}, D), weight({base,"norm_query.weight"}, D),
+            weight({base,"norm_conv.weight"}, D), weight({base,"conv1d.weight"}, D*4),
             {tmp.take(H),H}, {tmp.take(D),D}, {tmp.take(H),H}, {tmp.take(D),D},
             {tmp.take(D),D}, {tmp.take(D),D}, {y,D}, {state.next_ple(),9*D}, {status,1}};
         if (numpy) {
@@ -130,10 +144,10 @@ struct Step {
 
     void linear(const float* x, float* result, Scratch tmp, int rows = 1) const {
         QSA_RANGE("QSA.gdn");
-        const auto base = prefix + "linear_attn.";
+        constexpr std::string_view base = "linear_attn.";
         const auto promote = [&](const char* name, int count) {
             float* dst = tmp.take(count);
-            ssm::launch_bf16_to_f32(weight(base+name, count).data, dst, count);
+            ssm::launch_bf16_to_f32(weight({base,name}, count).data, dst, count);
             return dst;
         };
         auto* conv = promote("conv1d.weight", D*4);
@@ -145,16 +159,16 @@ struct Step {
         auto* z = tmp.take(rows*4096);
         auto* a = tmp.take(rows*32);
         auto* b = tmp.take(rows*32);
-        project(base+"in_proj_qkv", x, raw, D,H,rows);
-        project(base+"in_proj_z", x, z, 4096,H,rows);
-        project(base+"in_proj_a", x, a, 32,H,rows);
-        project(base+"in_proj_b", x, b, 32,H,rows);
+        project({base,"in_proj_qkv"}, x, raw, D,H,rows);
+        project({base,"in_proj_z"}, x, z, 4096,H,rows);
+        project({base,"in_proj_a"}, x, a, 32,H,rows);
+        project({base,"in_proj_b"}, x, b, 32,H,rows);
         if (numpy) {
             auto* values = tmp.take(4096);
             portable::linear(raw,a,b,z,conv,dt,log_a,gamma,state.conv(layer),
                              state.recurrent(layer),qkv,values);
             check(cudaGetLastError());
-            project(base+"out_proj",values,result,H,4096);
+            project({base,"out_proj"},values,result,H,4096);
             return;
         }
         if (native) ssm::launch_q4_gdn_inputs(raw, state.conv(layer), conv, qkv, b, nullptr, rows);
@@ -170,13 +184,13 @@ struct Step {
         if (native) ssm::launch_q4_gdn_norm(out, z, gamma, gated, nullptr,rows);
         else ssm::launch_sigmoid_rmsnorm_per_head(out, z, gamma, gated, 32, 128, 1.e-6f);
         check(cudaGetLastError());
-        project(base+"out_proj", gated, result, H, 4096,rows);
+        project({base,"out_proj"}, gated, result, H, 4096,rows);
     }
 
 #include "q4_attention.inl"
     void full(const float* x, float* result, Scratch tmp) const {
         QSA_RANGE("QSA.normal");
-        const auto base = prefix + "self_attn.";
+        constexpr std::string_view base = "self_attn.";
         auto* qg = tmp.take(D);
         auto* q = tmp.take(4096);
         auto* gate = tmp.take(4096);
@@ -186,23 +200,23 @@ struct Step {
         if (cache && !native) throw std::logic_error("Paged QSA requires BF16");
         auto* k = cache ? tmp.take(512) : state.k(layer) + position*512;
         auto* v = cache ? tmp.take(512) : state.v(layer) + position*512;
-        project(base+"q_proj", x, qg, D);
-        project(base+"k_proj", x, k, 512);
-        project(base+"v_proj", x, v, 512);
+        project({base,"q_proj"}, x, qg, D);
+        project({base,"k_proj"}, x, k, 512);
+        project({base,"v_proj"}, x, v, 512);
         launch_qg_split(qg, q, gate, 16, 256);
         check(cudaGetLastError());
         const auto prepare = [&](const char* norm, float* data, int heads) {
             if (numpy) {
-                portable::prepare(data,weight(base+norm,256).data,heads,position);
+                portable::prepare(data,weight({base,norm},256).data,heads,position);
                 check(cudaGetLastError());
                 return;
             }
             const size_t count = size_t(heads)*256;
             if (native) {
-                check(launch_native_qk({data,count}, weight(base+norm,256), heads, position, nullptr));
+                check(launch_native_qk({data,count}, weight({base,norm},256), heads, position, nullptr));
                 return;
             }
-            check(launch_norm({data,count}, {data,count}, weight(base+norm,256),
+            check(launch_norm({data,count}, {data,count}, weight({base,norm},256),
                 heads, 256, 1.e-6f, true));
             check(launch_partial_rope({data,count}, position, 1, heads, 256, 64, 1.e7f));
         };
@@ -212,9 +226,9 @@ struct Step {
         const size_t groups = c/4;
         auto* iqk = tmp.take(640);
         auto* ids = tmp.take<int>(2051);
-        project(base+"indexer.index_qk_proj", x, iqk, 640);
+        project({base,"indexer.index_qk_proj"}, x, iqk, 640);
         check(launch_indexer({position, 1, c, {iqk,640},
-            weight(base+"indexer.q_layernorm.weight",128), weight(base+"indexer.k_layernorm.weight",128),
+            weight({base,"indexer.q_layernorm.weight"},128), weight({base,"indexer.k_layernorm.weight"},128),
             {tmp.take(512),512}, {state.keys(layer),groups*128}, {state.tail(layer),384},
             {tmp.take(groups),groups}, {ids,2051}}, nullptr, native));
         emit("index_ids", ids, 2051);
@@ -232,7 +246,7 @@ struct Step {
             }
         }
         check(cudaGetLastError());
-        project(base+"o_proj", out, result, H, 4096);
+        project({base,"o_proj"}, out, result, H, 4096);
     }
 
     void expert(const uint8_t* record, const float* x, float* down, Scratch tmp,
@@ -362,13 +376,13 @@ struct Step {
 
 #include "q4_wide_moe.inl"
     void ffn(const float* x, float* result, ExclusiveExperts& experts, Scratch tmp, int rows = 1, bool group = true) const {
-        const auto base = prefix + "mlp.";
+        constexpr std::string_view base = "mlp.";
         auto* logits = tmp.take(rows*256);
         auto* ids = tmp.take<int>(rows*8);
         auto* scores = tmp.take(rows*8);
         {
             QSA_RANGE("QSA.router");
-            project(base+"gate", x, logits, 256, H, rows);
+            project({base,"gate"}, x, logits, 256, H, rows);
             check(moe::launch_router_topk(logits, ids, scores, rows, 256, 8));
         }
         if (numpy) {
@@ -391,14 +405,14 @@ struct Step {
         auto* scalar = tmp.take(rows);
         const auto project_shared = [&] {
             QSA_RANGE("QSA.shared_expert");
-            project(base+"shared_expert.gate_proj", x, gate, I, H, rows);
-            project(base+"shared_expert.up_proj", x, up, I, H, rows);
+            project({base,"shared_expert.gate_proj"}, x, gate, I, H, rows);
+            project({base,"shared_expert.up_proj"}, x, up, I, H, rows);
             if (numpy || native) {
                 portable::swiglu(gate,up,mid,false,nullptr,native,rows);
             } else moe::expert_swiglu(gate, up, I, 1, I, mid);
             check(cudaGetLastError());
-            project(base+"shared_expert.down_proj", mid, shared, H, I, rows);
-            project(base+"shared_expert_gate", x, scalar, 1, H, rows);
+            project({base,"shared_expert.down_proj"}, mid, shared, H, I, rows);
+            project({base,"shared_expert_gate"}, x, scalar, 1, H, rows);
         };
         auto* routed = tmp.take(rows*H);
         if (rows > 1) {
@@ -482,7 +496,7 @@ struct Step {
 // State and expert owners are transactional. The caller fences before
 // publishing, so no additional stream synchronization is needed here.
 inline const float* forward_tile(std::span<const uint32_t> tokens, int p, DecoderState& state,
-        ExclusiveExperts& experts, const WeightLookup& lookup, const uint8_t* d_ple_rows, float ple_scale,
+        ExclusiveExperts& experts, const WeightLookup& lookup, std::string& weight_key, const uint8_t* d_ple_rows, float ple_scale,
         std::span<float> d_scratch, const Trace& trace, const std::function<void()>& wait_ple,
         Arithmetic arithmetic, std::stop_token stop, bool group = true, bool native_small = false) {
     using decoder_detail::Step;
@@ -500,7 +514,8 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         overlaps(MixView<float>{d_scratch.data(),d_scratch.size()}, MixView<const uint8_t>{d_ple_rows,t*H}))
         throw std::invalid_argument("Invalid Q4 forward inputs");
     decoder_detail::Scratch tmp{d_scratch};
-    Step step{lookup, trace, state, p, numpy, arithmetic == Arithmetic::bf16, stop};
+    Step step{lookup, trace, state, p, numpy, arithmetic == Arithmetic::bf16, stop, 0, weight_key};
+    step.prefix(Step::root);
     const int rows = static_cast<int>(t);
     auto* x = tmp.take(t*D);
     auto* y = tmp.take(t*D);
@@ -509,7 +524,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     auto* block = tmp.take(t*H);
     {
         QSA_RANGE("QSA.embedding");
-        const auto embedding = step.weight(step.prefix+"embed_tokens.weight", Step::V*H);
+        const auto embedding = step.weight({{},"embed_tokens.weight"}, Step::V*H);
         for (int i=0; i<rows; ++i) {
             if (tokens[i] >= Step::V) throw std::out_of_range("Q4 token");
             for (int s = 0; s < 4; ++s)
@@ -522,7 +537,9 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         QSA_RANGE("QSA.layer");
         ALLOC_MARK(blackwell::alloc_probe::scope.load()+1+step.layer);
         if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 layer");
-        step.prefix = "model.language_model.layers." + std::to_string(step.layer) + ".";
+        step.prefix(Step::root);
+        weight_key.append("layers.").append(std::to_string(step.layer)).push_back('.');
+        step.prefix_size = weight_key.size();
         if (rows>8) experts.prepare_layer(step.layer,stop);
         step.emit("input", x, t*D);
         if (step.layer == 1) {
@@ -534,7 +551,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
             }
             std::swap(x,y);
         }
-        step.read("attn_hyper_connection", x, mixed, injection, tmp, rows);
+        step.read("attn_hyper_connection.", x, mixed, injection, tmp, rows);
         step.emit("attn_input", mixed, t*H);
         // Keep causal updates ordered within each layer, including the
         // indexer's four-row boundaries and the recurrent convolution.
@@ -558,7 +575,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         step.emit("attn", block, t*H);
         step.join(x,block,injection,y,rows);
         step.emit("attn_join", y, t*D);
-        step.read("mlp_hyper_connection", y, mixed, injection, tmp,rows);
+        step.read("mlp_hyper_connection.", y, mixed, injection, tmp,rows);
         step.emit("mlp_input", mixed, t*H);
         {
             QSA_RANGE("QSA.moe");
@@ -567,14 +584,15 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         step.join(y,block,injection,x,rows);
         step.emit("output", x, t*D);
     }
-    step.prefix = "model.language_model.";
-    step.read("hyper_connection_mixer", x, mixed, nullptr, tmp,rows);
+    step.prefix(Step::root);
+    step.read("hyper_connection_mixer.", x, mixed, nullptr, tmp,rows);
+    step.prefix({});
     auto* logits = tmp.take(Step::V);
     for (int i=rows>8 && !trace ? rows-1 : 0; i<rows; ++i) {
         step.emit("hidden", mixed+i*H, H);
         {
             QSA_RANGE("QSA.logits");
-            step.project("lm_head", mixed+i*H, logits, Step::V);
+            step.project({{},"lm_head"}, mixed+i*H, logits, Step::V);
         }
         step.emit("logits", logits, Step::V);
     }
