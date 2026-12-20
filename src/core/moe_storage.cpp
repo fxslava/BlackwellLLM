@@ -1040,6 +1040,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             // Query once as an issue hint. Never poll, infer readiness or
             // skip an event. A real error uses the usual rollback path.
             if (terminal && group && m.config.query_demand) {
+                QSA_RANGE("QSA.demand_query");
                 const auto status = cudaStreamQuery(c.transfer);
                 if (status != cudaErrorNotReady) CUDA_CHECK_THROW(status);
             }
