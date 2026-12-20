@@ -35,7 +35,8 @@ void connected_full(const float* x, float* result, Scratch tmp, int rows) const 
         {tmp.take(t*groups),t*groups},{ids,t*2051}},compact_path(state.path())));
     for (int i=0; i<rows; ++i) emit("index_ids",ids+i*2051,2051);
     auto* out = tmp.take(t*4096);
-    cache->connected(layer/4,position,rows,k,v,q,ids,gate,out,tmp.free,rows==64 ? QsaPath::intra_heads : state.path());
+    cache->connected(layer/4,position,rows,k,v,q,ids,gate,out,tmp.free,
+        rows==64 && state.path()!=QsaPath::tensor ? QsaPath::intra_heads : state.path());
     {
         QSA_RANGE("QSA.out_projection");
         project(base+"o_proj",out,result,H,4096,rows);

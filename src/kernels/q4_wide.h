@@ -4,9 +4,15 @@
 
 void pointed(blackwell::qwen4::PagedAttention, float*, cudaStream_t);
 void intra(blackwell::qwen4::PagedAttention, float*, cudaStream_t);
+void tensor_prefill(blackwell::qwen4::PagedAttention, float*, cudaStream_t);
 namespace blackwell::qwen4 {
-enum class QsaPath { normal, physical, pointer, intra_heads };
-constexpr bool compact_path(QsaPath path) { return path==QsaPath::pointer || path==QsaPath::intra_heads; }
+enum class QsaPath { normal, physical, pointer, intra_heads, tensor };
+constexpr bool wide_prefill_path(QsaPath path) { return path==QsaPath::pointer || path==QsaPath::tensor; }
+constexpr bool compact_path(QsaPath path) { return wide_prefill_path(path) || path==QsaPath::intra_heads; }
+constexpr size_t attention_scratch(QsaPath path, size_t rows, size_t capacity) {
+    if (!compact_path(path)) return capacity*16*sizeof(float);
+    return 8720*rows + (path==QsaPath::tensor ? 66048*(rows<32 ? rows : 32) : 0);
+}
 cudaError_t connected_qk(float*, const __nv_bfloat16*, int heads, int position, int rows);
 cudaError_t connected_indexer(Indexer, bool tiled);
 }
