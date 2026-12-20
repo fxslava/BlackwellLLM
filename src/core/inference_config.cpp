@@ -111,7 +111,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
-           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.diagnostics || o.reasoning_effort!="off" ||
+           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.query_demand || o.diagnostics || o.reasoning_effort!="off" ||
            o.kv_slots || o.kv_async || o.dynamic_budget || o.attention_backend || o.tensor || o.reserve_mib!=1536;
 }
 
@@ -187,6 +187,8 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p, size_t prompt_capacity)
     plan.reclaim_banks=p.reclaim_banks;
     plan.precleared=p.precleared;
     plan.group_decode=p.group_decode;
+    plan.query_demand=p.query_demand;
+    require(!p.query_demand || p.group_decode,"Demand query requires grouped decode");
     require(!p.group_decode || (p.early_demand && plan.arithmetic==ArithmeticMode::bf16),
             "Grouped decode requires early demand and native BF16");
     require(!p.precleared || gpu, "Status reuse requires GPU expert execution");
@@ -485,7 +487,7 @@ std::string describe(const EffectiveConfig& c) {
           << " expert_transfer=" << (q.transfer==ExpertTransfer::late ? "late" :
                                      q.transfer==ExpertTransfer::eager ? "eager" : "demand")
           << " early_demand=" << q.early_demand << " reclaim_banks=" << q.reclaim_banks << " reuse_status=" << q.precleared
-          << " group_decode=" << q.group_decode
+          << " group_decode=" << q.group_decode << " query_demand=" << q.query_demand
           << " expert_storage=" << (q.pinned_experts ? "pinned" : "staged")
           << " fallback=" << (q.fallback.empty() ? "none" : q.fallback)
           << " host_workspace=" << q.host_workspace << " device_workspace=" << q.device_workspace

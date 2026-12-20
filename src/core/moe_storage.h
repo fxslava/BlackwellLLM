@@ -161,6 +161,7 @@ public:
         bool elastic = false;  // Demand replicas only. Tail slabs can be returned to CUDA.
         bool early_demand = false, reclaim_banks = false, precleared = false;
         bool group_decode = false;
+        bool query_demand = false; // one nonblocking transfer query per nonempty decode group
         size_t direct_budget = 0; // zero selects the original staged path
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);

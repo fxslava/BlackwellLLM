@@ -863,6 +863,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
         (config && config->reclaim_banks && !config->stream_layers) ||
         (config && config->early_demand && !config->replicate) ||
+        (config && config->query_demand && !config->group_decode) ||
         (config && config->group_decode && !config->early_demand) ||
         (config && config->eager && !config->stream_layers) ||
         (config && config->serial && (!config->stream_layers || config->eager)) ||
@@ -1035,6 +1036,13 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 terminal = move.ready.value;
             }
             check_cancel();
+            // Some WDDM runs defer the transfer burst until a later join.
+            // Query once as an issue hint. Never poll, infer readiness or
+            // skip an event. A real error uses the usual rollback path.
+            if (terminal && group && m.config.query_demand) {
+                const auto status = cudaStreamQuery(c.transfer);
+                if (status != cudaErrorNotReady) CUDA_CHECK_THROW(status);
+            }
             if (after_submit) after_submit();
         }
         std::array<const uint8_t*,kBatch> records{};

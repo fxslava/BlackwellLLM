@@ -108,6 +108,7 @@ public:
         migration.reclaim_banks = p.reclaim_banks;
         migration.precleared = p.precleared;
         migration.group_decode = p.group_decode;
+        migration.query_demand = p.query_demand;
         migration.direct_budget = p.pinned_experts ? p.expert_pin : 0;
         migration.elastic = p.dynamic_budget;
         budget_.emplace(p.vram_budget,p.vram_bytes,p.ram_bytes,p.ram_budget,p.pinned_bytes,p.pinned_budget,

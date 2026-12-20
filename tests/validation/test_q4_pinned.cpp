@@ -158,11 +158,12 @@ TEST_F(Q4CudaPinned, DirectEvictionFailedUploadCancellationAndRetry) {
         ASSERT_EQ(data[i],i%stride<raw ? int(per_layer)+route[i/stride]+1 : 0);
 }
 
-TEST_F(Q4CudaPinned, GroupFailureAfterEarlyUploadsClearsBothMaps) {
+void group_failure(cudaStream_t stream, bool query) {
     Bank bank;
     ExpertCache::MigrationConfig cfg{};
     cfg.direct_budget = bank_bytes;
     cfg.stream_layers = cfg.replicate = cfg.reclaim_banks = cfg.early_demand = cfg.group_decode = true;
+    cfg.query_demand = query;
     using Point = ExpertCache::FaultPoint;
     auto fail_at = Point::Uploaded;
     bool fail = false;
@@ -205,6 +206,18 @@ TEST_F(Q4CudaPinned, GroupFailureAfterEarlyUploadsClearsBothMaps) {
     }
     EXPECT_EQ(cache.stats().staged_bytes,0u);
     EXPECT_EQ(cache.stats().download_bytes,0u);
+}
+
+TEST_F(Q4CudaPinned, GroupFailureAfterEarlyUploadsClearsBothMaps) {
+    group_failure(stream,false);
+}
+
+TEST_F(Q4CudaPinned, QueryPreservesUploadFencesAndRecovery) {
+    Bank bank;
+    ExpertCache::MigrationConfig invalid{};
+    invalid.query_demand = true;
+    EXPECT_THROW(ExpertCache(bank.source(),8,invalid),std::invalid_argument);
+    group_failure(stream,true);
 }
 
 TEST_F(Q4CudaPinned, DirectLayerTailAndOutstandingUploadAtTeardown) {

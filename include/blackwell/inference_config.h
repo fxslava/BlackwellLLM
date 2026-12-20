@@ -37,6 +37,7 @@ struct Q4Overrides {
     std::optional<AttentionBackend> attention_backend;
     bool pinned_experts = false, early_demand = false, reclaim_banks = false, precleared = false;
     bool group_decode = false;
+    bool query_demand = false;
 };
 
 struct ChatOptions {
@@ -96,6 +97,7 @@ struct Q4Plan {
     AttentionBackend attention_backend = AttentionBackend::reference;
     bool pinned_experts = false, early_demand = false, reclaim_banks = false, precleared = false;
     bool group_decode = false;
+    bool query_demand = false;
     size_t expert_pin = 0, kv_pin = 0, workspace_pin = 0, other_pin = 0;
 };
 
