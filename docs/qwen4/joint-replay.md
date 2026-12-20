@@ -57,7 +57,9 @@ The three ablations used the same pressure configuration and independently check
 
 On the reset trace use --joint 25 25 55 66. The GDN estimate retains 66% because recurrence accounted for 3.562 of 9.274 seconds and the isolated 64-row kernel took 88.789 versus 782.939 µs. The GDN-only replay gives 14,234.644 ms, 1.31% above the carry CLI time. The joint replay gives 9,727.223 ms, 21.1% below grouped execution. The worker became limiting. Device MoE still took 2,422.957 ms and GDN 2,119.940 ms even though little of either appeared on the winning chain. Bank wait time increased from 169 to 3,190 ms. The host worker spent 2,915 ms in non-sync CUDA APIs versus 202 ms before batching.
 
-## Full 12,288-token check
+## First 12,288-token check under CPU load
+
+The [quiet repeat](wave7.md) is the primary Wave 7 profile. This earlier capture coincided with CPU compilation and offline replay.
 
 With the panel optimization included (Engine eae83c01a457), the prefill range measured 34,598.451 ms and the CLI reported 34,598.738 ms. The original joint projection underestimated measured time by 8.107 s (23.4%). Expert DMA exposure reached 3.295 s, over triple the projection. The new winning chain includes 13.931 s of DMA release delays, 8.521 s of packing and 3.703 s of direct expert copy service. Release delays include driver and submission timing. In particular, a copy can start during or after an API call. The replay starts eligibility at API entry and keeps the remaining delay as a residual. For 404 copy-lane inversions the tool retains timing without a backwards edge.
 

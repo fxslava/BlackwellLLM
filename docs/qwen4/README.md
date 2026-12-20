@@ -1,6 +1,6 @@
 # Qwen4 single-session inference
 
-**Develop supports local draft testing.** Build with `BLACKWELL_Q4_DRAFTS=ON` for the C++20 InferenceSession or interactive CLI. Drafts remain off by default. Keep ordered attention and exact selection for storage and scheduling comparisons. Native upstream parity and the inherited 5/7 answer gate still block public release.
+**Wave 7 is a local draft candidate.** See the [connected results and decision](wave7.md) for what changed relative to develop. Build with `BLACKWELL_Q4_DRAFTS=ON` for the C++20 InferenceSession or interactive CLI. Drafts remain off by default. Keep ordered attention and exact selection for storage and scheduling comparisons. Native upstream parity and the inherited 5/7 answer gate still block public release.
 
 | Question | Maintained reference |
 |---|---|
@@ -8,6 +8,7 @@
 | What executes on each stream? | [Decoder and grouping](../wave4/execution.md), [expert banks](../wave4/residency.md), [KV transactions](../workspace/WAVE6_EXECUTION.md) |
 | What must match exactly? | [Attention dispatch](../workspace/TENSOR_CORE_ATTENTION.md), [frozen numerical gate](../workspace/NUMERICAL_ACCEPTANCE.md) |
 | Which costs grow with context? | [Page accounting](../wave5/KV_PAGE_OFFLOAD.md), [scaling and decisions](scaling.md) |
+| How does Wave 7 change the schedule? | [GDN](gdn.md), [expert projections](moe-tiles.md), [scheduling](scheduling.md), [joint replay](joint-replay.md) |
 | What limits this board? | [12K connected critical path](critical-path.md), [offline replay](../../scripts/q4_replay.py) |
 
 ## From a prompt to one token

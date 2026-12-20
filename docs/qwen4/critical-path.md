@@ -1,4 +1,6 @@
-# Critical path of connected prefill
+# Wave 6.1 critical path of connected prefill
+
+For the subsequent local candidate see [Wave 7](wave7.md) and [joint replay](joint-replay.md). The measurements below describe the baseline.
 
 [Execution](README.md) · [Reproduce](verification.md) · [Scaling](scaling.md) · [Python replay](../../scripts/q4_replay.py)
 

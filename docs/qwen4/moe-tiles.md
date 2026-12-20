@@ -35,7 +35,7 @@ The attention acceptance contract cannot authorize MoE changes. A fused W4A16 MM
 with asynchronous shared-memory staging would avoid materialization but still
 needs independent acceptance. It was not benchmarked. Fusing gate and up can
 share a grid, but each projection must preserve its own activation scale.
-Grouping variable expert sizes and output aggregation require connected tests.
+The [connected candidate](wave7.md) batches variable sizes with the ordered tile and preserves the original aggregation order.
 
 ## Measured roofline points
 
