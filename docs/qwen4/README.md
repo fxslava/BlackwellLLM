@@ -4,6 +4,7 @@
 
 | Question | Maintained reference |
 |---|---|
+| How does pinned expert delivery perform? | [Wave 10 freeze](wave10.md), [continuation and missing cells](wave10-handoff.md) |
 | What limits single-session decode? | [Wave 9 measurements, replay and implementation priorities](wave9.md) |
 | Which plan can I run? | [CLI](../wave4/cli.md), [API](../wave4/api.md), [build and verification](verification.md) |
 | What executes on each stream? | [Decoder and grouping](../wave4/execution.md), [expert banks](../wave4/residency.md), [KV transactions](../workspace/WAVE6_EXECUTION.md) |
