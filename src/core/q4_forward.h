@@ -148,6 +148,23 @@ struct Step {
     void linear(const float* x, float* result, Scratch tmp, int rows = 1, cudaStream_t stream = nullptr) const {
         QSA_RANGE("QSA.gdn");
         constexpr std::string_view base = "linear_attn.";
+        if (graphs && graphs->fused(2)) {
+            const ssm::Q4GdnWeights w{
+                weight({base,"in_proj_qkv"},D*H,true).data,
+                weight({base,"in_proj_z"},4096*H,true).data,
+                weight({base,"in_proj_a"},32*H,true).data,
+                weight({base,"in_proj_b"},32*H,true).data,
+                weight({base,"conv1d.weight"},D*4).data,
+                weight({base,"dt_bias"},32).data,
+                weight({base,"A_log"},32).data,
+                weight({base,"norm.weight"},128).data};
+            auto* work = tmp.take(ssm::Q4GdnWeights::work_words);
+            auto* gated = tmp.take(4096);
+            check(ssm::launch_q4_gdn_decode(w,x,state.conv(layer),state.recurrent(layer),
+                                            work,gated,stream));
+            project({base,"out_proj"},gated,result,H,4096,1,stream);
+            return;
+        }
         const auto promote = [&](const char* name, int count) {
             float* dst = tmp.take(count);
             ssm::launch_bf16_to_f32(weight({base,name}, count).data, dst, count,stream);

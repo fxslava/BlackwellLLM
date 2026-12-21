@@ -20,25 +20,28 @@ __device__ __forceinline__ float silu(float x) {
 // ============================================================================
 // 1. Causal depthwise conv1d — one thread per channel.
 // ============================================================================
-template<bool Native>
+__device__ __forceinline__ float gdn_weight(float x) { return x; }
+__device__ __forceinline__ float gdn_weight(__nv_bfloat16 x) { return __bfloat162float(x); }
+
+template<bool Native, class Weight>
 __global__ void causal_conv1d_update_kernel(const float* __restrict__ x_new,
                                             float* __restrict__ conv_state,
-                                            const float* __restrict__ weight,
+                                            const Weight* __restrict__ weight,
                                             const float* __restrict__ bias,
                                             float* __restrict__ out,
                                             int conv_dim, int K, bool apply_silu) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
 
-    const float* __restrict__ wc = weight + (size_t)c * K;
+    const Weight* __restrict__ wc = weight + (size_t)c * K;
     float* __restrict__ sc       = conv_state + (size_t)c * (K - 1);
     const float xc = x_new[c];
 
     // y = bias + Σ w[j]*win[j], win = [sc[0..K-2], xc]
     float acc = bias ? bias[c] : 0.0f;
     #pragma unroll
-    for (int j = 0; j < K - 1; ++j) acc += wc[j] * sc[j];
-    acc += wc[K - 1] * xc;
+    for (int j = 0; j < K - 1; ++j) acc += gdn_weight(wc[j]) * sc[j];
+    acc += gdn_weight(wc[K - 1]) * xc;
 
     // Shift the ring buffer left and append the new input.
     #pragma unroll
@@ -117,13 +120,14 @@ __global__ void causal_conv1d_chunk_kernel(const float* __restrict__ x,
 //    S[i,d] is element Sh[i*Dv + d]; threads in a block read the same i with
 //    consecutive d, so every state access is coalesced.
 // ============================================================================
+template<class Weight>
 __global__ void selective_scan_update_kernel(const float* __restrict__ q,
                                              const float* __restrict__ k,
                                              const float* __restrict__ v,
                                              const float* __restrict__ z,
                                              const float* __restrict__ dt_raw,
-                                             const float* __restrict__ dt_bias,
-                                             const float* __restrict__ A_log,
+                                             const Weight* __restrict__ dt_bias,
+                                             const Weight* __restrict__ A_log,
                                              const float* __restrict__ beta,
                                              float* __restrict__ state,
                                              float* __restrict__ out,
@@ -132,8 +136,8 @@ __global__ void selective_scan_update_kernel(const float* __restrict__ q,
     const int d = threadIdx.x;          // output channel in [0, Dv)
     if (d >= Dv) return;
 
-    const float dt = softplus_stable(dt_raw[h] + dt_bias[h]);
-    const float a  = __expf(dt * (-__expf(A_log[h])));   // gate / decay in (0,1)
+    const float dt = softplus_stable(dt_raw[h] + gdn_weight(dt_bias[h]));
+    const float a  = __expf(dt * (-__expf(gdn_weight(A_log[h]))));   // gate / decay in (0,1)
     const float b  = beta[h];                            // write strength
 
     const float* __restrict__ qh = q + (size_t)h * Dk;
@@ -478,10 +482,10 @@ __global__ void split_norm_broadcast_kernel(const float* __restrict__ qkv,
 }
 
 // Normalize, scale by gamma, then apply the model-specific output gate.
-template<bool Sigmoid, bool Native = false>
+template<bool Sigmoid, bool Native = false, class Weight = float>
 __global__ void gated_rmsnorm_per_head_kernel(const float* __restrict__ x,
                                               const float* __restrict__ z,
-                                              const float* __restrict__ gamma,
+                                              const Weight* __restrict__ gamma,
                                               float* __restrict__ out,
                                               int dv, float eps) {
     const int h = blockIdx.x;
@@ -495,7 +499,8 @@ __global__ void gated_rmsnorm_per_head_kernel(const float* __restrict__ x,
     const float inv = rsqrtf(red[0] / dv + eps);
     // GDN rounds the normalized value *before* gamma, unlike attention
     // RMSNorm. Its output gate uses FP32 sigmoid, then a final BF16 cast.
-    const float normed = Native ? round_bf16(round_bf16(xv * inv) * gamma[t]) : xv * inv * gamma[t];
+    const float scale = gdn_weight(gamma[t]);
+    const float normed = Native ? round_bf16(round_bf16(xv * inv) * scale) : xv * inv * scale;
     const float gate = z[h * dv + t];
     const float y = normed * (Sigmoid ? 1.f / (1.f + __expf(-gate)) : silu(gate));
     out[h * dv + t] = Native ? round_bf16(y) : y;
@@ -538,6 +543,55 @@ void launch_sigmoid_rmsnorm_per_head(const float* d_x, const float* d_z, const f
 }
 
 #ifdef BLACKWELL_Q4_DRAFTS
+// One row per warp as in half_gemv_warp_kernel. Block boundaries
+// coincide with matrix boundaries, including the two 32-row projections.
+// Fold sigmoid_inplace_kernel<true> after the original BF16 beta round.
+__global__ void gdn_project(Q4GdnWeights w, const float* __restrict__ x,
+                            float* __restrict__ work) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const auto* weights = row < 8192 ? w.qkv + row * 2048 :
+                          row < 12288 ? w.z + (row - 8192) * 2048 :
+                          row < 12320 ? w.a + (row - 12288) * 2048 :
+                                        w.b + (row - 12320) * 2048;
+    float dot = 0.f;
+    #pragma unroll 8
+    for (int i = lane; i < 2048; i += 32)
+        dot += __bfloat162float(weights[i]) * x[i];
+    #pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        dot += __shfl_down_sync(0xffffffff, dot, offset);
+    if (!lane) {
+        const float y = round_bf16(dot);
+        work[row] = row < 12320 ? y : round_bf16(1.f / (1.f + __expf(-y)));
+    }
+}
+
+cudaError_t launch_q4_gdn_decode(Q4GdnWeights w, const float* x,
+        float* history, float* state, float* work, float* gated, cudaStream_t stream) {
+    auto* z = work + 8192;
+    auto* a = z + 4096;
+    auto* beta = a + 32;
+    auto* qkv = beta + 32;
+    auto* q = qkv + 8192;
+    auto* k = q + 4096;
+    auto* v = k + 4096;
+    auto* out = v + 4096;
+    gdn_project<<<12352 / 8, 256, 0, stream>>>(w, x, work);
+    if (auto e = cudaGetLastError()) return e;
+    causal_conv1d_update_kernel<true><<<32, 256, 0, stream>>>(
+        work, history, w.conv, nullptr, qkv, 8192, 4, true);
+    if (auto e = cudaGetLastError()) return e;
+    split_norm_broadcast_kernel<<<32, 128, 0, stream>>>(qkv, q, k, v, 16, 32, 128);
+    if (auto e = cudaGetLastError()) return e;
+    selective_scan_update_kernel<<<32, 128, 0, stream>>>(
+        q, k, v, nullptr, a, w.bias, w.log_a, beta, state, out, 128, 128, false);
+    if (auto e = cudaGetLastError()) return e;
+    gated_rmsnorm_per_head_kernel<true, true><<<32, 128, 0, stream>>>(
+        out, z, w.gamma, gated, 128, 1.e-6f);
+    return cudaGetLastError();
+}
+
 // One warp owns 32 independent value columns across all rows. Keep
 // the ordered FP32 contractions and SM120 release FMA boundaries of
 // selective_scan_update_kernel, including the rounded correction term.

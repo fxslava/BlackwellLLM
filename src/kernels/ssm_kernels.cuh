@@ -1,6 +1,9 @@
 #pragma once
 #include <cstdint>
 #include <cuda_runtime.h>
+#ifdef BLACKWELL_Q4_DRAFTS
+#include <cuda_bf16.h>
+#endif
 
 // ============================================================================
 // SSM / linear-attention kernels — launcher contracts (single decode step)
@@ -190,6 +193,16 @@ void launch_sigmoid_rmsnorm_per_head(
     int num_heads, int dv, float eps, cudaStream_t stream = 0);
 
 #ifdef BLACKWELL_Q4_DRAFTS
+// Single-token Q4 only. BF16 weights remain in their model allocations.
+// Work and output are disjoint FP32 slices of the captured scratch buffer.
+struct Q4GdnWeights {
+    const __nv_bfloat16 *qkv, *z, *a, *b; // [8192,4096,32,32] rows of 2048
+    const __nv_bfloat16 *conv, *bias, *log_a, *gamma; // 8192x4, 32, 32, 128
+    static constexpr int work_words = 8192+4096+32+32 + 8192 + 4*4096;
+};
+[[nodiscard]] cudaError_t launch_q4_gdn_decode(Q4GdnWeights w, const float* x,
+    float* history, float* state, float* work, float* gated, cudaStream_t stream);
+
 // Native Q4 activation boundaries. Float storage, token-major, 8192
 // channels with 4 taps, 32 beta values and 32 heads of 128 values.
 // Q/K normalization, decay and recurrent state remain FP32.
