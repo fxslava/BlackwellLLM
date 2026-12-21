@@ -17,6 +17,7 @@ class ExpertPolicy {
     std::vector<Use> uses_;
     unsigned protection_;
     bool frequency_;
+    std::vector<uint64_t> priorities_; // optional decode-only hit bonus
     uint64_t sequence_ = 0, generation_ = 0, clock_ = 0;
 
     // Older, previous, current. A protected record remains eligible when
@@ -60,6 +61,24 @@ public:
         use.frequency += demands;
         clock_ += demands;
         use.recency = clock_;
+        if (!priorities_.empty()) priorities_[record] = clock_;
+    }
+
+    void enable_hit_bonus() { priorities_.resize(uses_.size()); }
+
+    void touch_decode(size_t record, bool hit) {
+        touch(record);
+        if (!priorities_.empty()) {
+            // Four full 40-layer Top-8 passes. Recency breaks ties.
+            constexpr uint64_t bonus = 4*40*8;
+            priorities_[record] = hit && clock_ <= UINT64_MAX-bonus ? clock_+bonus : clock_;
+        }
+    }
+
+    bool prefer_decode_victim(size_t candidate, size_t current) const {
+        if (!priorities_.empty() && priorities_.at(candidate)!=priorities_.at(current))
+            return priorities_[candidate]<priorities_[current];
+        return prefer_victim(candidate,current);
     }
 
     bool protected_now(size_t record) const { return bucket(uses_.at(record)) != 0; }
@@ -70,6 +89,7 @@ public:
 
     void reset() noexcept {
         for (auto& use : uses_) use = {};
+        for (auto& priority : priorities_) priority = 0;
         clock_ = 0;
     }
 };

@@ -113,7 +113,7 @@ public:
         migration.early_shared = p.early_shared;
         migration.graph_decode = p.graph_decode;
         migration.native_experts = (p.native_graphs & 4) != 0;
-        migration.routing = p.fusion & 1536;
+        migration.routing = p.fusion & 7680;
         migration.inline_scales = (p.fusion & 8) != 0;
         migration.split_decode = p.split_decode;
         migration.skip_merge_clear = p.skip_merge_clear;

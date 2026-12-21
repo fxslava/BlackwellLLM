@@ -271,6 +271,7 @@ struct Migration {
     Migration(size_t records, size_t capacity, const ExpertCache::MigrationConfig& options)
         : config(options), policy(records, options.protection, options.frequency),
           keys(capacity,empty_key), by_key(options.reclaim_banks ? records : 0,empty_key) {
+        if (options.routing & 2048) policy.enable_hit_bonus();
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&download, cudaStreamNonBlocking));
     }
     ~Migration() { cudaStreamDestroy(download); }
@@ -304,12 +305,13 @@ struct Migration {
     }
 
     using Reserved = std::bitset<ExpertCache::kMaxMigrationSlots>;
-    size_t select_victim(const Reserved& reserved) const {
+    size_t select_victim(const Reserved& reserved, bool bonus) const {
         size_t best = keys.size();
         for (size_t i = 0; i < keys.size(); ++i) {
             if (reserved[i]) continue;
             if (keys[i] == empty_key) return i;
-            if (best == keys.size() || policy.prefer_victim(keys[i],keys[best])) best = i;
+            if (best == keys.size() || (bonus ? policy.prefer_decode_victim(keys[i],keys[best])
+                                             : policy.prefer_victim(keys[i],keys[best]))) best = i;
         }
         if (best == keys.size()) throw std::logic_error("MoE: no unleased demand slot");
         return best;
@@ -971,6 +973,11 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         throw std::invalid_argument("MoE: split decode needs both group consumers");
     if ((after_submit && !early) || (early && (!m.config.replicate || ids.size() > m.keys.size())))
         throw std::invalid_argument("MoE: early demand needs a replicated slot per rank");
+    const bool projected = projected_misses.data()!=nullptr;
+    const bool fifo_join = projected && (m.config.routing & 4096);
+    const bool bonus = projected && (m.config.routing & 2048);
+    if (projected && (!(m.config.routing & 512) || !after_submit || !group || !early || !m.config.replicate || !m.config.native_experts))
+        throw std::logic_error("Invalid projected CPU consumer");
     size_t saved = 0;
     std::array<MigrationQueue::Handle,kBatch> handles{};
     // Validate the entire route before scheduling anything. A duplicate
@@ -1051,7 +1058,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 auto& move = m.moves[r];
                 {
                     QSA_RANGE("QSA.victim");
-                    move.slot = m.select_victim(reserved);
+                    move.slot = m.select_victim(reserved,bonus);
                     reserved.set(move.slot);
                     move.victim = m.keys[move.slot];
                     if (move.victim != empty_key && m.policy.protected_now(move.victim)) ++soft;
@@ -1071,7 +1078,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 if (status != cudaErrorNotReady) CUDA_CHECK_THROW(status);
             }
             split = group && m.config.split_decode && hit_mask && terminal;
-            if (split) {
+            if (split && !fifo_join) {
                 // All eight slots remain exclusively reserved. Queue only
                 // the prior-reader waits here. Missing records have not
                 // crossed their ready events and cannot be exposed yet.
@@ -1091,6 +1098,15 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 }
             }
             if (after_submit) after_submit();
+            // The producer FIFO already runs every hit after the previous
+            // group join. The input event covers those readers. All uploads
+            // are serialized on one transfer FIFO, so the final ready event
+            // dominates all incoming generations. Keep every overwrite wait
+            // and every terminal last-use record, including on all-hit rows.
+            if (fifo_join && terminal) {
+                QSA_RANGE("QSA.consume");
+                CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,terminal,0));
+            }
         }
         for (size_t r = 0; r < ids.size(); ++r) {
             check_cancel();
@@ -1117,7 +1133,9 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             }
             check_cancel();
             // Preserve policy touch order even when a hit issued earlier.
-            if (!split || move.victim != move.key) {
+            if (fifo_join) {
+                if (move.victim != move.key) records[r] = c.address(slot);
+            } else if (!split || move.victim != move.key) {
                 QSA_RANGE("QSA.consume");
                 if (move.victim == move.key) {
                     hit_mask |= uint64_t{1} << r;
@@ -1138,7 +1156,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 auto u = usage[r];
                 m.policy.touch(move.key, unsigned(m.rows-1-u.last), u.count);
                 saved += u.count-1;
-            } else if (row_masks.empty()) m.policy.touch(move.key);
+            } else if (bonus) m.policy.touch_decode(move.key,move.victim==move.key);
+            else if (row_masks.empty()) m.policy.touch(move.key);
             else {
                 const unsigned mask = row_masks[r];
                 const auto demands = static_cast<unsigned>(std::popcount(mask));
@@ -1258,6 +1277,8 @@ const uint8_t* ExpertCache::projected_base() const {
 }
 
 void ExpertCache::project_layer(int* dst, size_t layer, bool incremental) const {
+    if (!dst || !impl_->migration || impl_->migration->by_key.size()!=40*256 || impl_->count!=256)
+        throw std::logic_error("Missing projection storage");
     const auto& m = *impl_->migration;
     if (layer>=40 || m.poisoned || (m.active && !m.pending))
         throw std::logic_error("Stale projected route");
@@ -1279,6 +1300,8 @@ void ExpertCache::project_layer(int* dst, size_t layer, bool incremental) const 
 }
 
 int ExpertCache::projected_slot(size_t layer, int id) const {
+    if (!impl_->migration || impl_->migration->by_key.size()!=40*256 || impl_->count!=256)
+        throw std::logic_error("Missing projection storage");
     const auto& m = *impl_->migration;
     if (layer>=40 || unsigned(id)>=256 || m.active || m.poisoned)
         throw std::logic_error("Invalid projected lookup");

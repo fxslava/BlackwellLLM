@@ -264,6 +264,24 @@ TEST_F(Q4CudaOffload, SharedActivationAndPartialBatchesFenceReuse) {
     for (size_t i = 0; i < width*8; ++i) ASSERT_EQ(rows[i+1],float(i/width+1));
 }
 
+TEST(Q4CpuOffload, HitBonusExpiresAndClears) {
+    ExpertPolicy p(4,0);
+    p.enable_hit_bonus();
+    p.begin_token(1);
+    p.touch_decode(0,false);
+    p.touch_decode(0,true);
+    p.touch_decode(1,false);
+    EXPECT_TRUE(p.prefer_decode_victim(1,0));
+    EXPECT_TRUE(p.prefer_victim(0,1));
+    for (int i=0; i<1280; ++i) p.touch_decode(1,false);
+    EXPECT_TRUE(p.prefer_decode_victim(0,1));
+    p.touch_decode(0,true);
+    EXPECT_TRUE(p.prefer_decode_victim(1,0));
+    p.begin_token(2);
+    EXPECT_TRUE(p.prefer_decode_victim(0,1));
+    EXPECT_FALSE(p.prefer_decode_victim(1,0));
+}
+
 TEST(Q4CpuOffload, ProtectionAgeFrequencyAndSequence) {
     EXPECT_THROW(ExpertPolicy(4,3), std::invalid_argument);
     for (unsigned depth : {0u,1u,2u}) {

@@ -141,6 +141,9 @@ public:
     NativeExpertGraphs& operator=(const NativeExpertGraphs&) = delete;
     ~NativeExpertGraphs();
     [[nodiscard]] cudaError_t initialize(cudaStream_t stream, bool inline_scales = false) noexcept;
+    // With early_error the producer must already have written every
+    // unmasked row before the stream input fence. Zero mask then means
+    // terminal scatter alone. Both paths propagate the provisional error.
     [[nodiscard]] cudaError_t replay(BankGroup group, unsigned mask, bool terminal,
                                      const int* host_ranks, const float* device_scores,
                                      float* routed, cudaStream_t stream,

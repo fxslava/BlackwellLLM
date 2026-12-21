@@ -252,11 +252,13 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     plan.attention_backend=requested_backend==A::automatic ? A::reference : requested_backend;
     plan.tensor=plan.attention_backend==A::tensor_core;
     plan.native_graphs=p.native_graphs;
-    require(!p.fusion || (p.native_graphs == 31 && p.fusion <= 2047),
+    require(!p.fusion || (p.native_graphs == 31 && p.fusion <= 8191),
             "Decode fusion requires --native-graphs 31 and a supported fusion mask");
     require(!(p.fusion & 1792) || (!(p.fusion & 64) && p.reclaim_banks && p.pinned_experts &&
             (!(p.fusion & 1024) || (p.fusion & 512)) && !((p.fusion & 512) && (p.fusion & 8))),
             "Asynchronous routing requires pinned reclaimed banks, separate shared and expanded scales");
+    require(!(p.fusion & 6144) || ((p.fusion & 512) && p.protection.value_or(1)==0),
+            "Hit bonus and FIFO join require GPU residency and LRU");
     plan.fusion=p.fusion;
     require(!p.native_graphs || (p.native_graphs<=31 && (!(p.native_graphs&16) || (p.native_graphs&2)) &&
             managed && !plan.tensor &&
@@ -388,6 +390,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
                         + DecoderSession::lookup_bytes(plan.batched_prefill ? width : plan.chunk)
                         + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
                         + Generation::history_bytes(context) + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
+    if (plan.fusion & 2048) plan.host_workspace += TextWeights::records*sizeof(uint64_t);
     plan.device_workspace = DecoderSession::workspace_for(width) + sizeof(float)*DecoderSession::extra_scores(width,context);
     if (plan.native_graphs & 4) plan.device_workspace += NativeExpertGraphs::device_bytes;
     if (plan.fusion & 512) plan.device_workspace += sizeof(BankGroup);

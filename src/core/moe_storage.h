@@ -171,7 +171,7 @@ public:
         size_t direct_budget = 0; // zero selects the original staged path
         bool async_route = false; // optional pinned single-row grouped route readback
         bool native_experts = false; // immutable per-phase CUDA graphs
-        unsigned routing = 0; // 512 early resident, 1024 device directory
+        unsigned routing = 0; // 512 early resident, 1024 device directory, 2048 hit bonus, 4096 FIFO join
         bool inline_scales = false; // decode scale bytes in native projections
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
@@ -199,6 +199,9 @@ public:
     // be used. Non-resident pointers are null. The final group callback is
     // still responsible for completing the group and any status download.
     using ResidentConsumer = std::function<void(std::span<const uint8_t* const>, unsigned)>;
+    // GPU projection only. A non-null empty miss span is all hits. A
+    // null span selects ordinary CPU dispatch. For the FIFO join, after_submit
+    // must fence the producer stream containing the provisional hit readers.
     void migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                  const std::function<void(size_t, const uint8_t*)>& consume,
                  std::stop_token stop = {}, std::span<const uint8_t> row_masks = {},

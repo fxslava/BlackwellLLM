@@ -285,6 +285,9 @@ public:
         validate(ids,scores);
         if (!group_decode_ || !flags || !batch_ || hybrid() || (batch_->mapped && flags!=batch_->mapped))
             throw std::logic_error("Q4: invalid grouped decoder");
+        if (projected && (!batch_->view.group || projected!=batch_->projection.base() ||
+                          projected->count>8 || projected->hits>255))
+            throw std::logic_error("Foreign or malformed projected route");
         unsigned hits = projected ? projected->hits : 0;
         auto first = [&](std::span<const uint8_t* const> records, unsigned mask) {
             hits = mask;
