@@ -301,6 +301,66 @@ TEST_F(Q4WideCuda, NativePanelsAndRaggedExpertDots) {
     ASSERT_EQ(0,std::memcmp(a.data(),b.data(),m*n*sizeof(float)));
 }
 
+TEST_F(Q4WideCuda, FusedGdnMatchesEveryIntermediateAndStateByte) {
+    using namespace blackwell::ssm;
+    constexpr int h=2048, n=4096, d=8192, steps=3;
+    CudaVector<__nv_bfloat16> matrices((d+n+64)*h), params(d*4+64+128);
+    const auto fill=[](CudaVector<__nv_bfloat16>& dst, int seed, float scale) {
+        auto src=test_utils::random_uniform(dst.num_elements,seed,-scale,scale);
+        dst.upload(std::vector<__nv_bfloat16>(src.begin(),src.end()));
+    };
+    fill(matrices,812,.05f);
+    fill(params,813,1.f);
+    auto* p=matrices.d_ptr;
+    auto* t=params.d_ptr;
+    Q4GdnWeights w{p,p+d*h,p+(d+n)*h,p+(d+n+32)*h,
+                   t,t+d*4,t+d*4+32,t+d*4+64};
+    CudaVector<float> x(h*steps), promoted(params.num_elements),
+        hist(3*d), hist2(3*d), state(n*128), state2(n*128),
+        ref(Q4GdnWeights::work_words), actual(Q4GdnWeights::work_words),
+        expected(n), gated(n);
+    x.upload(test_utils::random_normal(h*steps,814));
+    for(auto* u : {&hist,&hist2}) u->upload(test_utils::random_uniform(3*d,815));
+    for(auto* u : {&state,&state2}) u->upload(test_utils::random_normal(n*128,816,.15f));
+    ASSERT_EQ(cudaSuccess,cudaDeviceSynchronize());
+    const auto compare=[](CudaVector<float>& a, CudaVector<float>& b) {
+        std::vector<float> left,right;
+        a.download(left);
+        b.download(right);
+        EXPECT_EQ(0,std::memcmp(left.data(),right.data(),left.size()*sizeof(float)));
+    };
+    auto* conv=promoted.d_ptr;
+    launch_bf16_to_f32(t,conv,int(params.num_elements),stream);
+    auto* raw=ref.d_ptr;
+    auto* z=raw+d;
+    auto* a=z+n;
+    auto* b=a+32;
+    auto* qkv=b+32;
+    auto* q=qkv+d;
+    auto* k=q+n;
+    auto* v=k+n;
+    auto* out=v+n;
+    for(int i=0;i<steps;++i) {
+        SCOPED_TRACE(i);
+        auto* input=x.d_ptr+h*i;
+        launch_bf16_gemv_batched(w.qkv,input,raw,d,h,1,stream,true);
+        launch_bf16_gemv_batched(w.z,input,z,n,h,1,stream,true);
+        launch_bf16_gemv_batched(w.a,input,a,32,h,1,stream,true);
+        launch_bf16_gemv_batched(w.b,input,b,32,h,1,stream,true);
+        launch_q4_gdn_inputs(raw,hist,conv,qkv,b,stream);
+        launch_ssm_split_norm_broadcast(qkv,q,k,v,16,32,128,stream);
+        launch_q4_columns(q,k,v,a,conv+d*4,conv+d*4+32,b,state,out,1,stream);
+        launch_q4_gdn_norm(out,z,conv+d*4+64,expected,stream);
+        ASSERT_EQ(cudaSuccess,cudaGetLastError());
+        ASSERT_EQ(cudaSuccess,launch_q4_gdn_decode(w,input,hist2,state2,actual,gated,stream));
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+        compare(ref,actual);
+        compare(hist,hist2);
+        compare(state,state2);
+        compare(expected,gated);
+    }
+}
+
 TEST_F(Q4WideCuda, OrderedRecurrentColumns) {
     constexpr int t=63, h=32, d=128, n=h*d;
     CudaVector<float> q(t*n),k(t*n),v(t*n),dt(t*h),bias(h),log_a(h),beta(t*h),
