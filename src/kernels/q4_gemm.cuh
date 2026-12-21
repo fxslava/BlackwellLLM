@@ -85,4 +85,14 @@ struct BankGroup {
                                                const float* device_scores, float* routed,
                                                cudaStream_t stream) noexcept;
 
+// Single-token mixed-residency decode. Enqueue two complementary nonempty
+// subsets on the same stream with one precleared sticky word, then one
+// scatter. Only descriptors selected by mask are needed by this launch.
+// Every selected down row retains its original index in the eight-row buffer.
+[[nodiscard]] cudaError_t launch_decode_subset(BankGroup group, unsigned mask,
+                                               cudaStream_t stream) noexcept;
+[[nodiscard]] cudaError_t launch_decode_scatter(const float* down, const int* host_ranks,
+                                                const float* device_scores, float* routed,
+                                                cudaStream_t stream) noexcept;
+
 } // namespace blackwell::qwen4

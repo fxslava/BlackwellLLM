@@ -260,6 +260,69 @@ TEST_F(Q4CudaPinned, DeferredReplicaTagsStayPrivateThroughStatusAndAbort) {
     EXPECT_EQ(cache.stats().last_hit_mask,0u);
 }
 
+TEST_F(Q4CudaPinned, SplitCancellationDrainsResidentReadersAndIncomingDma) {
+    Bank bank;
+    ExpertCache::MigrationConfig cfg{};
+    cfg.direct_budget = bank_bytes;
+    cfg.stream_layers = cfg.replicate = cfg.reclaim_banks = cfg.early_demand = cfg.split_decode = true;
+    EXPECT_THROW(ExpertCache(bank.source(),2*per_layer+8,cfg),std::invalid_argument);
+    cfg.group_decode = true;
+    cfg.query_demand = true;
+    ExpertCache cache(bank.source(),2*per_layer+8,cfg);
+    CudaVector<uint8_t> data(8*stride);
+    constexpr std::array<int,4> seed{1,3,5,7};
+    constexpr std::array<int,8> ids{0,1,2,3,4,5,6,7};
+    auto warm = [&] {
+        cache.begin_token(1);
+        cache.migrate(0,seed,stream,[](size_t,const uint8_t*) {});
+    };
+    auto batch = [&](unsigned expected, bool interrupt) {
+        cache.begin_token(1);
+        bool prepared = false;
+        unsigned processed = 0;
+        std::stop_source stop;
+        auto consume = [&](size_t j,const uint8_t* src) {
+            EXPECT_NE(src,nullptr);
+            EXPECT_EQ(processed & (1u<<j),0u);
+            EXPECT_EQ(cudaSuccess,cudaMemcpyAsync(data.d_ptr+j*stride,src,stride,
+                                                  cudaMemcpyDeviceToDevice,stream));
+            processed |= 1u<<j;
+        };
+        cache.migrate(0,ids,stream,{},stop.get_token(),{},{},
+            [&] { prepared = true; },
+            [&](std::span<const uint8_t* const> src) {
+                EXPECT_TRUE(prepared);
+                EXPECT_EQ(processed,expected);
+                for (size_t j=0;j<8;++j)
+                    if (!(processed & (1u<<j))) consume(j,src[j]);
+            },
+            [&](std::span<const uint8_t* const> src,unsigned hits) {
+                EXPECT_FALSE(prepared);
+                EXPECT_EQ(hits,expected);
+                for (size_t j=0;j<8;++j) {
+                    if (hits & (1u<<j)) consume(j,src[j]);
+                    else EXPECT_EQ(src[j],nullptr);
+                }
+                if (interrupt) stop.request_stop();
+            });
+        EXPECT_EQ(processed,0xffu);
+    };
+    warm();
+    EXPECT_THROW(batch(0xaa,true),OperationCancelled);
+    for (int id : ids) EXPECT_FALSE(cache.on_device(0,id));
+    warm();
+    batch(0xaa,false);
+    EXPECT_EQ(cache.stats().last_hit_mask,0xaau);
+    batch(0,false); // All hits use the original single group.
+    EXPECT_EQ(cache.stats().last_hit_mask,0xffu);
+    std::vector<uint8_t> output;
+    data.download(output);
+    for (size_t i=0;i<output.size();++i)
+        ASSERT_EQ(output[i],i%stride<raw ? i/stride+1 : 0);
+    EXPECT_EQ(cache.stats().staged_bytes,0u);
+    EXPECT_EQ(cache.stats().download_bytes,0u);
+}
+
 TEST_F(Q4CudaPinned, DirectLayerTailAndOutstandingUploadAtTeardown) {
     Bank bank;
     ExpertCache::MigrationConfig cfg{};

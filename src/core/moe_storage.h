@@ -162,6 +162,7 @@ public:
         bool early_demand = false, reclaim_banks = false, precleared = false;
         bool group_decode = false;
         bool defer_status = false;
+        bool split_decode = false; // issue mixed-route hits before the first upload wait
         bool query_demand = false; // one nonblocking transfer query per nonempty decode group
         size_t direct_budget = 0; // zero selects the original staged path
         bool async_route = false; // optional pinned single-row grouped route readback
@@ -181,12 +182,17 @@ public:
     // consumer has been enqueued. The owner joins that stream before
     // publication. All pointers are borrowed only during this callback.
     using GroupConsumer = std::function<void(std::span<const uint8_t* const>)>;
+    // For mixed eight-record groups only. Invoked after transfer submission
+    // but before after_submit, so only inputs ready at route visibility may
+    // be used. Non-resident pointers are null. The final group callback is
+    // still responsible for completing the group and any status download.
+    using ResidentConsumer = std::function<void(std::span<const uint8_t* const>, unsigned)>;
     void migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                  const std::function<void(size_t, const uint8_t*)>& consume,
                  std::stop_token stop = {}, std::span<const uint8_t> row_masks = {},
                  std::span<const RowUse> usage = {},
                  const std::function<void()>& after_submit = {},
-                 const GroupConsumer& group = {});
+                 const GroupConsumer& group = {}, const ResidentConsumer& residents = {});
     static constexpr size_t aligned_stride(size_t bytes) {
         if (!bytes || bytes > kBudgetBytes / 2)
             throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");

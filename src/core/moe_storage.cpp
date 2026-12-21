@@ -867,7 +867,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
         (config && config->reclaim_banks && !config->stream_layers) ||
         (config && config->early_demand && !config->replicate) ||
-        (config && (config->query_demand || config->defer_status) && !config->group_decode) ||
+        (config && (config->query_demand || config->defer_status || config->split_decode) && !config->group_decode) ||
         (config && config->group_decode && !config->early_demand) ||
         (config && config->eager && !config->stream_layers) ||
         (config && config->serial && (!config->stream_layers || config->eager)) ||
@@ -937,7 +937,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                           const std::function<void(size_t, const uint8_t*)>& consume,
                           std::stop_token stop, std::span<const uint8_t> row_masks,
                           std::span<const RowUse> usage,
-                          const std::function<void()>& after_submit, const GroupConsumer& group) {
+                          const std::function<void()>& after_submit, const GroupConsumer& group,
+                          const ResidentConsumer& residents) {
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active || !c.migration->generation)
         throw std::logic_error("MoE: begin a token before migration");
@@ -963,6 +964,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                        && (!c.pipeline || c.pipeline->requested == empty_key);
     if (group && (!m.config.group_decode || !early || !after_submit || ids.size()!=kBatch))
         throw std::invalid_argument("MoE: grouped demand needs eight reserved ranks");
+    if ((group && m.config.split_decode && !residents) || (residents && !group))
+        throw std::invalid_argument("MoE: split decode needs both group consumers");
     if ((after_submit && !early) || (early && (!m.config.replicate || ids.size() > m.keys.size())))
         throw std::invalid_argument("MoE: early demand needs a replicated slot per rank");
     size_t saved = 0;
@@ -1007,6 +1010,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             c.ensure_layer(layer,stop);
             CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,pipeline->last_use[layer%2].value,0));
         }
+        std::array<const uint8_t*,kBatch> records{};
+        bool split = false;
         if (early) {
             // Reserve every hit before the first eviction, including later
             // ranks. Each miss has a distinct destination and can therefore
@@ -1048,9 +1053,28 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 const auto status = cudaStreamQuery(c.transfer);
                 if (status != cudaErrorNotReady) CUDA_CHECK_THROW(status);
             }
+            split = group && m.config.split_decode && hit_mask && terminal;
+            if (split) {
+                // All eight slots remain exclusively reserved. Queue only
+                // the prior-reader waits here. Missing records have not
+                // crossed their ready events and cannot be exposed yet.
+                for (size_t r = 0; r < kBatch; ++r) {
+                    if (!(hit_mask & (uint64_t{1} << r))) continue;
+                    auto& slot = c.slots[m.moves[r].slot];
+                    QSA_RANGE("QSA.consume");
+                    CUDA_CHECK_THROW(cudaStreamWaitEvent(compute,slot.last_use.value,0));
+                    records[r] = c.address(slot);
+                }
+                residents(records,static_cast<unsigned>(hit_mask));
+                check_cancel();
+                if (m.config.query_demand) {
+                    QSA_RANGE("QSA.resident_query");
+                    const auto status = cudaStreamQuery(compute);
+                    if (status != cudaErrorNotReady) CUDA_CHECK_THROW(status);
+                }
+            }
             if (after_submit) after_submit();
         }
-        std::array<const uint8_t*,kBatch> records{};
         for (size_t r = 0; r < ids.size(); ++r) {
             check_cancel();
             if (!early && m.queue.next() != handles[r]) throw std::logic_error("MoE: unordered demand");
@@ -1075,7 +1099,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 terminal = move.ready.value;
             }
             check_cancel();
-            {
+            // Preserve policy touch order even when a hit issued earlier.
+            if (!split || move.victim != move.key) {
                 QSA_RANGE("QSA.consume");
                 if (move.victim == move.key) {
                     hit_mask |= uint64_t{1} << r;
@@ -1109,8 +1134,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         if (pipeline)
             CUDA_CHECK_THROW(cudaEventRecord(pipeline->last_use[layer%2].value,compute));
         if (group) {
-            // Every ready/last-use wait precedes this one group. Recording a
-            // reader event per callback before the launch would be too early.
+            // Every wait precedes the final group. Even split readers retain
+            // their lease through scatter and the common status copy.
             check_cancel();
             group(records);
             for (size_t r = 0; r < kBatch; ++r) {

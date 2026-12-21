@@ -57,7 +57,7 @@ __global__ void bank_quantize(BankGroup g, int rows) {
 // y enumerates real expert tiles, with padding only at each expert tail.
 // A warp shares each pair of input values across two columns. The reduction
 // order and BF16 boundary match gemm_native4, including sub-eight tails.
-template<bool Down, bool Decode = false>
+template<bool Down, bool Decode = false, bool Split = false>
 __global__ void bank_project(BankGroup g, int rows) {
     constexpr int K = Down ? I : H, N = Down ? H : I;
     const int lane = threadIdx.x%32, col = 2*(blockIdx.x*4+threadIdx.x/32);
@@ -112,9 +112,14 @@ __global__ void bank_project(BankGroup g, int rows) {
     auto* out = Down ? g.down : g.gate_up + plane*rows*N;
     const float alpha = __fmul_rn(g.experts[e].factors[2*p],g.experts[e].factors[2*p+1]);
     if (!lane)
-        for (int r=0;r<height && first+r<end;++r)
+        for (int r=0;r<height && first+r<end;++r) {
+            static_assert(!Split || (Decode && Down));
+            // The compact phase reuses quantization and gate/up scratch.
+            // Preserve each down row across phases in canonical expert order.
+            const int dst = Split ? g.experts[e].end-1 : first+r;
             for (int c=0;c<2;++c)
-                out[(first+r)*N+col+c] = activation::bf16(__fmul_rn(acc[r][c],alpha));
+                out[dst*N+col+c] = activation::bf16(__fmul_rn(acc[r][c],alpha));
+        }
 }
 
 struct DecodeRanks { int rank[BankGroup::capacity]; };
@@ -192,5 +197,47 @@ cudaError_t launch_decode_group(BankGroup g, const int* host_ranks, const float*
     bank_project<true,true><<<dim3(H/8,n),128,0,stream>>>(g,n);
     if (auto err=cudaGetLastError()) return err;
     decode_scatter<<<H/256,256,0,stream>>>(g.down,order,device_scores,routed);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_decode_subset(BankGroup g, unsigned mask, cudaStream_t stream) noexcept {
+    constexpr int capacity = BankGroup::capacity;
+    static_assert(capacity == 8);
+    if (!mask || mask >= (1u<<capacity)-1 || g.count != capacity || !g.input || !g.restored ||
+        uintptr_t(g.restored)%alignof(float2) || !g.scales || !g.gate_up || !g.down || !g.invalid)
+        return cudaErrorInvalidValue;
+    int n = 0;
+    for (int i=0;i<capacity;++i) {
+        if (!(mask & (1u<<i))) continue;
+        const auto& e = g.experts[i];
+        if (!e.record || e.end != i+1 || !valid_factors(e)) return cudaErrorInvalidValue;
+        g.experts[n++] = e;
+    }
+    g.count = n;
+    bank_scales<<<dim3(scales_per/256,n),256,0,stream>>>(g);
+    if (auto err=cudaGetLastError()) return err;
+    bank_quantize<false,true><<<dim3(H/512,n,2),256,0,stream>>>(g,n);
+    if (auto err=cudaGetLastError()) return err;
+    bank_project<false,true><<<dim3(I/8,n,2),128,0,stream>>>(g,n);
+    if (auto err=cudaGetLastError()) return err;
+    bank_quantize<true,true><<<dim3(I/512,n),256,0,stream>>>(g,n);
+    if (auto err=cudaGetLastError()) return err;
+    bank_project<true,true,true><<<dim3(H/8,n),128,0,stream>>>(g,n);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_decode_scatter(const float* down, const int* host_ranks, const float* device_scores,
+                                  float* routed, cudaStream_t stream) noexcept {
+    constexpr int n = BankGroup::capacity;
+    if (!down || !host_ranks || !device_scores || !routed) return cudaErrorInvalidValue;
+    DecodeRanks order{};
+    unsigned seen = 0;
+    for (int i=0;i<n;++i) {
+        const int rank = host_ranks[i];
+        if (unsigned(rank)>=unsigned(n) || (seen & (1u<<rank))) return cudaErrorInvalidValue;
+        seen |= 1u<<rank;
+        order.rank[i] = rank;
+    }
+    decode_scatter<<<H/256,256,0,stream>>>(down,order,device_scores,routed);
     return cudaGetLastError();
 }

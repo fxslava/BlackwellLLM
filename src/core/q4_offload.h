@@ -174,12 +174,17 @@ public:
         validate(ids,scores);
         if (!group_decode_ || !flags || !batch_ || hybrid())
             throw std::logic_error("Q4: invalid grouped decoder");
-        auto prepare = [&] { setup(); fence_inputs(); };
+        unsigned hits = 0;
+        auto first = [&](std::span<const uint8_t* const> records, unsigned mask) {
+            hits = mask;
+            launch(records,hits,true);
+        };
+        auto prepare = [&] { setup(hits!=0); fence_inputs(); };
         auto issue = [&](std::span<const uint8_t* const> records) {
-            launch(records);
+            launch(records,hits,false);
             copy_status(flags);
         };
-        cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue));
+        cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue),std::ref(first));
         if (!cache_.pending_group()) verify_status();
     }
     void resize_replicas(size_t slots) {

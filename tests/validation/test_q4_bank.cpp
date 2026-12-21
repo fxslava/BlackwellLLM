@@ -143,6 +143,22 @@ TEST_F(Q4BankCuda, DecodeGroupMatchesEightNativeExpertsAndOrderedScatter) {
         same_bytes(ref_pair,pair);
         same_bytes(ref_down,down);
         same_bytes(ref_routed,routed);
+        // Every mixed shape with nonconsecutive residents, including hits
+        // near the end. Poison outputs so a missing phase cannot pass.
+        for (unsigned hits : {0x80u,0x21u,0x49u,0xaau,0xd3u,0x7eu,0xfeu}) {
+            SCOPED_TRACE(hits);
+            ASSERT_EQ(cudaSuccess,cudaMemsetAsync(down.d_ptr,0xff,n*h*sizeof(float),stream));
+            ASSERT_EQ(cudaSuccess,cudaMemsetAsync(routed.d_ptr,0xff,h*sizeof(float),stream));
+            auto resident = g;
+            for (int i=0;i<n;++i)
+                if (!(hits & (1u<<i))) resident.experts[i].record = nullptr;
+            ASSERT_EQ(cudaSuccess,launch_decode_subset(resident,hits,stream));
+            ASSERT_EQ(cudaSuccess,launch_decode_subset(g,0xffu^hits,stream));
+            ASSERT_EQ(cudaSuccess,launch_decode_scatter(g.down,order.data(),scores,routed,stream));
+            ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+            same_bytes(ref_down,down);
+            same_bytes(ref_routed,routed);
+        }
         std::reverse(order.begin(),order.end());
     }
 
@@ -168,6 +184,12 @@ TEST_F(Q4BankCuda, DecodeGroupMatchesEightNativeExpertsAndOrderedScatter) {
     }
     order[0]=first;
     EXPECT_EQ(cudaErrorInvalidValue,launch_decode_group(g,nullptr,scores,routed,stream));
+    for (unsigned mask : {0u,255u,256u})
+        EXPECT_EQ(cudaErrorInvalidValue,launch_decode_subset(g,mask,stream));
+    bad = g;
+    bad.experts[0].end=8; // A compact row cannot alias another down row.
+    EXPECT_EQ(cudaErrorInvalidValue,launch_decode_subset(bad,1,stream));
+    EXPECT_EQ(cudaErrorInvalidValue,launch_decode_scatter(g.down,nullptr,scores,routed,stream));
 
     const auto tail=g.experts[7].record-slots.d_ptr+R::packed+R::scales-1;
     ASSERT_EQ(cudaSuccess,cudaMemset(slots.d_ptr+tail,0,1));

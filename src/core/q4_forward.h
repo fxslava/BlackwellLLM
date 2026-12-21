@@ -482,20 +482,37 @@ struct Step {
             bank.gate_up = tmp.take(16*I);
             bank.down = tmp.take(8*H);
             bank.scales = tmp.take(8*Nvfp4Record::scales);
-            experts.dispatch_decode(layer,ordered,weights,flags,[&] {
+            experts.dispatch_decode(layer,ordered,weights,flags,[&](bool split) {
                 prepare_scores();
-                check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
-            },[&](std::span<const uint8_t* const> records) {
+                if (!split) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
+            },[&](std::span<const uint8_t* const> records, unsigned hits, bool first) {
                 QSA_RANGE("QSA.expert_gpu");
+                // The completed router D2H proves x and all earlier scratch
+                // users are done. The first phase never reads rounded scores
+                // or shared data. Keep one sticky word through both phases.
+                if (first) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int),compute));
+                BankGroup phase = bank;
+                const unsigned mask = first ? hits : (0xffu ^ hits);
                 for (int j=0; j<8; ++j) {
-                    auto& entry = bank.experts[j];
+                    if (!(mask & (1u<<j))) continue;
+                    auto& entry = phase.experts[j];
                     entry.record = records[j];
                     entry.end = j+1;
                     std::copy_n(experts.factors(layer,ordered[j]),6,entry.factors);
                 }
-                {
+                if (!hits) {
                     QSA_RANGE("QSA.decode_group");
-                    check(launch_decode_group(bank,ranks.data(),scores,routed,compute));
+                    check(launch_decode_group(phase,ranks.data(),scores,routed,compute));
+                } else if (first) {
+                    QSA_RANGE("QSA.decode_resident");
+                    check(launch_decode_subset(phase,mask,compute));
+                } else {
+                    {
+                        QSA_RANGE("QSA.decode_missing");
+                        check(launch_decode_subset(phase,mask,compute));
+                    }
+                    QSA_RANGE("QSA.decode_scatter");
+                    check(launch_decode_scatter(bank.down,ranks.data(),scores,routed,compute));
                 }
             },stop);
         } else if (hybrid) {

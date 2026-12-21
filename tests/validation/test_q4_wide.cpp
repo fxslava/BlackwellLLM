@@ -79,11 +79,12 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
     std::string key;
     Step step{lookup,trace,state,0,false,true,{},0,key};
     std::vector<float> reference;
-    for (bool early : {false,true}) for (bool precleared : {false,true}) for (bool grouped : {false,true}) {
-        if (grouped && !early) continue;
+    for (bool early : {false,true}) for (bool precleared : {false,true}) for (int mode : {0,1,2}) {
+        if (mode && !early) continue;
         Cache::MigrationConfig cfg{};
-        cfg.group_decode = grouped;
-        cfg.async_route = grouped && precleared;
+        cfg.group_decode = mode!=0;
+        cfg.split_decode = mode==2;
+        cfg.async_route = mode!=0 && precleared;
         cfg.replicate = true;
         cfg.early_demand = early;
         cfg.precleared = precleared;
@@ -100,6 +101,14 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
                 }};
             ExclusiveExperts experts(source,8,cfg);
             for (int pass=0; pass<2; ++pass) {
+                if (cfg.split_decode && !experts.on_device(0,0)) {
+                    // Seed even ranks. A bad ID 0 tests the early sticky
+                    // flag surviving phase two, and ID 7 tests the tail.
+                    constexpr std::array<int,4> evens{0,2,4,6};
+                    constexpr std::array<float,4> weights{.25f,.25f,.25f,.25f};
+                    experts.begin_token(1);
+                    experts.dispatch(0,evens,weights,[](int,float,const uint8_t*) {});
+                }
                 ASSERT_EQ(cudaSuccess,cudaMemsetAsync(scratch.d_ptr,0xff,scratch.num_elements*sizeof(float)));
                 experts.begin_token(1);
                 const auto run = [&] {
@@ -115,6 +124,7 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
                     experts.cancel();
                 } else {
                     ASSERT_NO_THROW(run());
+                    if (cfg.split_decode) EXPECT_EQ(experts.stats().last_hit_mask,pass ? 0xffu : 0x55u);
                     std::vector<float> actual;
                     result.download(actual);
                     ASSERT_TRUE(std::isfinite(actual[0]));
