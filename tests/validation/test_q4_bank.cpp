@@ -381,8 +381,8 @@ TEST_F(Q4BankCuda, DecodeGroupMatchesEightNativeExpertsAndOrderedScatter) {
 TEST_F(Q4BankCuda, GpuResidencyMatchesOrderedDecodeAndPropagatesEarlyErrors) {
     using R = Nvfp4Record;
     constexpr int n = BankGroup::capacity, h = BankGroup::hidden, keys = 40*256;
-    constexpr int ids[n] = {0,2,17,68,92,190,224,255};
-    constexpr int slot[n] = {7,1,3,6,0,2,5,4};
+    static constexpr int ids[n] = {0,2,17,68,92,190,224,255};
+    static constexpr int slot[n] = {7,1,3,6,0,2,5,4};
     CudaVector<uint8_t> slots(16*R::stride);
     CudaVector<float> x(h), scales(n*R::scales), restored(2*n*h), pair(2*n*BankGroup::inner),
         down(n*h), routed(h), scores(n), ref_down(n*h), ref_routed(h);
