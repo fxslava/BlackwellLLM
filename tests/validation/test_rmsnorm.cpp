@@ -5,6 +5,7 @@
 // the bf16 grid (see rmsnorm.cu), so the reference replicates the rounding
 // exactly and the comparison can stay far below one bf16 ulp.
 #include <gtest/gtest.h>
+#include <cstring>
 #include <vector>
 #include <cuda_bf16.h>
 
@@ -145,6 +146,54 @@ TEST_F(Q4CudaHc, PerHeadSigmoidAndLegacySiluGateAfterNormalization) {
             auto bf = [](float v) { return __bfloat162float(__float2bfloat16_rn(v)); };
             const float q = bf(input[i] / float(std::sqrt(sum / width + 1.e-6)));
             EXPECT_EQ(rounded[i], bf(bf(q * gamma[j]) / (1.f + std::exp(-gate[i])))) << i;
+        }
+    }
+}
+
+TEST_F(Q4CudaHc, FusedProjectionsBitExactWithAndWithoutInjection) {
+    constexpr int h = 2048, d = 4*h, r = 256;
+    CudaVector<__nv_bfloat16> norm(d), down(r*d), up(d*r), inject(4*d);
+    CudaVector<float> x(d), z(d), low(r), high(d), mixed(h), gates(4);
+    auto weights = [](size_t count, unsigned seed) {
+        const auto values = test_utils::random_uniform(count, seed, -.04f, .04f);
+        std::vector<__nv_bfloat16> result(count);
+        for (size_t i = 0; i < count; ++i) result[i] = __float2bfloat16_rn(values[i]);
+        return result;
+    };
+    x.upload(test_utils::random_uniform(d, 1));
+    norm.upload(weights(d, 2));
+    down.upload(weights(r*d, 3));
+    up.upload(weights(d*r, 4));
+    inject.upload(weights(4*d, 5));
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+
+    HcRead op{1,h,r, {x,d}, {norm,d}, {down,r*d}, {up,d*r}, {inject,4*d},
+              {z,d}, {low,r}, {high,d}, {mixed,h}, {gates,4}};
+    for (bool with_injection : {true,false}) {
+        SCOPED_TRACE(with_injection);
+        if (!with_injection) {
+            op.inject = {};
+            op.injection = {};
+        }
+        ASSERT_EQ(launch_hc_read(op, stream, true), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        std::vector<float> expected_low, expected_gates, expected_mixed;
+        low.download(expected_low);
+        gates.download(expected_gates);
+        mixed.download(expected_mixed);
+        for (auto* buf : {&low, &gates, &high, &mixed})
+            ASSERT_EQ(cudaMemsetAsync(buf->d_ptr, 0xff, buf->num_elements*sizeof(float), stream),
+                      cudaSuccess);
+        ASSERT_EQ(launch_hc_read(op, stream, true, true), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        std::vector<float> actual;
+        low.download(actual);
+        EXPECT_EQ(0, std::memcmp(expected_low.data(), actual.data(), r*sizeof(float)));
+        mixed.download(actual);
+        EXPECT_EQ(0, std::memcmp(expected_mixed.data(), actual.data(), h*sizeof(float)));
+        if (with_injection) {
+            gates.download(actual);
+            EXPECT_EQ(0, std::memcmp(expected_gates.data(), actual.data(), 4*sizeof(float)));
         }
     }
 }
