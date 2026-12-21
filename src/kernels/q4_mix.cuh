@@ -62,7 +62,9 @@ struct HcRead {
 };
 
 // Native uses BF16-grid values in FP32 storage at each upstream BF16 boundary.
-[[nodiscard]] cudaError_t launch_hc_read(HcRead op, cudaStream_t stream, bool native = false) noexcept;
+// Fuse the two input projections and activations on the native decode shape.
+[[nodiscard]] cudaError_t launch_hc_read(HcRead op, cudaStream_t stream, bool native = false,
+                                         bool fuse = false) noexcept;
 
 // Disjoint FP32 [T,4,H] result = original x + [T,4] injection * [T,H] block.
 [[nodiscard]] cudaError_t launch_hc_join(MixView<const float> x, MixView<const float> block,

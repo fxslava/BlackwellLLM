@@ -114,7 +114,7 @@ struct Step {
         if (numpy) {
             portable::read(op);
             check(cudaGetLastError());
-        } else check(launch_hc_read(op, stream, native));
+        } else check(launch_hc_read(op, stream, native, graphs && graphs->fused(1)));
     }
 
     void join(const float* x, const float* block, const float* injection, float* y, int rows = 1, cudaStream_t stream = nullptr) const {
