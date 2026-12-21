@@ -1,5 +1,6 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "common/cuda_test_utils.h"
+#include "core/memory_pool.h"
 #include "core/q4_record.h"
 #include "kernels/bf16_linear.cuh"
 #include "kernels/q4_gemm.cuh"
@@ -375,6 +376,147 @@ TEST_F(Q4BankCuda, DecodeGroupMatchesEightNativeExpertsAndOrderedScatter) {
     input[h-1]=0.f;
     x.upload(input);
     ASSERT_NO_FATAL_FAILURE(run(0));
+}
+
+TEST_F(Q4BankCuda, GpuResidencyMatchesOrderedDecodeAndPropagatesEarlyErrors) {
+    using R = Nvfp4Record;
+    constexpr int n = BankGroup::capacity, h = BankGroup::hidden, keys = 40*256;
+    constexpr int ids[n] = {0,2,17,68,92,190,224,255};
+    constexpr int slot[n] = {7,1,3,6,0,2,5,4};
+    CudaVector<uint8_t> slots(16*R::stride);
+    CudaVector<float> x(h), scales(n*R::scales), restored(2*n*h), pair(2*n*BankGroup::inner),
+        down(n*h), routed(h), scores(n), ref_down(n*h), ref_routed(h);
+    CudaVector<int> flag(1), early(1), ranks(n), directory(keys);
+    CudaVector<BankGroup> provisional(1);
+    PinnedHostPool pinned(sizeof(ResidencyPacket)+keys*sizeof(int));
+    auto* packet = static_cast<ResidencyPacket*>(pinned.base());
+    auto* projected = reinterpret_cast<int*>(packet+1);
+    void* device = nullptr;
+    ASSERT_EQ(cudaSuccess,cudaHostGetDevicePointer(&device,pinned.base(),0));
+    auto* mapped = static_cast<ResidencyPacket*>(device);
+    ResidencyView view{reinterpret_cast<int*>(mapped+1),nullptr,mapped,slots.d_ptr,16,provisional.d_ptr};
+    BankGroup g{};
+    g.count=n;
+    g.input=x;
+    g.scales=scales;
+    g.restored=restored;
+    g.gate_up=pair;
+    g.down=down;
+    g.invalid=flag;
+    std::mt19937 rng(140);
+    std::vector<uint8_t> bytes(slots.num_elements);
+    for (int i=0;i<n;++i) {
+        auto& e=g.experts[i];
+        auto* record=bytes.data()+slot[i]*R::stride;
+        e.record=slots.d_ptr+slot[i]*R::stride;
+        e.end=i+1;
+        for (int p=0;p<3;++p) {
+            e.factors[2*p]=.0011f*(1+p+i);
+            e.factors[2*p+1]=.0043f*(3-p+i);
+        }
+        for (size_t j=0;j<R::packed;++j) record[j]=uint8_t(rng());
+        for (size_t j=0;j<R::scales;++j) record[R::packed+j]=uint8_t(1+rng()%56);
+        std::memcpy(record+R::pair_offset(0),e.factors,sizeof(e.factors));
+    }
+    slots.upload(bytes);
+    x.upload(test_utils::random_normal(h,103));
+    scores.upload({.341f,.245f,.174f,.112f,.060f,.040f,.021f,.007f});
+    portable::round_scores(scores);
+    ASSERT_EQ(cudaSuccess,cudaGetLastError());
+    ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+    NativeExpertGraphs native;
+    ASSERT_EQ(cudaSuccess,native.initialize(stream));
+    std::array<int,n> order{5,0,6,2,7,3,1,4};
+    auto ref=g;
+    ref.down=ref_down;
+    auto lookup=g;
+    lookup.invalid=early;
+    // The early producer may use only the table and record bytes.
+    for (auto& e:lookup.experts) e={};
+    const auto run=[&](unsigned hits, int layer=0, int bad=-1) {
+        SCOPED_TRACE(hits);
+        std::memset(packet,0xcc,sizeof(*packet));
+        if (!view.directory) {
+            std::fill_n(projected,256,-1);
+            for (int i=0;i<n;++i)
+                if (hits & (1u<<i)) projected[ids[i]]=slot[i];
+        }
+        if (bad>=0) {
+            const auto offset=slot[bad]*R::stride+R::packed+R::scales-1;
+            ASSERT_EQ(cudaSuccess,cudaMemsetAsync(slots.d_ptr+offset,0,1,stream));
+        }
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.down,0xff,n*h*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.invalid,0,sizeof(int),stream));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(lookup.invalid,0xff,sizeof(int),stream));
+        ASSERT_EQ(cudaSuccess,lookup_residency(view,lookup,ranks.d_ptr,layer,stream));
+        ASSERT_EQ(cudaSuccess,run_residents(view.group,stream));
+        // All hits leave just the sticky check and ordered scatter.
+        const unsigned terminal=255u^hits;
+        ASSERT_EQ(cudaSuccess,native.replay(g,terminal,true,order.data(),scores,routed,stream,early.d_ptr));
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+        EXPECT_EQ(packet->hits,hits);
+        unsigned miss=0;
+        for (int i=0;i<n;++i) {
+            const bool hit=(hits & (1u<<i))!=0;
+            EXPECT_EQ(packet->slots[i],hit ? slot[i] : -1);
+            if (!hit) {
+                EXPECT_EQ(packet->missing[miss],i);
+                ++miss;
+            }
+        }
+        EXPECT_EQ(packet->count,miss);
+        std::vector<int> status;
+        early.download(status);
+        EXPECT_EQ(status[0],int(bad>=0 && !(terminal & (1u<<bad))));
+        flag.download(status);
+        EXPECT_EQ(status[0],int(bad>=0));
+        if (bad<0) {
+            same_bytes(ref_down,down);
+            same_bytes(ref_routed,routed);
+        } else {
+            slots.upload(bytes);
+            ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+        }
+    };
+    for (int pass=0;pass<2;++pass) {
+        std::reverse(order.begin(),order.end());
+        std::vector<int> top(n);
+        for (int i=0;i<n;++i) top[order[i]]=ids[i];
+        ranks.upload(top);
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+        ASSERT_EQ(cudaSuccess,launch_decode_group(ref,order.data(),scores,ref_routed,stream));
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+        for (unsigned hits : {0u,255u,0x80u,0x21u,0x49u,0xaau,0xd3u,0x7eu,0xfeu})
+            ASSERT_NO_FATAL_FAILURE(run(hits));
+    }
+    ASSERT_NO_FATAL_FAILURE(run(0x80,0,7)); // bad resident, valid terminal
+    ASSERT_NO_FATAL_FAILURE(run(0x7f,0,7)); // valid residents, bad terminal
+    ASSERT_NO_FATAL_FAILURE(run(0xff,0,7)); // bad resident, scatter only
+    ASSERT_NO_FATAL_FAILURE(run(0x80));     // clean retry
+
+    // Seed a second layer. The preceding eight reservations retire even
+    // ranks and retain four unrelated hits. Check the entire inverse map.
+    view.directory=directory.d_ptr;
+    std::vector<int> expected(keys,-1);
+    for (int i=0;i<n;++i) {
+        expected[256+ids[i]]=slot[i];
+        if (i%2) expected[32+i]=8+i;
+    }
+    std::copy(expected.begin(),expected.end(),projected);
+    ASSERT_NO_FATAL_FAILURE(run(0));
+    for (int i=0;i<n;++i) {
+        const int key=32+i;
+        const int victim=i%2 ? key : 256+ids[i];
+        projected[3*i]=victim;
+        projected[3*i+1]=key;
+        projected[3*i+2]=expected[victim];
+        expected[victim]=-1;
+        expected[key]=projected[3*i+2];
+    }
+    ASSERT_NO_FATAL_FAILURE(run(0xaa,1));
+    std::vector<int> actual;
+    directory.download(actual);
+    EXPECT_EQ(actual,expected);
 }
 
 TEST_F(Q4BankCuda, RaggedExpertTailsAndStickyFailure) {
