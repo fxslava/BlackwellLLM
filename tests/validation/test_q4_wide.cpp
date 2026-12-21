@@ -3,6 +3,7 @@
 #include "core/q4_generation.h"
 #include "common/moe_fixture.h"
 #include <cmath>
+#include <limits>
 #include <cstring>
 
 namespace {
@@ -61,6 +62,41 @@ TEST_F(Q4WideCuda, PinnedRoutePreservesEveryGenerationAndBudget) {
             EXPECT_EQ(0,std::memcmp(&actual,&input,sizeof(input)));
             experts.validate_route(actual.ids,actual.scores);
         }
+    }
+}
+
+TEST_F(Q4WideCuda, MirroredRouterPublishesEveryRankIncludingInvalidRows) {
+    using namespace decoder_detail;
+    using namespace blackwell::moe;
+    using Row = ExclusiveExperts::Route;
+    PinnedHostPool pinned(sizeof(Row));
+    void* device = nullptr;
+    ASSERT_EQ(cudaSuccess,cudaHostGetDevicePointer(&device,pinned.base(),0));
+    CudaVector<float> logits(256), scores(8);
+    CudaVector<int> ids(8);
+    NativeGraphs table(18,nullptr,logits.d_ptr,static_cast<int*>(device));
+    const auto issue = [&](cudaStream_t s) {
+        check(launch_mapped_top8(logits,ids,scores,table.mirror(),s));
+    };
+    table.run(Region::router,0,issue);
+    table.upload();
+    for (unsigned seed : {1u,2u,0u,3u}) {
+        auto input = test_utils::random_uniform(256,seed,-8.f,8.f);
+        if (!seed) input[18] = std::numeric_limits<float>::infinity();
+        logits.upload(input);
+        Row ref{}, actual{};
+        ASSERT_EQ(cudaSuccess,launch_router_topk(logits,ids,scores,1,256,8));
+        ASSERT_EQ(cudaSuccess,cudaMemcpy(ref.ids.data(),ids.d_ptr,8*sizeof(int),cudaMemcpyDeviceToHost));
+        ASSERT_EQ(cudaSuccess,cudaMemcpy(ref.scores.data(),scores.d_ptr,8*sizeof(float),cudaMemcpyDeviceToHost));
+        test_utils::poison(ids);
+        test_utils::poison(scores);
+        std::memset(pinned.base(),0x55,sizeof(Row));
+        table.run(Region::router,0,issue);
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+        ASSERT_EQ(std::memcmp(&ref,pinned.base(),sizeof(Row)),0);
+        ASSERT_EQ(cudaSuccess,cudaMemcpy(actual.ids.data(),ids.d_ptr,8*sizeof(int),cudaMemcpyDeviceToHost));
+        ASSERT_EQ(cudaSuccess,cudaMemcpy(actual.scores.data(),scores.d_ptr,8*sizeof(float),cudaMemcpyDeviceToHost));
+        ASSERT_EQ(std::memcmp(&ref,&actual,sizeof(Row)),0);
     }
 }
 

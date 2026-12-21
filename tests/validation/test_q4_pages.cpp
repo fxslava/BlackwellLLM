@@ -625,6 +625,13 @@ TEST_F(Q4CudaPages, IndexGraphReplaysPoolAndRankBoundariesExactly) {
         constexpr int ring_rows = 3*16;
         CudaVector<BF> q_norm(128), k_norm(128), ring(1024*ring_rows);
         CudaVector<int> ids(2051), position(1);
+        // Nonzero, nonuniform normalization weights exercise the RoPE and
+        // score paths, including selection across multiple complete groups.
+        std::vector<BF> norms;
+        for (auto v : test_utils::random_uniform(128,321,.5f,1.5f)) norms.emplace_back(v);
+        q_norm.upload(norms);
+        std::reverse(norms.begin(),norms.end());
+        k_norm.upload(norms);
         proj.upload(test_utils::random_uniform(640,123));
         const auto initial_keys = test_utils::random_uniform(groups*128,456);
         const auto initial_tail = test_utils::random_uniform(384,789);
