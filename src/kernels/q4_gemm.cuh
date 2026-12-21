@@ -114,13 +114,14 @@ class NativeExpertGraphs {
     cudaStream_t stream_ = nullptr;
     void* device_ = nullptr;
     bool ready_ = false;
+    bool inline_scales_ = false;
 public:
     static constexpr size_t device_bytes = 448;
     NativeExpertGraphs() = default;
     NativeExpertGraphs(const NativeExpertGraphs&) = delete;
     NativeExpertGraphs& operator=(const NativeExpertGraphs&) = delete;
     ~NativeExpertGraphs();
-    [[nodiscard]] cudaError_t initialize(cudaStream_t stream) noexcept;
+    [[nodiscard]] cudaError_t initialize(cudaStream_t stream, bool inline_scales = false) noexcept;
     [[nodiscard]] cudaError_t replay(BankGroup group, unsigned mask, bool terminal,
                                      const int* host_ranks, const float* device_scores,
                                      float* routed, cudaStream_t stream) noexcept;

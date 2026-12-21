@@ -115,7 +115,7 @@ public:
             size_t before, after, total;
             CUDA_CHECK_THROW(cudaMemGetInfo(&before,&total));
             batch_->native = std::make_unique<NativeExpertGraphs>();
-            CUDA_CHECK_THROW(batch_->native->initialize(batch_->compute));
+            CUDA_CHECK_THROW(batch_->native->initialize(batch_->compute,config.inline_scales));
             CUDA_CHECK_THROW(cudaMemGetInfo(&after,&total));
             std::fprintf(stderr,"[expert-memory] free_delta_bytes=%lld\n",
                          static_cast<long long>(before)-static_cast<long long>(after));
