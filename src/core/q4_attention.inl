@@ -74,14 +74,23 @@ void graph_full(const float* x, float* result, Scratch tmp) const {
         const auto region = radix ? (pool ? Region::attentionLongPool : Region::attentionLong)
                                   : (pool ? Region::attentionPool : Region::attention);
         graphs->run(region,layer,[&](cudaStream_t stream) {
-            project({base,"q_proj"},x,qg,D,H,1,stream);
-            project({base,"k_proj"},x,k,512,H,1,stream);
-            project({base,"v_proj"},x,v,512,H,1,stream);
-            launch_qg_split_batched(qg,q,gate,16,256,1,stream);
-            check(cudaGetLastError());
+            if (graphs->fused(16)) {
+                check(decode_projections(x,
+                    weight({base,"q_proj"},D*H,true).data,
+                    weight({base,"k_proj"},512*H,true).data,
+                    weight({base,"v_proj"},512*H,true).data,
+                    weight({base,"indexer.index_qk_proj"},640*H,true).data,
+                    q,gate,k,v,iqk,stream));
+            } else {
+                project({base,"q_proj"},x,qg,D,H,1,stream);
+                project({base,"k_proj"},x,k,512,H,1,stream);
+                project({base,"v_proj"},x,v,512,H,1,stream);
+                launch_qg_split_batched(qg,q,gate,16,256,1,stream);
+                check(cudaGetLastError());
+            }
             check(decode_qk(q,weight({base,"q_norm.weight"},256).data,16,pos,stream));
             check(decode_qk(k,weight({base,"k_norm.weight"},256).data,2,pos,stream));
-            project({base,"indexer.index_qk_proj"},x,iqk,640,H,1,stream);
+            if (!graphs->fused(16)) project({base,"indexer.index_qk_proj"},x,iqk,640,H,1,stream);
             check(decode_indexer({0,1,c,{iqk,640},
                 weight({base,"indexer.q_layernorm.weight"},128),
                 weight({base,"indexer.k_layernorm.weight"},128),

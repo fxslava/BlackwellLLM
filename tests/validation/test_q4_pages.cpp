@@ -1,6 +1,9 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "common/cuda_test_utils.h"
 #include "kernels/kv_int8.cuh"
+#include "kernels/bf16_linear.cuh"
+#include "kernels/full_attention.cuh"
+#include "kernels/q4_wide.h"
 #include "kernels/q4_indexer.cuh"
 #include "kernels/q4_paged_attention.cuh"
 #include <cstring>
@@ -13,6 +16,38 @@ using namespace blackwell::kv;
 using namespace blackwell::qwen4;
 using BF = __nv_bfloat16;
 using Q4CudaPages = test_utils::CudaStreamTest;
+
+TEST_F(Q4CudaPages, FusedAttentionProjectionsMatchSeparateGEMVsAndGateSplit) {
+    constexpr int width = 2048, rows = 8192 + 512 + 512 + 640;
+    CudaVector<float> x(width), reference(rows), actual(rows), qg(8192);
+    CudaVector<BF> weights(rows*width);
+    x.upload(test_utils::random_uniform(width, 319));
+    std::vector<BF> host(rows*width);
+    unsigned seed = 907;
+    for (auto& value : host) {
+        seed = 1664525u * seed + 1013904223u;
+        value = BF((int(seed >> 16) - 32768) / 65536.f);
+    }
+    weights.upload(host);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    auto* w = weights.d_ptr;
+    auto* ref = reference.d_ptr;
+    launch_bf16_gemv_batched(w,x,qg,8192,width,1,stream,true);
+    launch_qg_split_batched(qg,ref,ref+4096,16,256,1,stream);
+    launch_bf16_gemv_batched(w+8192*width,x,ref+8192,512,width,1,stream,true);
+    launch_bf16_gemv_batched(w+8704*width,x,ref+8704,512,width,1,stream,true);
+    launch_bf16_gemv_batched(w+9216*width,x,ref+9216,640,width,1,stream,true);
+    ASSERT_EQ(cudaSuccess, cudaGetLastError());
+    auto* dst = actual.d_ptr;
+    ASSERT_EQ(cudaSuccess, cudaMemsetAsync(dst,0xff,rows*sizeof(float),stream));
+    ASSERT_EQ(cudaSuccess, decode_projections(x,w,w+8192*width,w+8704*width,w+9216*width,
+        dst,dst+4096,dst+8192,dst+8704,dst+9216,stream));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    std::vector<float> a, b;
+    reference.download(a);
+    actual.download(b);
+    EXPECT_EQ(0, std::memcmp(a.data(),b.data(),rows*sizeof(float)));
+}
 
 Int8Row reference_pack(const BF* src) {
     Int8Row row{};

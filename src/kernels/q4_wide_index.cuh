@@ -40,6 +40,47 @@ cudaError_t connected_indexer(Indexer op, bool tiled) {
     }
 }
 
+namespace {
+// Four independent projections use the same normalized input. Preserve
+// half_gemv_warp_kernel lane assignments, accumulation, shuffle tree and
+// rounding. A Q/G head's two 256-row halves go straight to their consumers.
+__global__ void qsa_project(const float* __restrict__ x, const __nv_bfloat16* qg_weight,
+        const __nv_bfloat16* k_weight, const __nv_bfloat16* v_weight, const __nv_bfloat16* index_weight,
+        float* q, float* gate, float* k, float* v, float* index) {
+    constexpr int width = 2048;
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int lane = threadIdx.x % 32;
+    const auto* w = row < 8192 ? qg_weight + row * width :
+                    row < 8704 ? k_weight + (row - 8192) * width :
+                    row < 9216 ? v_weight + (row - 8704) * width :
+                                 index_weight + (row - 9216) * width;
+    float dot = 0.f;
+    #pragma unroll 16
+    for (int j = lane; j < width; j += 32)
+        dot += __bfloat162float(w[j]) * x[j];
+    #pragma unroll
+    for (int offset = 16; offset; offset /= 2)
+        dot += __shfl_down_sync(0xffffffffu, dot, offset);
+    if (!lane) {
+        const float value = bf16(dot);
+        if (row < 8192) {
+            float* dst = (row & 256) ? gate : q;
+            dst[(row / 512) * 256 + row % 256] = value;
+        } else if (row < 8704) k[row - 8192] = value;
+        else if (row < 9216) v[row - 8704] = value;
+        else index[row - 9216] = value;
+    }
+}
+} // namespace
+
+cudaError_t decode_projections(const float* x, const __nv_bfloat16* qg_weight,
+        const __nv_bfloat16* k_weight, const __nv_bfloat16* v_weight, const __nv_bfloat16* index_weight,
+        float* q, float* gate, float* k, float* v, float* index, cudaStream_t stream) {
+    qsa_project<<<(8192+512+512+640)/8,256,0,stream>>>(
+        x,qg_weight,k_weight,v_weight,index_weight,q,gate,k,v,index);
+    return cudaGetLastError();
+}
+
 cudaError_t decode_qk(float* data, const __nv_bfloat16* norm, int heads,
                       const int* position, cudaStream_t stream) {
     launch_grouped_rmsnorm_fp32(data,data,norm,heads,1,256,1e-6f,stream,true);

@@ -19,6 +19,11 @@ cudaError_t connected_indexer(Indexer, bool tiled);
 // Internal single-query graph launchers. The owner validates position on
 // the host before staging one immutable device word for the entire step.
 // The selected graph must match pool=(p%4==3), radix=(p>=4096).
+// Fixed BF16 matrices of width 2048 and heights 8192, 512, 512, 640.
+// Disjoint FP32 result rows of lengths 4096, 4096, 512, 512 and 640.
+cudaError_t decode_projections(const float* x, const __nv_bfloat16* qg_weight,
+    const __nv_bfloat16* k_weight, const __nv_bfloat16* v_weight, const __nv_bfloat16* index_weight,
+    float* q, float* gate, float* k, float* v, float* index, cudaStream_t stream);
 cudaError_t decode_qk(float*, const __nv_bfloat16*, int heads, const int* position, cudaStream_t);
 cudaError_t decode_indexer(Indexer, const int* position, bool pool, bool radix, cudaStream_t);
 cudaError_t decode_append(const float* k, const float* v, __nv_bfloat16* ring, int rows,
