@@ -260,6 +260,38 @@ TEST_F(Q4CudaPinned, DeferredReplicaTagsStayPrivateThroughStatusAndAbort) {
     EXPECT_EQ(cache.stats().last_hit_mask,0u);
 }
 
+TEST_F(Q4CudaPinned, MixedDeferredErrorInvalidatesBothPhasesBeforeRetry) {
+    Bank bank;
+    ExpertCache::MigrationConfig cfg{};
+    cfg.direct_budget = bank_bytes;
+    cfg.replicate = cfg.early_demand = cfg.group_decode = cfg.defer_status = true;
+    cfg.split_decode = cfg.query_demand = true;
+    ExpertCache cache(bank.source(),8,cfg);
+    std::array<int,56> status{};
+    unsigned seen = 0;
+    auto issue = [&](std::array<int,8> ids) {
+        cache.begin_token(1);
+        cache.migrate(0,ids,stream,{}, {},{},{},[] {},
+            [](std::span<const uint8_t* const>){},
+            [&](std::span<const uint8_t* const>,unsigned hits) {
+                EXPECT_EQ(seen,0u);
+                seen = hits;
+            });
+    };
+    issue({0,1,2,3,4,5,6,7});
+    cache.finish_group(status);
+    issue({1,2,3,4,5,6,7,8});
+    EXPECT_EQ(seen,127u);
+    EXPECT_TRUE(cache.pending_group());
+    status.back() = 1;
+    EXPECT_THROW(cache.finish_group(status),std::runtime_error);
+    EXPECT_EQ(cache.free_slots(),8u);
+    status.back() = 0;
+    issue({1,2,3,4,5,6,7,8});
+    cache.finish_group(status);
+    EXPECT_EQ(cache.stats().last_hit_mask,0u);
+}
+
 TEST_F(Q4CudaPinned, SplitCancellationDrainsResidentReadersAndIncomingDma) {
     Bank bank;
     ExpertCache::MigrationConfig cfg{};
