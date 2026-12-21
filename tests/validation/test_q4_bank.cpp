@@ -104,6 +104,16 @@ TEST_F(Q4BankCuda, DecodeGraphRebindsSlotsScratchAndPermutation) {
         ASSERT_NO_FATAL_FAILURE(equal(ref_pair,g.gate_up));
         ASSERT_NO_FATAL_FAILURE(equal(ref_down,g.down));
         ASSERT_NO_FATAL_FAILURE(equal(ref,dst));
+        // A terminal inline projection must never consume the old scale workspace.
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.scales,0xff,n*R::scales*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.gate_up,0xff,2*n*inner*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.down,0xff,n*h*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(dst,0xff,h*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,fused.replay(g,255,true,order.data(),prob,dst,stream));
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+        ASSERT_NO_FATAL_FAILURE(equal(ref_pair,g.gate_up));
+        ASSERT_NO_FATAL_FAILURE(equal(ref_down,g.down));
+        ASSERT_NO_FATAL_FAILURE(equal(ref,dst));
         EXPECT_EQ(cudaErrorInvalidValue,native.replay(g,255,true,duplicate.data(),prob,dst,stream));
         EXPECT_EQ(cudaErrorInvalidValue,native.replay(g,255,true,order.data(),prob,dst,nullptr));
         ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.down,0xff,n*h*sizeof(float),stream));
