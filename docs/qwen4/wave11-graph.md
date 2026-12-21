@@ -3,8 +3,8 @@
 Enable `MigrationConfig::graph_decode` with grouped, unsplit GPU decode. The
 default stays off. Each expert owner instantiates and uploads one six-node
 linear CUDA graph on its nonblocking compute stream during setup. Inert
-construction arguments are never launched. Prefill and migration stay
-outside the graph.
+construction arguments are never launched. Multirow prefill and migration stay
+outside the graph. A one-row prefill tail uses the single-row path.
 
 Each call validates the group and rank permutation, then refreshes all six
 kernel nodes. This copies the current slot pointers, scale factors, scratch,
@@ -12,8 +12,9 @@ status, probabilities, output addresses and rank order into kernel arguments.
 The original scale expansion, quantization, projection and ordered scatter
 kernels run with unchanged dimensions. The graph launch uses the same stream
 between the existing dependency and last-use events. A patch error prevents
-launch. A retry patches all nodes. The existing joined sticky status still
-governs publication. The owner drains the stream before destruction.
+launch. A retry patches all nodes. The joined sticky status still gates transaction output.
+Immediate groups can install replica tags after the stream join and before
+status verification. Failure discards them. Deferred groups check first. The owner drains the stream before destruction.
 
 For 40 full groups per token the expected submission change is 240 direct
 kernel launches replaced by 240 parameter updates and 40 graph launches.

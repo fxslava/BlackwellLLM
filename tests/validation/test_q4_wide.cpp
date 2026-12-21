@@ -84,18 +84,23 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
     std::string key;
     Step step{lookup,trace,state,0,false,true,{},0,key};
     std::vector<float> reference;
-    for (bool early : {false,true}) for (bool precleared : {false,true}) for (int mode : {0,1,2}) {
+    for (bool early : {false,true}) for (bool precleared : {false,true}) for (int mode : {0,1,2,3,4}) {
         if (mode && !early) continue;
         Cache::MigrationConfig cfg{};
         cfg.group_decode = mode!=0;
-        cfg.split_decode = mode==2;
+        cfg.split_decode = mode==2 || mode==3;
+        cfg.defer_status = mode>=3;
+        cfg.early_shared = cfg.defer_status && precleared;
+        cfg.query_demand = cfg.defer_status;
         cfg.async_route = mode!=0 && precleared;
         cfg.skip_merge_clear = mode!=0 && precleared;
         cfg.replicate = true;
         cfg.early_demand = early;
         cfg.precleared = precleared;
         for (size_t bad : {0u,7u,8u}) {
-            Cache::Preload source{8,8,Record::raw,8*Record::stride,
+            // Two layers keep layer zero nonterminal for deferred status.
+            const size_t records = cfg.defer_status ? 16 : 8;
+            Cache::Preload source{records,8,Record::raw,records*Record::stride,
                 [bad](size_t id,std::span<uint8_t> record) {
                     test_utils::fill_cpu_expert(record,id%2==0);
                     if (id == bad) {
@@ -119,15 +124,27 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
                 experts.begin_token(1);
                 const auto run = [&] {
                     step.ffn(x.d_ptr,result.d_ptr,experts,{{scratch.d_ptr,scratch.num_elements}});
+                    if (!cfg.defer_status) return;
+                    EXPECT_THROW((void)experts.free_slots(),std::logic_error);
+                    if (bad < 8) {
+                        // Enter another route with no diagnostic callback.
+                        // It must reject the previous GPU status before any
+                        // new lease is granted, even on a mixed hit batch.
+                        step.ffn(x.d_ptr,result.d_ptr,experts,{{scratch.d_ptr,scratch.num_elements}});
+                    } else {
+                        experts.finish_pending({});
+                    }
                 };
                 if (bad < 8) {
                     try {
                         run();
-                        FAIL() << "invalid expert reached the residual";
+                        FAIL() << "invalid expert escaped status verification";
                     } catch (const std::runtime_error& error) {
-                        ASSERT_STREQ(error.what(),"Invalid Q4 expert batch");
+                        ASSERT_STREQ(error.what(),cfg.defer_status ?
+                                     "Invalid deferred expert batch" : "Invalid Q4 expert batch");
                     }
                     experts.cancel();
+                    EXPECT_EQ(experts.free_slots(),8u);
                 } else {
                     ASSERT_NO_THROW(run());
                     if (cfg.split_decode) EXPECT_EQ(experts.stats().last_hit_mask,pass ? 0xffu : 0x55u);
