@@ -21,9 +21,11 @@ class NativeGraphs {
     unsigned mask_;
     size_t before_ = 0;
     const int* position_;
+    int* mirror_;
     cudaStream_t capture_ = nullptr;
     bool building_ = true;
     const float* first_;
+    const float* second_ = nullptr;
     int plane_ = 0;
     size_t graphs_ = 0, nodes_ = 0;
     double capture_ms_ = 0, instantiate_ms_ = 0, upload_ms_ = 0;
@@ -36,8 +38,8 @@ class NativeGraphs {
     };
 
 public:
-    NativeGraphs(unsigned mask, const int* position, const float* first)
-        : mask_(mask), position_(position), first_(first) {
+    NativeGraphs(unsigned mask, const int* position, const float* first, int* mirror = nullptr)
+        : mask_(mask), position_(position), mirror_(mirror), first_(first) {
         size_t total;
         CUDA_CHECK_THROW(cudaMemGetInfo(&before_,&total));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&capture_,cudaStreamNonBlocking));
@@ -49,13 +51,19 @@ public:
         for (auto handle : exec_) if (handle) cudaGraphExecDestroy(handle);
         cudaStreamDestroy(capture_);
     }
+    int* mirror() const { return mirror_; }
     bool hc() const { return mask_ & 1; }
     bool shared() const { return mask_ & 2; }
     bool experts() const { return mask_ & 4; }
     bool attention() const { return mask_ & 8; }
     bool building() const { return building_; }
     const int* position() const { return position_; }
-    void select(const float* pending) { plane_ = pending != first_; }
+    void select(const float* pending) {
+        if (building_ && pending != first_ && !second_) second_ = pending;
+        if (!pending || (pending != first_ && pending != second_))
+            throw std::logic_error("Stale native graph state");
+        plane_ = pending != first_;
+    }
 
     template<class Emit>
     void run(Region region, int layer, Emit&& emit) {
@@ -65,6 +73,7 @@ public:
         if (building_ && plane_ && !rotates) return;
         auto& handle = exec_.at(((rotates ? plane_ : 0)*layers+layer)*regions+int(region));
         if (!building_) {
+            if (!handle) throw std::logic_error("Missing native graph binding");
             CUDA_CHECK_THROW(cudaGraphLaunch(handle,nullptr));
             return;
         }
@@ -91,6 +100,7 @@ public:
     }
 
     void upload() {
+        if (!building_) throw std::logic_error("Native graphs already uploaded");
         const auto start = Clock::now();
         for (auto handle : exec_) if (handle) CUDA_CHECK_THROW(cudaGraphUpload(handle,capture_));
         CUDA_CHECK_THROW(cudaStreamSynchronize(capture_));

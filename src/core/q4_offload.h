@@ -159,16 +159,27 @@ public:
 
     // Top-8 writes adjacent IDs and scores on the legacy stream. The host
     // needs both before issuing leases or launching a resident rank.
+    int* route_mirror() const {
+        if (!batch_ || !batch_->visible || batch_->early_shared)
+            throw std::logic_error("Invalid mapped route owner");
+        void* mirror = nullptr;
+        CUDA_CHECK_THROW(cudaHostGetDevicePointer(&mirror,batch_->route.base(),0));
+        if (!mirror) throw std::runtime_error("Missing mapped route address");
+        return static_cast<int*>(mirror);
+    }
     void read_route(Route& out, const int* ids) { read_route(out,ids,[] {}); }
     template<class Prepare>
-    void read_route(Route& out, const int* ids, Prepare&& prepare) {
+    void read_route(Route& out, const int* ids, Prepare&& prepare, bool mirrored = false) {
         if (!batch_ || !batch_->visible) {
             CUDA_CHECK_THROW(cudaMemcpy(&out,ids,sizeof(out),cudaMemcpyDeviceToHost));
             return;
         }
         try {
-            CUDA_CHECK_THROW(cudaMemcpyAsync(batch_->route.base(),ids,sizeof(out),
-                                            cudaMemcpyDeviceToHost,nullptr));
+            // The optional graph writes this row directly. Both paths use
+            // the same producer event before the first CPU load and reuse.
+            if (!mirrored)
+                CUDA_CHECK_THROW(cudaMemcpyAsync(batch_->route.base(),ids,sizeof(out),
+                                                cudaMemcpyDeviceToHost,nullptr));
             CUDA_CHECK_THROW(cudaEventRecord(batch_->visible,nullptr));
             // The route row is immutable in pinned memory after the event.
             // Independent kernels on the producer stream can follow the copy

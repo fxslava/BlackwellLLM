@@ -16,4 +16,9 @@ inline constexpr int kMaxRouterExperts = 1024;
     const float* logits, int* expert_ids, float* scores,
     int num_tokens, int num_experts, int top_k, cudaStream_t stream = nullptr) noexcept;
 
+// Single-row decode only. mirror is a separate mapped, 64-byte pinned row.
+// Wait for the stream's visibility event before any host access.
+[[nodiscard]] cudaError_t launch_mapped_top8(const float* logits, int* ids,
+    float* scores, int* mirror, cudaStream_t stream) noexcept;
+
 } // namespace blackwell::moe

@@ -63,10 +63,11 @@ private:
             unsigned mask, ExclusiveExperts& experts, const WeightLookup& weights, float scale) {
         if (running_ || !healthy_ || arithmetic_!=Arithmetic::bf16 || !batched_ ||
             prompt_chunk_<=8 || !experts.mapped_status() || !experts.skip_merge_clear() ||
-            state_.path()!=QsaPath::pointer || mask>15)
+            state_.path()!=QsaPath::pointer || mask>31 || ((mask&16) && !(mask&2)))
             throw std::logic_error("Unsupported graph session");
         auto graphs = std::make_unique<decoder_detail::NativeGraphs>(mask,
-            reinterpret_cast<int*>(rows_.get()+row),state_.recurrent(0));
+            reinterpret_cast<int*>(rows_.get()+row),state_.recurrent(0),
+            (mask & 16) ? experts.route_mirror() : nullptr);
         const uint32_t dummy = 0;
         state_.bind_planes([&] {
             graphs->select(state_.recurrent(0));

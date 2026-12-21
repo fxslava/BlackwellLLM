@@ -393,7 +393,9 @@ struct Step {
         QSA_RANGE("QSA.router");
         Mlp m(tmp,rows);
         project({"mlp.","gate"},x,m.logits,256,H,rows,stream);
-        check(moe::launch_router_topk(m.logits,m.ids,m.scores,rows,256,8,stream));
+        if (graphs && graphs->mirror())
+            check(moe::launch_mapped_top8(m.logits,m.ids,m.scores,graphs->mirror(),stream));
+        else check(moe::launch_router_topk(m.logits,m.ids,m.scores,rows,256,8,stream));
     }
 
     void ffn(const float* x, float* result, ExclusiveExperts& experts, Scratch tmp, int rows = 1, bool group = true) const {
@@ -466,7 +468,7 @@ struct Step {
                 QSA_RANGE("QSA.prepare_shared");
                 prepare_scores();
                 prepared = true;
-            });
+            },graphs && graphs->mirror());
         }
         experts.finish_pending(stop);
         if (!early) prepare_scores();

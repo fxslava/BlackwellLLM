@@ -17,10 +17,10 @@ __device__ float warp_max(float x) {
 
 // One warp owns a token. Each lane keeps a strided subset of logits in
 // registers, so each pass for the next best expert needs no global reread.
-template<int Items>
+template<int Items, bool Mirror = false>
 __global__ void router_topk(const float* __restrict__ logits,
                             int* __restrict__ ids, float* __restrict__ scores,
-                            int experts, int k) {
+                            int experts, int k, int* mirror = nullptr) {
     const int lane = threadIdx.x;
     logits += size_t(blockIdx.x) * experts;
     ids += size_t(blockIdx.x) * k;
@@ -41,6 +41,10 @@ __global__ void router_topk(const float* __restrict__ logits,
         for (int r = lane; r < k; r += kWarp) {
             ids[r] = -1;
             scores[r] = 0.0f;
+            if constexpr (Mirror) {
+                mirror[r] = -1;
+                mirror[k+r] = __float_as_int(0.f);
+            }
         }
         return;
     }
@@ -81,11 +85,23 @@ __global__ void router_topk(const float* __restrict__ logits,
     }
 
     // Each lane reads only the ranks it just wrote.
-    for (int r = lane; r < k; r += kWarp)
+    for (int r = lane; r < k; r += kWarp) {
         scores[r] /= selected;
+        if constexpr (Mirror) {
+            mirror[r] = ids[r];
+            mirror[k+r] = __float_as_int(scores[r]);
+        }
+    }
 }
 
 } // namespace
+
+cudaError_t launch_mapped_top8(const float* logits, int* ids, float* scores,
+                                int* mirror, cudaStream_t stream) noexcept {
+    if (!logits || !ids || !scores || !mirror) return cudaErrorInvalidValue;
+    router_topk<8,true><<<1,kWarp,0,stream>>>(logits,ids,scores,256,8,mirror);
+    return cudaGetLastError();
+}
 
 cudaError_t launch_router_topk(const float* logits, int* expert_ids, float* scores,
                                int num_tokens, int num_experts, int top_k,

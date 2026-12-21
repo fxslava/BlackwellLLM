@@ -252,10 +252,11 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     plan.attention_backend=requested_backend==A::automatic ? A::reference : requested_backend;
     plan.tensor=plan.attention_backend==A::tensor_core;
     plan.native_graphs=p.native_graphs;
-    require(!p.native_graphs || (p.native_graphs<=15 && managed && !plan.tensor &&
+    require(!p.native_graphs || (p.native_graphs<=31 && (!(p.native_graphs&16) || (p.native_graphs&2)) &&
+            managed && !plan.tensor &&
             p.split_decode && p.mapped_status && p.async_route && p.defer_status && p.skip_merge_clear &&
             !p.early_shared && !p.dynamic_budget && plan.schedule==Execution::gpu),
-            "Native graphs require mapped11 split GPU decode with fixed wide RAM reference attention");
+            "Native graphs require mapped11 split GPU decode with fixed wide RAM reference attention. Mapped route needs router capture");
     require(!plan.tensor || plan.prefill_mode==PrefillMode::wide, "Tensor attention requires wide prefill");
     require(p.reserve_mib>0 && p.reserve_mib<=65536,"Invalid GPU reserve");
     plan.reserve_mib=p.reserve_mib;

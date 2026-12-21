@@ -71,6 +71,7 @@ void print_usage(const char* exe) {
         "  --mapped-status\n"
         "  --early-shared\n"
         "  --graph-decode\n"
+        "  --native-graphs MASK  mapped11 bits 1 HC/GDN, 2 router/shared, 4 experts, 8 attention, 16 mapped route (needs 2)\n"
         "  --split-decode  --skip-merge-clear\n"
         "  --async-route  --defer-status\n"
         "  --expert-storage staged|pinned  --pinned-mib N (includes all session pools)\n"
@@ -212,7 +213,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
             }
             else if (name == "--native-graphs") {
                 auto mask = count();
-                if (!mask || mask > 15) bad_usage("--native-graphs expects 1..15");
+                if (!mask || mask > 31) bad_usage("--native-graphs expects 1..31");
                 q.native_graphs = static_cast<unsigned>(mask);
             }
             else if (name == "--graph-decode") {

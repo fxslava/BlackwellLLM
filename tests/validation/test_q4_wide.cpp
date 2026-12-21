@@ -64,6 +64,31 @@ TEST_F(Q4WideCuda, PinnedRoutePreservesEveryGenerationAndBudget) {
     }
 }
 
+TEST_F(Q4WideCuda, NativeGraphsUnwindCaptureAndRejectStaleState) {
+    using namespace decoder_detail;
+    CudaVector<float> planes(3);
+    NativeGraphs table(1,nullptr,planes.d_ptr);
+    const auto emit = [&](cudaStream_t s) {
+        check(cudaMemsetAsync(planes.d_ptr,0,sizeof(float),s));
+    };
+    EXPECT_THROW(table.run(Region::front,0,[&](cudaStream_t s) {
+        emit(s);
+        throw std::runtime_error("injected capture failure");
+    }),std::runtime_error);
+    table.run(Region::front,0,emit);
+    table.select(planes.d_ptr+1);
+    table.run(Region::front,0,emit);
+    table.upload();
+    EXPECT_THROW(table.upload(),std::logic_error);
+    EXPECT_THROW(table.select(planes.d_ptr+2),std::logic_error);
+    EXPECT_THROW(table.run(Region::head,39,emit),std::logic_error);
+    for (int i=0; i<4; ++i) {
+        table.select(planes.d_ptr+i%2);
+        table.run(Region::front,0,[](cudaStream_t) { FAIL() << "recapture"; });
+    }
+    ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+}
+
 TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
     using Step = decoder_detail::Step;
     using Cache = blackwell::moe::ExpertCache;
@@ -84,16 +109,17 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
     std::string key;
     Step step{lookup,trace,state,0,false,true,{},0,key};
     std::vector<float> reference;
-    for (bool early : {false,true}) for (bool precleared : {false,true}) for (int mode : {0,1,2,3,4,5,6}) {
+    for (bool early : {false,true}) for (bool precleared : {false,true}) for (int mode : {0,1,2,3,4,5,6,7,8}) {
         if (mode && !early) continue;
         Cache::MigrationConfig cfg{};
         cfg.group_decode = mode!=0;
-        cfg.split_decode = mode==2 || mode==3 || mode==5;
+        cfg.native_experts = mode>=7;
+        cfg.split_decode = mode==2 || mode==3 || mode==5 || cfg.native_experts;
         cfg.defer_status = mode>=3 && mode!=6;
         cfg.mapped_status = mode>=5;
-        cfg.early_shared = cfg.defer_status && precleared;
+        cfg.early_shared = cfg.defer_status && precleared && mode!=8;
         cfg.query_demand = cfg.defer_status;
-        cfg.async_route = mode!=0 && precleared;
+        cfg.async_route = mode!=0 && (precleared || mode==8);
         cfg.skip_merge_clear = mode!=0 && precleared;
         cfg.replicate = true;
         cfg.early_demand = early;
@@ -112,6 +138,17 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
                     }
                 }};
             ExclusiveExperts experts(source,8,cfg);
+            // Capture the router and shared chain once. Exercise their replay
+            // alongside both immutable expert phases, including after cancel.
+            std::unique_ptr<decoder_detail::NativeGraphs> native;
+            step.graphs = nullptr;
+            if (cfg.native_experts) {
+                native = std::make_unique<decoder_detail::NativeGraphs>(6,nullptr,state.recurrent(0),
+                    mode==8 ? experts.route_mirror() : nullptr);
+                step.graphs = native.get();
+                step.ffn(x.d_ptr,result.d_ptr,experts,{{scratch.d_ptr,scratch.num_elements}});
+                native->upload();
+            }
             for (int pass=0; pass<2; ++pass) {
                 if (cfg.split_decode && !experts.on_device(0,0)) {
                     // Seed even ranks. A bad ID 0 tests the early sticky
