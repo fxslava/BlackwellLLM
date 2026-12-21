@@ -161,6 +161,7 @@ public:
         bool elastic = false;  // Demand replicas only. Tail slabs can be returned to CUDA.
         bool early_demand = false, reclaim_banks = false, precleared = false;
         bool group_decode = false;
+        bool defer_status = false;
         bool query_demand = false; // one nonblocking transfer query per nonempty decode group
         size_t direct_budget = 0; // zero selects the original staged path
     };
@@ -216,6 +217,10 @@ public:
     // Drain both streams and discard all views, including an outstanding view
     // on cancellation. Return exclusive owners to RAM, retaining statistics.
     void clear();
+    // A deferred replica group owns its slots until this call succeeds.
+    // The pinned status buffer remains live and immutable through the join.
+    bool pending_group() const noexcept;
+    void finish_group(std::span<const int> status, std::stop_token stop = {});
     CacheStats stats() const noexcept;
 
 private:

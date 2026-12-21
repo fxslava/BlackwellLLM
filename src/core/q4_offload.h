@@ -124,6 +124,11 @@ public:
         verify_status();
     }
     bool group_decode() const { return group_decode_; }
+    void finish_pending(std::stop_token stop) {
+        if (cache_.pending_group()) {
+            cache_.finish_group({static_cast<const int*>(batch_->flags.base()),batch_flags},stop);
+        }
+    }
     template<class Setup,class Launch>
     void dispatch_decode(size_t layer, std::span<const int> ids, std::span<const float> scores,
                          const int* flags, Setup&& setup, Launch&& launch, std::stop_token stop) {
@@ -136,7 +141,7 @@ public:
             copy_status(flags);
         };
         cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue));
-        verify_status();
+        if (!cache_.pending_group()) verify_status();
     }
     void resize_replicas(size_t slots) {
         if (tile_active_) throw std::logic_error("Cannot resize leased experts");

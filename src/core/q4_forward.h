@@ -401,6 +401,7 @@ struct Step {
             QSA_RANGE("QSA.route_d2h");
             check(cudaMemcpy(&route, ids, sizeof(route), cudaMemcpyDeviceToHost));
         }
+        if (rows == 1) experts.finish_pending(stop);
         auto* gate = tmp.take(rows*I);
         auto* up = tmp.take(rows*I);
         auto* mid = tmp.take(rows*I);
@@ -532,6 +533,7 @@ struct Step {
             if (flags) experts.check_batch(flags);
         }
         check(cudaMemsetAsync(result, 0, H*sizeof(float)));
+        if (trace) experts.finish_pending(stop);
         if (numpy || native) portable::finish(routed,shared,scalar,result,native);
         else moe::finish_ffn(routed, shared, scalar, 1, H, result);
         check(cudaGetLastError());

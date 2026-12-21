@@ -220,6 +220,46 @@ TEST_F(Q4CudaPinned, QueryPreservesUploadFencesAndRecovery) {
     group_failure(stream,true);
 }
 
+TEST_F(Q4CudaPinned, DeferredReplicaTagsStayPrivateThroughStatusAndAbort) {
+    Bank bank;
+    ExpertCache::MigrationConfig cfg{};
+    cfg.direct_budget=bank_bytes;
+    cfg.replicate=cfg.early_demand=cfg.group_decode=cfg.defer_status=true;
+    ExpertCache cache(bank.source(),8,cfg);
+    const std::array<int,8> ids{0,1,2,3,4,5,6,7};
+    std::array<int,56> status{};
+    auto issue = [&](size_t layer) {
+        cache.begin_token(1);
+        cache.migrate(layer,ids,stream,{}, {},{},{},[] {},
+            [](std::span<const uint8_t* const>){});
+    };
+    issue(0);
+    EXPECT_TRUE(cache.pending_group());
+    EXPECT_THROW((void)cache.free_slots(),std::logic_error);
+    EXPECT_EQ(cache.stats().batches,0u);
+    status.back()=1;
+    EXPECT_THROW(cache.finish_group(status),std::runtime_error);
+    EXPECT_EQ(cache.free_slots(),8u);
+    status.back()=0;
+    issue(0);
+    cache.finish_group(status);
+    EXPECT_EQ(cache.stats().last_hit_mask,0u);
+    issue(0);
+    cache.finish_group(status);
+    EXPECT_EQ(cache.stats().last_hit_mask,255u);
+    issue(1);
+    std::stop_source cancel;
+    cancel.request_stop();
+    EXPECT_THROW(cache.finish_group(status,cancel.get_token()),OperationCancelled);
+    EXPECT_EQ(cache.free_slots(),8u);
+    issue(1);
+    cache.clear();
+    EXPECT_FALSE(cache.pending_group());
+    issue(layers-1);
+    EXPECT_FALSE(cache.pending_group());
+    EXPECT_EQ(cache.stats().last_hit_mask,0u);
+}
+
 TEST_F(Q4CudaPinned, DirectLayerTailAndOutstandingUploadAtTeardown) {
     Bank bank;
     ExpertCache::MigrationConfig cfg{};

@@ -262,6 +262,10 @@ struct Migration {
     uint64_t sequence = 0, generation = 0;
     size_t rows = 0;
     bool active = false, poisoned = false;
+    cudaEvent_t pending = nullptr; // borrowed terminal slot event
+    std::array<MigrationQueue::Handle,ExpertCache::kBatch> pending_handles{};
+    uint64_t pending_hits = 0;
+    size_t pending_soft = 0;
     cudaStream_t download = nullptr;
 
     Migration(size_t records, size_t capacity, const ExpertCache::MigrationConfig& options)
@@ -863,7 +867,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         (config && config->stream_layers && (!config->replicate || slots <= 2*source.experts_per_layer)) ||
         (config && config->reclaim_banks && !config->stream_layers) ||
         (config && config->early_demand && !config->replicate) ||
-        (config && config->query_demand && !config->group_decode) ||
+        (config && (config->query_demand || config->defer_status) && !config->group_decode) ||
         (config && config->group_decode && !config->early_demand) ||
         (config && config->eager && !config->stream_layers) ||
         (config && config->serial && (!config->stream_layers || config->eager)) ||
@@ -1113,6 +1117,18 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 CUDA_CHECK_THROW(cudaEventRecord(c.slots[m.moves[r].slot].last_use.value,compute));
                 if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
             }
+            if (m.config.defer_status && layer+1 < c.host.size()/c.count) {
+                // All reads, scatters and the pinned status copy precede this
+                // record. The legacy continuation may only consume provisional
+                // output after it. Keep the queue and cache projection private.
+                auto done = c.slots[m.moves.back().slot].last_use.value;
+                CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr,done,0));
+                m.pending_handles = handles;
+                m.pending_hits = hit_mask;
+                m.pending_soft = soft;
+                m.pending = done;
+                return;
+            }
             // The common status readback needs this join anyway. It also
             // proves completion of every incoming record, including the last.
             CUDA_CHECK_THROW(cudaStreamSynchronize(compute));
@@ -1300,8 +1316,55 @@ void ExpertCache::release() {
     cache.borrowed = nullptr;
 }
 
+bool ExpertCache::pending_group() const noexcept {
+    return impl_->migration && impl_->migration->pending;
+}
+
+void ExpertCache::finish_group(std::span<const int> status, std::stop_token stop) {
+    auto& c = *impl_;
+    QSA_RANGE("QSA.deferred_check");
+    if (!pending_group() || status.empty()) throw std::logic_error("MoE: missing deferred group or status");
+    auto& m = *c.migration;
+    try {
+        // Normally already complete via the next route D2H. Also cover
+        // standalone callers without reading pinned memory prematurely.
+        auto ready = cudaEventQuery(m.pending);
+        if (ready == cudaErrorNotReady) CUDA_CHECK_THROW(cudaEventSynchronize(m.pending));
+        else CUDA_CHECK_THROW(ready);
+        if (std::any_of(status.begin(),status.end(),[](int v){return v != 0;}))
+            throw std::runtime_error("Invalid deferred expert batch");
+        if (m.config.inject) m.config.inject(FaultPoint::Commit,kBatch-1);
+        if (stop.stop_requested()) throw OperationCancelled("MoE: deferred publication cancelled");
+        for (auto handle : m.pending_handles) m.queue.complete(handle);
+    } catch (...) {
+        ++c.counters.cancellations;
+        clear();
+        throw;
+    }
+    c.counters.last_victim_plus_one.fill(0);
+    for (size_t r=0;r<kBatch;++r) {
+        const auto& move=m.moves[r];
+        if (m.pending_hits & (uint64_t{1}<<r)) ++c.counters.hits;
+        else {
+            if (move.victim != empty_key) c.counters.last_victim_plus_one[r]=move.victim+1;
+            c.publish(r,move);
+        }
+    }
+    c.counters.last_hit_mask=m.pending_hits;
+    c.counters.soft_evictions+=m.pending_soft;
+    ++c.counters.batches;
+    m.pending=nullptr;
+    m.active=false;
+}
+
 void ExpertCache::clear() {
     auto& cache = *impl_;
+    if (pending_group()) {
+        // Replica-only. drain_slots waits for all last-use records before
+        // discarding both maps, including projected but unpublished keys.
+        cache.migration->pending=nullptr;
+        cache.migration->active=false;
+    }
     if (cache.migration && cache.migration->active) throw std::logic_error("MoE: active migration");
     cache.faulted = true;
     cache.borrowed = nullptr;
