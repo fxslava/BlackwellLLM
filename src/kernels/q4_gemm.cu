@@ -4,6 +4,8 @@
 #include <cuda_fp8.h>
 #include <cfloat>
 #include <cmath>
+#include <chrono>
+#include <cstdio>
 
 namespace blackwell::qwen4 {
 namespace {

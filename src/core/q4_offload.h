@@ -51,6 +51,7 @@ private:
         PinnedHostPool route;
         cudaEvent_t visible = nullptr;
         std::unique_ptr<DecodeGraph> graph;
+        std::unique_ptr<NativeExpertGraphs> native;
         bool early_shared = false;
 
         Batch(const Cache::Preload& source, const Cache::MigrationConfig& config) {
@@ -85,6 +86,7 @@ private:
         }
         ~Batch() {
             cudaStreamSynchronize(compute);
+            native.reset();
             if (visible) cudaEventDestroy(visible);
             cudaEventDestroy(inputs);
             cudaStreamDestroy(compute);
@@ -108,6 +110,10 @@ public:
             if (!config.group_decode) throw std::invalid_argument("Q4: graph requires grouped decode");
             batch_->graph = std::make_unique<DecodeGraph>();
             CUDA_CHECK_THROW(batch_->graph->initialize(batch_->compute));
+        }
+        if (config.native_experts) {
+            batch_->native = std::make_unique<NativeExpertGraphs>();
+            CUDA_CHECK_THROW(batch_->native->initialize(batch_->compute));
         }
     }
 
@@ -190,6 +196,7 @@ public:
         verify_status();
     }
     DecodeGraph* decode_graph() const { return batch_ ? batch_->graph.get() : nullptr; }
+    NativeExpertGraphs* native_experts() const { return batch_ ? batch_->native.get() : nullptr; }
     bool group_decode() const { return group_decode_; }
     int* mapped_status() const { return batch_ ? batch_->mapped : nullptr; }
     void reset_mapped_status() {

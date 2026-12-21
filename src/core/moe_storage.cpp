@@ -869,6 +869,7 @@ void ExpertCache::init(const Preload& source, size_t slots, const MigrationConfi
         (config && config->early_demand && !config->replicate) ||
         (config && (config->query_demand || config->defer_status || config->split_decode) && !config->group_decode) ||
         (config && config->graph_decode && (!config->group_decode || config->split_decode)) ||
+        (config && config->native_experts && (!config->split_decode || !config->mapped_status)) ||
         (config && config->group_decode && !config->early_demand) ||
         (config && config->eager && !config->stream_layers) ||
         (config && config->serial && (!config->stream_layers || config->eager)) ||

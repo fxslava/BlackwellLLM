@@ -53,6 +53,10 @@ TEST_F(Q4BankCuda, DecodeGraphRebindsSlotsScratchAndPermutation) {
     ASSERT_EQ(cudaErrorInvalidValue,graph.initialize(nullptr));
     ASSERT_EQ(cudaSuccess,graph.initialize(stream));
     ASSERT_EQ(cudaErrorInvalidValue,graph.initialize(stream));
+    NativeExpertGraphs native;
+    ASSERT_EQ(cudaErrorInvalidValue,native.initialize(nullptr));
+    ASSERT_EQ(cudaSuccess,native.initialize(stream));
+    ASSERT_EQ(cudaErrorInvalidValue,native.initialize(stream));
     std::array<int,n> order{5,0,6,2,7,3,1,4};
     BankGroup g{};
     for (int pass=0;pass<2;++pass) {
@@ -85,7 +89,6 @@ TEST_F(Q4BankCuda, DecodeGraphRebindsSlotsScratchAndPermutation) {
         ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.scales,0xff,n*R::scales*sizeof(float),stream));
         ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.restored,0xff,2*n*h*sizeof(float),stream));
         ASSERT_EQ(cudaSuccess,launch_decode_group(g,order.data(),prob,dst,stream,&graph));
-        std::reverse(order.begin(),order.end());
         ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
         auto equal=[&](const CudaVector<float>& oracle, const float* actual) {
             std::vector<float> a;
@@ -96,6 +99,17 @@ TEST_F(Q4BankCuda, DecodeGraphRebindsSlotsScratchAndPermutation) {
             ASSERT_TRUE(std::all_of(a.begin(),a.end(),[](float v) { return std::isfinite(v); }));
             ASSERT_EQ(0,std::memcmp(a.data(),b.data(),a.size()*sizeof(float)));
         };
+        ASSERT_NO_FATAL_FAILURE(equal(ref_pair,g.gate_up));
+        ASSERT_NO_FATAL_FAILURE(equal(ref_down,g.down));
+        ASSERT_NO_FATAL_FAILURE(equal(ref,dst));
+        EXPECT_EQ(cudaErrorInvalidValue,native.replay(g,255,true,duplicate.data(),prob,dst,stream));
+        EXPECT_EQ(cudaErrorInvalidValue,native.replay(g,255,true,order.data(),prob,dst,nullptr));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.down,0xff,n*h*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.gate_up,0xff,2*n*inner*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(dst,0xff,h*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,native.replay(g,255,true,order.data(),prob,dst,stream));
+        std::reverse(order.begin(),order.end());
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
         ASSERT_NO_FATAL_FAILURE(equal(ref_pair,g.gate_up));
         ASSERT_NO_FATAL_FAILURE(equal(ref_down,g.down));
         ASSERT_NO_FATAL_FAILURE(equal(ref,dst));
@@ -209,6 +223,8 @@ TEST_F(Q4BankCuda, DecodeGroupMatchesEightNativeExpertsAndOrderedScatter) {
     for (int i=0;i<n;++i)
         ASSERT_NO_FATAL_FAILURE(native_expert(g.experts[i],1,x.d_ptr,ref_pair.d_ptr+i*inner,
             ref_pair.d_ptr+(n+i)*inner,ref_down.d_ptr+i*h,stream));
+    NativeExpertGraphs native;
+    ASSERT_EQ(cudaSuccess,native.initialize(stream));
     std::array<int,n> order{5,0,6,2,7,3,1,4};
     const auto run=[&](int expected) {
         ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
@@ -252,12 +268,20 @@ TEST_F(Q4BankCuda, DecodeGroupMatchesEightNativeExpertsAndOrderedScatter) {
             ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
             same_bytes(ref_down,down);
             same_bytes(ref_routed,routed);
+            ASSERT_EQ(cudaSuccess,cudaMemsetAsync(down.d_ptr,0xff,n*h*sizeof(float),stream));
+            ASSERT_EQ(cudaSuccess,cudaMemsetAsync(routed.d_ptr,0xff,h*sizeof(float),stream));
+            ASSERT_EQ(cudaSuccess,native.replay(resident,hits,false,nullptr,nullptr,nullptr,stream));
+            ASSERT_EQ(cudaSuccess,native.replay(g,0xffu^hits,true,order.data(),scores,routed,stream));
+            ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+            same_bytes(ref_down,down);
+            same_bytes(ref_routed,routed);
         }
         std::reverse(order.begin(),order.end());
     }
 
     auto invalid=[&](BankGroup bad) {
         EXPECT_EQ(cudaErrorInvalidValue,launch_decode_group(bad,order.data(),scores,routed,stream));
+        EXPECT_EQ(cudaErrorInvalidValue,native.replay(bad,255,true,order.data(),scores,routed,stream));
     };
     auto bad=g;
     --bad.count;
@@ -278,8 +302,10 @@ TEST_F(Q4BankCuda, DecodeGroupMatchesEightNativeExpertsAndOrderedScatter) {
     }
     order[0]=first;
     EXPECT_EQ(cudaErrorInvalidValue,launch_decode_group(g,nullptr,scores,routed,stream));
-    for (unsigned mask : {0u,255u,256u})
+    for (unsigned mask : {0u,255u,256u}) {
         EXPECT_EQ(cudaErrorInvalidValue,launch_decode_subset(g,mask,stream));
+        EXPECT_EQ(cudaErrorInvalidValue,native.replay(g,mask,false,nullptr,nullptr,nullptr,stream));
+    }
     bad = g;
     bad.experts[0].end=8; // A compact row cannot alias another down row.
     EXPECT_EQ(cudaErrorInvalidValue,launch_decode_subset(bad,1,stream));
@@ -288,6 +314,17 @@ TEST_F(Q4BankCuda, DecodeGroupMatchesEightNativeExpertsAndOrderedScatter) {
     const auto tail=g.experts[7].record-slots.d_ptr+R::packed+R::scales-1;
     ASSERT_EQ(cudaSuccess,cudaMemset(slots.d_ptr+tail,0,1));
     ASSERT_NO_FATAL_FAILURE(run(1));
+    // Fail on a different phase each time. The common sticky word and
+    // ordered scatter must survive descriptor overwrite between phases.
+    for (unsigned hits : {0x80u,0x7fu}) {
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(flag.d_ptr,0,sizeof(int),stream));
+        ASSERT_EQ(cudaSuccess,native.replay(g,hits,false,nullptr,nullptr,nullptr,stream));
+        ASSERT_EQ(cudaSuccess,native.replay(g,0xffu^hits,true,order.data(),scores,routed,stream));
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+        std::vector<int> status;
+        flag.download(status);
+        EXPECT_EQ(status,std::vector<int>{1});
+    }
     slots.upload(bytes);
     ASSERT_NO_FATAL_FAILURE(run(1)); // A valid launch cannot clear an earlier failure.
     flag.upload({0});

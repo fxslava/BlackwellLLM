@@ -512,7 +512,12 @@ struct Step {
                     entry.end = j+1;
                     std::copy_n(experts.factors(layer,ordered[j]),6,entry.factors);
                 }
-                if (!hits) {
+                if (graphs && graphs->experts()) {
+                    QSA_RANGE(first ? "QSA.decode_resident" : hits ? "QSA.decode_missing" : "QSA.decode_group");
+                    auto* native_graphs = experts.native_experts();
+                    if (!native_graphs) throw std::logic_error("Missing native expert graphs");
+                    check(native_graphs->replay(phase,mask,!first,ranks.data(),scores,routed,compute));
+                } else if (!hits) {
                     QSA_RANGE("QSA.decode_group");
                     check(launch_decode_group(phase,ranks.data(),scores,routed,compute,experts.decode_graph()));
                 } else if (first) {

@@ -104,6 +104,28 @@ public:
     [[nodiscard]] cudaError_t initialize(cudaStream_t stream) noexcept;
 };
 
+// One private device binding per compute stream. Each resident launch must
+// be followed by its complementary terminal launch, or drained and discarded
+// on cancellation. A full terminal launch needs no resident phase. The caller
+// retains the stream and all records and scratch until the stream drains.
+class NativeExpertGraphs {
+    static constexpr int n = BankGroup::capacity;
+    cudaGraphExec_t resident_[n-1]{}, terminal_[n]{};
+    cudaStream_t stream_ = nullptr;
+    void* device_ = nullptr;
+    bool ready_ = false;
+public:
+    static constexpr size_t device_bytes = 448;
+    NativeExpertGraphs() = default;
+    NativeExpertGraphs(const NativeExpertGraphs&) = delete;
+    NativeExpertGraphs& operator=(const NativeExpertGraphs&) = delete;
+    ~NativeExpertGraphs();
+    [[nodiscard]] cudaError_t initialize(cudaStream_t stream) noexcept;
+    [[nodiscard]] cudaError_t replay(BankGroup group, unsigned mask, bool terminal,
+                                     const int* host_ranks, const float* device_scores,
+                                     float* routed, cudaStream_t stream) noexcept;
+};
+
 // Single-token mixed-residency decode. Enqueue two complementary nonempty
 // subsets on the same stream with one precleared sticky word, then one
 // scatter. Only descriptors selected by mask are needed by this launch.
