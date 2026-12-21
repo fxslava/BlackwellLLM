@@ -28,19 +28,24 @@ __global__ void pool_keys(Indexer op, bool native) {
 
 // Writes the new tail only after all users of the old one have finished.
 // An append within a single incomplete group retains earlier raw rows.
-__global__ void split_rows(Indexer op) {
+template<bool Dynamic = false>
+__global__ void split_rows(Indexer op, const int* position = nullptr) {
+    const int start = Dynamic ? *position : op.start;
     const int row = blockIdx.x;
     const int d = threadIdx.x;
     for (int h = 0; h < 4; ++h)
         op.queries.data[row*512+h*128+d] = op.projected.data[row*640+h*128+d];
-    const int pos = op.start + row;
-    if (pos / 4 == (op.start + op.tokens) / 4)
+    const int pos = start + row;
+    if (pos / 4 == (start + op.tokens) / 4)
         op.tail.data[(pos%4)*128+d] = op.projected.data[row*640+512+d];
 }
 
 // Query positions advance by one, pooled keys by four. Round the frequency
 // ladder to FP32 before scaling the absolute text position.
-__global__ void index_rope(float* rows, int first, int step, int width, bool native) {
+template<bool Dynamic = false, bool PublishKey = false>
+__global__ void index_rope(float* rows, int first, int step, int width, bool native,
+                           const int* position = nullptr, float* keys = nullptr) {
+    if constexpr (Dynamic) first = PublishKey ? (*position / 4) * 4 : *position;
     const int d = threadIdx.x;
     const int pos = first + step * blockIdx.y;
     float* row = rows + (blockIdx.y * gridDim.x + blockIdx.x) * width;
@@ -51,6 +56,14 @@ __global__ void index_rope(float* rows, int first, int step, int width, bool nat
     sincos(double(angle), &sd, &cd);
     const float s = float(sd), c = float(cd);
     const float a = row[d], b = row[d+32];
+    if constexpr (PublishKey) {
+        // This one pooled key was normalized in query scratch. Publish
+        // both untouched quarters and rotate directly into the key plane.
+        float* key = keys + (first / 4) * 128;
+        key[d+64] = row[d+64];
+        key[d+96] = row[d+96];
+        row = key;
+    }
     if (native) {
         // Upstream stores the phase, each product, and the sum in BF16.
         row[d] = bf16(bf16(a*bf16(c)) - bf16(b*bf16(s)));
@@ -61,12 +74,14 @@ __global__ void index_rope(float* rows, int first, int step, int width, bool nat
     }
 }
 
-__global__ void group_scores(Indexer op) {
+template<bool Dynamic = false>
+__global__ void group_scores(Indexer op, const int* position = nullptr) {
+    const int start = Dynamic ? *position : op.start;
     const int g = blockIdx.x;
     const int row = blockIdx.y;
     const int lane = threadIdx.x;
     float* score = op.scores.data + row*(op.capacity/4) + g;
-    if (g >= (op.start + row + 1)/4) {
+    if (g >= (start + row + 1)/4) {
         if (lane == 0) *score = -CUDART_INF_F;
         return;
     }
@@ -82,12 +97,14 @@ __global__ void group_scores(Indexer op) {
     if (lane == 0) *score = total * 0.08838834764831844f; // 1/sqrt(128)
 }
 
-__global__ void select_groups(Indexer op) {
+template<bool Dynamic = false>
+__global__ void select_groups(Indexer op, const int* position = nullptr) {
+    const int start = Dynamic ? *position : op.start;
     // Stable sort in ascending input group order fixes the tie policy.
     using Sort = cub::BlockRadixSort<float, 256, 4, int>;
     __shared__ typename Sort::TempStorage storage;
     const int row = blockIdx.x;
-    const int end = op.start + row + 1;
+    const int end = start + row + 1;
     const int groups = op.capacity/4;
     int group[4];
     float score[4];

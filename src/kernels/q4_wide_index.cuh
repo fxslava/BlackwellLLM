@@ -39,4 +39,51 @@ cudaError_t connected_indexer(Indexer op, bool tiled) {
         return cudaGetLastError();
     }
 }
+
+cudaError_t decode_qk(float* data, const __nv_bfloat16* norm, int heads,
+                      const int* position, cudaStream_t stream) {
+    launch_grouped_rmsnorm_fp32(data,data,norm,heads,1,256,1e-6f,stream,true);
+    if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+    index_rope<true><<<heads,32,0,stream>>>(data,0,1,256,true,position);
+    return cudaGetLastError();
+}
+
+cudaError_t decode_indexer(Indexer op, const int* position, bool pool, bool radix, cudaStream_t stream) {
+    if (!position || op.tokens != 1 || op.capacity < 4 || op.capacity > 1048576 ||
+        (radix && op.capacity <= 4096)) return cudaErrorInvalidValue;
+    auto* q = op.queries.data;
+    if (pool) {
+        // Rebase the just-completed group to [0,4). The three previous
+        // rows are always in tail and the fourth is the current projection.
+        Indexer local = op;
+        local.start = 3;
+        local.keys = {q,128};
+        pool_keys<<<1,128,0,stream>>>(local,true);
+        if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+        launch_grouped_rmsnorm_fp32(q,q,op.k_norm.data,1,1,128,1e-6f,stream,true);
+        if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+        index_rope<true,true><<<1,32,0,stream>>>(q,0,4,128,true,position,op.keys.data);
+        if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+    }
+    split_rows<true><<<1,128,0,stream>>>(op,position);
+    if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+    launch_grouped_rmsnorm_fp32(q,q,op.q_norm.data,4,1,128,1e-6f,stream,true);
+    if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+    index_rope<true><<<4,32,0,stream>>>(q,0,1,128,true,position);
+    if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+
+    if (op.capacity <= 4096) {
+        group_scores<true><<<op.capacity/4,32,0,stream>>>(op,position);
+        if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+        select_groups<true><<<1,256,0,stream>>>(op,position);
+    } else {
+        constexpr int tile = score_detail::groups;
+        const int extent = radix ? op.capacity/4 : 1024;
+        score_detail::score_tile<true><<<(extent+tile-1)/tile,score_detail::rows*32,0,stream>>>(op,position);
+        if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
+        if (radix) select_groups_radix<true><<<1,256,0,stream>>>(op,position);
+        else select_groups_long<true><<<1,256,0,stream>>>(op,position);
+    }
+    return cudaGetLastError();
+}
 } // namespace blackwell::qwen4

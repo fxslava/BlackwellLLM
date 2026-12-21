@@ -6,7 +6,9 @@ constexpr int rows = 8, groups = 16;
 
 // Each warp keeps one four-head query in registers for the whole tile.
 // The block loads each 128-wide pooled key once for all eight warps.
-__global__ void score_tile(Indexer op) {
+template<bool Dynamic = false>
+__global__ void score_tile(Indexer op, const int* position = nullptr) {
+    const int start = Dynamic ? *position : op.start;
     __shared__ float keys[groups][128];
     const int first = blockIdx.x * groups;
     const int row0 = blockIdx.y * rows;
@@ -14,7 +16,12 @@ __global__ void score_tile(Indexer op) {
     const int lane = threadIdx.x % 32;
     const int stride = op.capacity / 4;
     const int last = min(op.tokens, row0 + rows);
-    const int live = (op.start + last) / 4;
+    const int live = (start + last) / 4;
+    // A replay grid is fixed at capture. Radix reads only the visible
+    // scores, while the short merge also reads masked entries up to 1024.
+    if constexpr (Dynamic) {
+        if (start >= 4096 && first >= live) return;
+    }
     for (int i = threadIdx.x; i < groups * 128; i += rows * 32)
         if (first + i / 128 < live)
             keys[i / 128][i % 128] = op.keys.data[first * 128 + i];
@@ -31,7 +38,7 @@ __global__ void score_tile(Indexer op) {
 
     // Keep group_scores' per-lane products, shuffle tree, head order and
     // final scale. Only the original stable selector ranks the results.
-    const int visible = (op.start + row + 1) / 4;
+    const int visible = (start + row + 1) / 4;
     #pragma unroll 2
     for (int i = 0; i < groups; ++i) {
         const int group = first + i;

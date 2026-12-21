@@ -187,6 +187,32 @@ public:
         } else CUDA_CHECK_THROW(launch_paged_attention(op,nullptr));
     }
 
+    // The replay binds only the persistent page table and invalid word.
+    // Append destinations and page payloads are transaction-specific. Resolve
+    // them on every step, then launch behind the original spill upload wait.
+    template<class Launch>
+    bool decode_attention(size_t layer, int position, const float* k, const float* v,
+                          const float* q, const int* ids, const float* gate, float* out,
+                          bool building, Launch&& launch) {
+        if (!spill_) throw std::logic_error("QSA graph requires wide RAM pages");
+        PagedAttention op{position,1,int(geometry_.capacity),page_rows,
+            {table_.get(),table_.count()},{q,4096},{ids,2051},{gate,4096},{out,4096},
+            phase_,{invalid_.get(),1},true};
+        if (building) {
+            launch(op);
+            return true;
+        }
+        append(layer,position,k,v);
+        op.pages.count = describe(layer,position);
+        bool launched = false;
+        spill_->attend(int(layer),op,table_.get(),[&](PagedAttention sparse,float*) {
+            launch(sparse);
+            launched = true;
+        });
+        // The ordered overflow gather already wrote out if no callback ran.
+        return launched;
+    }
+
     void connected(size_t layer, int position, int rows, const float* k, const float* v,
                    const float* q, const int* ids, const float* gate, float* out,
                    std::span<float> scratch, QsaPath path) {

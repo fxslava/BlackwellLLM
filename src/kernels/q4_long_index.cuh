@@ -2,10 +2,12 @@
 namespace blackwell::qwen4 {
 // Incremental stable merge. All retained equal scores precede the next
 // batch, whose IDs are also in ascending order. Invisible groups are -inf.
-__global__ void select_groups_long(Indexer op) {
+template<bool Dynamic = false>
+__global__ void select_groups_long(Indexer op, const int* position = nullptr) {
+    const int start = Dynamic ? *position : op.start;
     using Sort = cub::BlockRadixSort<float, 256, 4, int>;
     __shared__ typename Sort::TempStorage storage;
-    const int row = blockIdx.x, n = op.start + row + 1;
+    const int row = blockIdx.x, n = start + row + 1;
     const int groups = op.capacity / 4;
     int group[4];
     float score[4];

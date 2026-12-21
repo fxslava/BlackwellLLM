@@ -15,6 +15,13 @@ constexpr size_t attention_scratch(QsaPath path, size_t rows, size_t capacity) {
 }
 cudaError_t connected_qk(float*, const __nv_bfloat16*, int heads, int position, int rows);
 cudaError_t connected_indexer(Indexer, bool tiled);
+
+// Internal single-query graph launchers. The owner validates position on
+// the host before staging one immutable device word for the entire step.
+// The selected graph must match pool=(p%4==3), radix=(p>=4096).
+cudaError_t decode_qk(float*, const __nv_bfloat16*, int heads, const int* position, cudaStream_t);
+cudaError_t decode_indexer(Indexer, const int* position, bool pool, bool radix, cudaStream_t);
+void decode_pointed(PagedAttention, float* scratch, const int* position, cudaStream_t);
 }
 
 #ifdef BLACKWELL_QSA_RESEARCH

@@ -19,8 +19,10 @@ struct alignas(4) CompactRow {
 };
 static_assert(sizeof(CompactRow) == 8720);
 
-__global__ void compact_selection(PagedAttention op, CompactRow* rows, bool spill = false) {
-    const int row = blockIdx.x, d = threadIdx.x, pos = op.start + row;
+template<bool Dynamic = false>
+__global__ void compact_selection(PagedAttention op, CompactRow* rows, bool spill = false,
+                               const int* position = nullptr) {
+    const int row = blockIdx.x, d = threadIdx.x, pos = (Dynamic ? *position : op.start) + row;
     CompactRow& out = rows[row];
     __shared__ unsigned mask[65536/32];
     for (int i = d; i < 65536/32; i += 256) mask[i] = 0;
@@ -85,7 +87,9 @@ __global__ void compact_selection(PagedAttention op, CompactRow* rows, bool spil
 // For a long prefix, sort just the 2051 support IDs. A second sort
 // groups their ascending physical ranks by residue, preserving the original
 // thread-local denominator order. Neither scan depends on the context size.
-__global__ void long_selection(PagedAttention op, CompactRow* rows, bool spill) {
+template<bool Dynamic = false>
+__global__ void long_selection(PagedAttention op, CompactRow* rows, bool spill = false,
+                               const int* position = nullptr) {
     constexpr int items = 9;
     constexpr unsigned sentinel = 1u << 20;
     using Sort = cub::BlockRadixSort<unsigned,256,items>;
@@ -96,7 +100,7 @@ __global__ void long_selection(PagedAttention op, CompactRow* rows, bool spill) 
     } work;
     __shared__ unsigned sorted[256*items], ids[2051];
     __shared__ int counts[256];
-    const int row = blockIdx.x, d = threadIdx.x, pos = op.start + row;
+    const int row = blockIdx.x, d = threadIdx.x, pos = (Dynamic ? *position : op.start) + row;
     CompactRow& out = rows[row];
     bool bad = pos >= int(sentinel);
     unsigned keys[items];
@@ -267,6 +271,18 @@ void pointed(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t s
 }
 
 namespace blackwell::qwen4 {
+// Captured only with sparse BF16 pages. The table address is fixed but
+// the payloads are leased anew after each CPU page decision.
+void decode_pointed(PagedAttention op, float* scratch, const int* position, cudaStream_t stream) {
+    auto* rows = reinterpret_cast<CompactRow*>(scratch);
+    if (op.capacity <= 65536)
+        compact_selection<true><<<1,256,0,stream>>>(op,rows,false,position);
+    else
+        long_selection<true><<<1,256,0,stream>>>(op,rows,false,position);
+    if (cudaPeekAtLastError() != cudaSuccess) return;
+    compact_attend<true><<<16,256,0,stream>>>(op,rows);
+}
+
 void spill_pointed(PagedAttention op, float* scratch, const __nv_bfloat16* missing) {
     auto* rows = reinterpret_cast<CompactRow*>(scratch);
     launch_selection(op,rows,nullptr,true);

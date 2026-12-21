@@ -192,6 +192,7 @@ struct Step {
 
 #include "q4_attention.inl"
     void full(const float* x, float* result, Scratch tmp) const {
+        if (graphs && graphs->attention()) return graph_full(x,result,tmp);
         QSA_RANGE("QSA.normal");
         constexpr std::string_view base = "self_attn.";
         auto* qg = tmp.take(D);

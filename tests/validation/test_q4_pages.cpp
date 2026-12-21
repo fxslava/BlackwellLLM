@@ -610,6 +610,69 @@ TEST_F(Q4CudaPages, DecoderRollbackRetryDecodeAndPromptContinuation) {
     }
 }
 
+TEST_F(Q4CudaPages, IndexGraphReplaysPoolAndRankBoundariesExactly) {
+    struct Graph {
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        ~Graph() {
+            if (exec) cudaGraphExecDestroy(exec);
+            if (graph) cudaGraphDestroy(graph);
+        }
+    };
+    for (int c : {4096,16544}) {
+        const size_t groups = c/4;
+        CudaVector<float> proj(640), queries(512), keys(groups*128), tail(384), scores(groups);
+        CudaVector<BF> q_norm(128), k_norm(128);
+        CudaVector<int> ids(2051), position(1);
+        proj.upload(test_utils::random_uniform(640,123));
+        const auto initial_keys = test_utils::random_uniform(groups*128,456);
+        const auto initial_tail = test_utils::random_uniform(384,789);
+        Indexer op{0,1,c,{proj,640},{q_norm,128},{k_norm,128},{queries,512},
+                   {keys,groups*128},{tail,384},{scores,groups},{ids,2051}};
+        Graph variants[4];
+        for (int v=0; v<(c>4096 ? 4 : 2); ++v) {
+            auto& g = variants[v];
+            ASSERT_EQ(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal),cudaSuccess);
+            const auto code = decode_indexer(op,position,(v&1)!=0,v>=2,stream);
+            ASSERT_EQ(cudaStreamEndCapture(stream,&g.graph),cudaSuccess);
+            ASSERT_EQ(code,cudaSuccess);
+            ASSERT_EQ(cudaGraphInstantiate(&g.exec,g.graph,0),cudaSuccess);
+        }
+        for (int p : {0,1,2,3,7,2047,2048,4095,4096,4099,8191,16384,16543,0}) {
+            if (p>=c) continue;
+            SCOPED_TRACE(::testing::Message() << "capacity " << c << " position " << p);
+            std::vector<float> q[2], k[2], t[2];
+            std::vector<int> selected[2];
+            for (int replay : {0,1}) {
+                keys.upload(initial_keys);
+                tail.upload(initial_tail);
+                position.upload({p});
+                test_utils::poison(ids);
+                test_utils::poison(queries);
+                test_utils::poison(scores);
+                ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+                if (replay) {
+                    const int variant = 2*(p>=4096) + (p%4==3);
+                    ASSERT_EQ(cudaGraphLaunch(variants[variant].exec,stream),cudaSuccess);
+                    ASSERT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+                } else {
+                    op.start = p;
+                    ASSERT_EQ(c<=4096 ? launch_indexer(op,nullptr,true) : connected_indexer(op,true),cudaSuccess);
+                    ASSERT_EQ(cudaStreamSynchronize(nullptr),cudaSuccess);
+                }
+                queries.download(q[replay]);
+                keys.download(k[replay]);
+                tail.download(t[replay]);
+                ids.download(selected[replay]);
+            }
+            ASSERT_EQ(std::memcmp(q[0].data(),q[1].data(),512*sizeof(float)),0);
+            ASSERT_EQ(std::memcmp(k[0].data(),k[1].data(),groups*128*sizeof(float)),0);
+            ASSERT_EQ(std::memcmp(t[0].data(),t[1].data(),384*sizeof(float)),0);
+            ASSERT_EQ(selected[0],selected[1]);
+        }
+    }
+}
+
 TEST_F(Q4CudaPages, OccupancyQueryChecksPhaseAndOutput) {
     int blocks = 0;
     EXPECT_EQ(paged_active_blocks(Phase::prefill,nullptr),cudaErrorInvalidValue);

@@ -10,14 +10,16 @@ namespace blackwell::qwen4 {
 // unsigned bit order is their numeric order. Find the 512th score, then
 // compact winners in group order before a single stable descending sort.
 // No changes to the score matrix or arithmetic are permitted here.
-__global__ void select_groups_radix(Indexer op) {
+template<bool Dynamic = false>
+__global__ void select_groups_radix(Indexer op, const int* position = nullptr) {
+    const int start = Dynamic ? *position : op.start;
     using Sort = cub::BlockRadixSort<float,256,2,int>;
     using Scan = cub::BlockScan<unsigned,256>;
     __shared__ typename Scan::TempStorage scan;
     __shared__ typename Sort::TempStorage storage;
     __shared__ unsigned hist[8][256], prefix, needed;
     __shared__ int ties[8], higher[8], winners[512];
-    const int row = blockIdx.x, n = op.start+row+1, count = n/4;
+    const int row = blockIdx.x, n = start+row+1, count = n/4;
     const auto* scores = op.scores.data+row*(op.capacity/4);
     const int t = threadIdx.x, warp = t/32, lane = t%32;
     if (t==0) { prefix = 0; needed = 512; }
