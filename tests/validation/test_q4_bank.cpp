@@ -132,6 +132,28 @@ TEST_F(Q4BankCuda, DecodeGraphRebindsSlotsScratchAndPermutation) {
     EXPECT_EQ(status,std::vector<int>({0,1}));
 }
 
+TEST_F(Q4BankCuda, SharedProjectionMatchesRoundedProjectionsAndActivation) {
+    constexpr int h=BankGroup::hidden, n=BankGroup::inner;
+    CudaVector<__nv_bfloat16> weights((2*n+1)*h);
+    auto w=test_utils::random_uniform(weights.num_elements,727);
+    weights.upload(std::vector<__nv_bfloat16>(w.begin(),w.end()));
+    auto* g=weights.d_ptr;
+    auto* u=g+n*h;
+    auto* s=u+n*h;
+    CudaVector<float> x(h),gate(n),up(n),ref_mid(n),ref_scalar(1),mid(n),scalar(1);
+    x.upload(test_utils::random_normal(h,81));
+    ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+    launch_bf16_gemv_batched(g,x,gate,n,h,1,stream,true);
+    launch_bf16_gemv_batched(u,x,up,n,h,1,stream,true);
+    portable::swiglu(gate,up,ref_mid,false,stream,true);
+    launch_bf16_gemv_batched(s,x,ref_scalar,1,h,1,stream,true);
+    portable::shared_projection(g,u,s,x,mid,scalar,stream);
+    ASSERT_EQ(cudaSuccess,cudaGetLastError());
+    ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+    same_bytes(ref_mid,mid);
+    same_bytes(ref_scalar,scalar);
+}
+
 TEST_F(Q4BankCuda, OrderedPanelsAndTailMatchSingleRowProjections) {
     constexpr int n=2048;
     for (int k : {2048,4096}) {

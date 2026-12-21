@@ -417,6 +417,15 @@ struct Step {
         ExclusiveExperts::Route route{};
         const auto project_shared = [&](cudaStream_t stream = nullptr) {
             QSA_RANGE("QSA.shared_expert");
+            if (graphs && graphs->fused(4) && rows == 1) {
+                const auto g = weight({base,"shared_expert.gate_proj"},I*H,true);
+                const auto u = weight({base,"shared_expert.up_proj"},I*H,true);
+                const auto w = weight({base,"shared_expert_gate"},H,true);
+                portable::shared_projection(g.data,u.data,w.data,x,mid,scalar,stream);
+                check(cudaGetLastError());
+                project({base,"shared_expert.down_proj"},mid,shared,H,I,1,stream);
+                return;
+            }
             project({base,"shared_expert.gate_proj"}, x, gate, I, H, rows,stream);
             project({base,"shared_expert.up_proj"}, x, up, I, H, rows,stream);
             if (numpy || native) {

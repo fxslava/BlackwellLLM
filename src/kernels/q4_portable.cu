@@ -264,6 +264,39 @@ __global__ void selected(SelectedAttention op, const float* gate) {
     op.output.data[h*256+j] = v * sig(gate[h*256+j]);
 }
 
+// The first block computes the independent expert gate. Each remaining
+// warp shares one input load across two GEMVs. Keep the 32-stride FMA
+// chains, shuffle tree and projection rounding of half_gemv_warp_kernel.
+__global__ void shared_swiglu(const Bf* gate, const Bf* up, const Bf* scalar_weight,
+                              const float* x, float* mid, float* scalar) {
+    const int lane = threadIdx.x % 32;
+    const int row = (int(blockIdx.x)-1)*4 + threadIdx.x/32;
+    const bool single = blockIdx.x == 0;
+    if (single && threadIdx.x >= 32) return;
+    if (single) gate = scalar_weight;
+    else {
+        gate += row*H;
+        up += row*H;
+    }
+    float g = 0.f, u = 0.f;
+    #pragma unroll 8
+    for (int j=lane; j<H; j+=32) {
+        const float input = x[j];
+        g += __bfloat162float(gate[j]) * input;
+        if (!single) u += __bfloat162float(up[j]) * input;
+    }
+    #pragma unroll
+    for (int d=16; d; d/=2) {
+        g += __shfl_down_sync(~0u,g,d);
+        if (!single) u += __shfl_down_sync(~0u,u,d);
+    }
+    if (!lane) {
+        g = activation::bf16(g);
+        if (single) *scalar = g;
+        else mid[row] = activation::native_swiglu(g,activation::bf16(u));
+    }
+}
+
 __global__ void product(const float* gate, const float* up, float* y, bool expert, bool native) {
     int j = blockIdx.x*blockDim.x+threadIdx.x;
     float g = gate[j];
@@ -351,6 +384,10 @@ void attend(SelectedAttention op, const float* gate) {
     if (op.tokens != 1 || op.start < 0 || op.start >= 4 || op.start >= op.capacity)
         throw std::invalid_argument("Portable Q4 attention context");
     selected<<<16,256>>>(op,gate);
+}
+void shared_projection(const Bf* gate, const Bf* up, const Bf* scalar_weight,
+                       const float* x, float* mid, float* scalar, cudaStream_t stream) {
+    shared_swiglu<<<1+512/4,128,0,stream>>>(gate,up,scalar_weight,x,mid,scalar);
 }
 void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream, bool native, int rows) {
     product<<<2*rows,256,0,stream>>>(gate,up,mid,expert,native);

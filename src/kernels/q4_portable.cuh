@@ -16,6 +16,9 @@ void linear(const float* raw, const float* a, const float* b, const float* z,
             float* history, float* state, float* qkv, float* output);
 void prepare(float* x, const Bf* w, int heads, int position);
 void attend(SelectedAttention op, const float* gate);
+// One native decode row, H=2048, inner=512. Writes rounded hidden and scalar.
+void shared_projection(const Bf* gate, const Bf* up, const Bf* scalar_weight,
+                       const float* x, float* mid, float* scalar, cudaStream_t stream);
 void swiglu(const float* gate, const float* up, float* mid, bool expert, cudaStream_t stream = nullptr,
             bool native = false, int rows = 1);
 void round_scores(float* scores, int rows = 1, cudaStream_t stream = nullptr);
