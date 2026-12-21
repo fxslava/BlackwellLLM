@@ -393,11 +393,6 @@ struct Step {
         emit("ids", ids, rows*8);
         const bool hybrid = experts.hybrid();
         ExclusiveExperts::Route route{};
-        if (rows == 1) {
-            QSA_RANGE("QSA.route_d2h");
-            experts.read_route(route,ids);
-        }
-        if (rows == 1) experts.finish_pending(stop);
         auto* gate = tmp.take(rows*I);
         auto* up = tmp.take(rows*I);
         auto* mid = tmp.take(rows*I);
@@ -437,6 +432,17 @@ struct Step {
             emit("scores", scores, 8);
             if (!hybrid) project_shared();
         };
+        bool prepared = false;
+        {
+            QSA_RANGE("QSA.route_d2h");
+            experts.read_route(route,ids,[&] {
+                if (trace) return; // observation preserves the original callback order
+                QSA_RANGE("QSA.prepare_shared");
+                prepare_scores();
+                prepared = true;
+            });
+        }
+        experts.finish_pending(stop);
         if (!early) prepare_scores();
 
         // Visit experts in ascending ID order. Keep the original route rank
@@ -483,7 +489,7 @@ struct Step {
             bank.down = tmp.take(8*H);
             bank.scales = tmp.take(8*Nvfp4Record::scales);
             experts.dispatch_decode(layer,ordered,weights,flags,[&](bool split) {
-                prepare_scores();
+                if (!prepared) prepare_scores();
                 if (!split) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
             },[&](std::span<const uint8_t* const> records, unsigned hits, bool first) {
                 QSA_RANGE("QSA.expert_gpu");

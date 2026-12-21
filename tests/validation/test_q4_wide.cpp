@@ -41,7 +41,7 @@ TEST_F(Q4WideCuda, PinnedRoutePreservesEveryGenerationAndBudget) {
     cfg.group_decode = true;
     CudaVector<int> dev(16);
     for (bool pinned : {false,true}) {
-        cfg.async_route = pinned;
+        cfg.early_shared = cfg.async_route = pinned;
         ExclusiveExperts experts(source,8,cfg);
         EXPECT_EQ(experts.pinned_bytes(),
                   2*Cache::kBatch*Record::stride + ExclusiveExperts::auxiliary_pinned(false,pinned));
@@ -52,7 +52,12 @@ TEST_F(Q4WideCuda, PinnedRoutePreservesEveryGenerationAndBudget) {
                 input.scores[i]=i==(generation%8) ? .5625f : .0625f;
             }
             ASSERT_EQ(cudaSuccess,cudaMemcpy(dev.d_ptr,&input,sizeof(input),cudaMemcpyHostToDevice));
-            experts.read_route(actual,dev.d_ptr);
+            int issued = 0;
+            experts.read_route(actual,dev.d_ptr,[&] {
+                ++issued;
+                EXPECT_EQ(cudaSuccess,cudaMemsetAsync(dev.d_ptr,0,sizeof(input)));
+            });
+            EXPECT_EQ(issued,int(pinned));
             EXPECT_EQ(0,std::memcmp(&actual,&input,sizeof(input)));
             experts.validate_route(actual.ids,actual.scores);
         }

@@ -109,6 +109,7 @@ public:
         migration.precleared = p.precleared;
         migration.group_decode = p.group_decode;
         migration.query_demand = p.query_demand;
+        migration.early_shared = p.early_shared;
         migration.graph_decode = p.graph_decode;
         migration.split_decode = p.split_decode;
         migration.skip_merge_clear = p.skip_merge_clear;

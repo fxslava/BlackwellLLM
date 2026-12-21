@@ -165,6 +165,7 @@ public:
         bool skip_merge_clear = false;
         bool split_decode = false; // issue mixed-route hits before the first upload wait
         bool query_demand = false; // one nonblocking transfer query per nonempty decode group
+        bool early_shared = false;
         bool graph_decode = false;
         size_t direct_budget = 0; // zero selects the original staged path
         bool async_route = false; // optional pinned single-row grouped route readback

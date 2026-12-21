@@ -50,8 +50,12 @@ private:
         PinnedHostPool route;
         cudaEvent_t visible = nullptr;
         std::unique_ptr<DecodeGraph> graph;
+        bool early_shared = false;
 
         Batch(const Cache::Preload& source, const Cache::MigrationConfig& config) {
+            if (config.early_shared && !config.async_route)
+                throw std::invalid_argument("Q4 early shared needs pinned route");
+            early_shared = config.early_shared;
             if (config.async_route && !config.group_decode)
                 throw std::invalid_argument("Q4 pinned route needs grouped decode");
             if (source.raw_bytes != Nvfp4Record::raw || !source.read ||
@@ -135,7 +139,9 @@ public:
 
     // Top-8 writes adjacent IDs and scores on the legacy stream. The host
     // needs both before issuing leases or launching a resident rank.
-    void read_route(Route& out, const int* ids) {
+    void read_route(Route& out, const int* ids) { read_route(out,ids,[] {}); }
+    template<class Prepare>
+    void read_route(Route& out, const int* ids, Prepare&& prepare) {
         if (!batch_ || !batch_->visible) {
             CUDA_CHECK_THROW(cudaMemcpy(&out,ids,sizeof(out),cudaMemcpyDeviceToHost));
             return;
@@ -144,6 +150,10 @@ public:
             CUDA_CHECK_THROW(cudaMemcpyAsync(batch_->route.base(),ids,sizeof(out),
                                             cudaMemcpyDeviceToHost,nullptr));
             CUDA_CHECK_THROW(cudaEventRecord(batch_->visible,nullptr));
+            // The route row is immutable in pinned memory after the event.
+            // Independent kernels on the producer stream can follow the copy
+            // while the CPU waits. No lease or status is published here.
+            if (batch_->early_shared) prepare();
             CUDA_CHECK_THROW(cudaEventSynchronize(batch_->visible));
         } catch (...) {
             // Even failure to record the fence may leave a copy in flight.
