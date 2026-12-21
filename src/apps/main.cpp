@@ -57,7 +57,7 @@ void print_usage(const char* exe) {
         "  --max-new-tokens N     per-turn generation budget\n"
         "  --temperature F  --top-p F  --top-k N  --seed N\n"
         "  --autotune auto|manual  --preference balanced|performance|quality\n"
-        "  --trace-tokens         show visible token IDs after each response\n"
+        "  --trace-tokens         show visible token IDs and Qwen4 callback latencies\n"
         "\nLocal Qwen4 chat (requires a draft-enabled build)\n"
         "  --reasoning-effort off|low|high|xhigh\n"
         "  --attention-backend auto|reference|simt|tensor-core  (tensor-core is experimental)\n"
@@ -684,11 +684,12 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
     std::vector<uint32_t> ids;
     size_t visible = 0;
     using Clock = std::chrono::steady_clock;
-    const bool timed = session.effective().q4 && session.effective().q4->diagnostics;
-    auto previous = Clock::now();
-    const auto started = previous;
+    const bool diagnostics = session.effective().q4 && session.effective().q4->diagnostics;
+    const bool latency = trace && session.effective().q4;
+    Clock::time_point previous{}, started{};
+    double first_ms = 0;
     std::ofstream progress;
-    if (timed && trace) {
+    if (diagnostics && trace) {
         if (const char* path=std::getenv("BW_Q4_PROGRESS"); path && *path) {
             progress.open(path,std::ios::app);
             if (!progress) throw std::runtime_error("Cannot append BW_Q4_PROGRESS");
@@ -696,11 +697,14 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
         }
     }
     std::vector<double> intervals;
+    if (latency) intervals.reserve((std::min)(session.effective().max_new_tokens,
+                                            session.effective().max_context_length));
     RequestScope request;
     const blackwell::TokenStream stream = [&](uint32_t token, std::string_view bytes) {
-        if (timed) {
+        if (diagnostics || latency) {
             auto now=Clock::now();
             if (visible) intervals.push_back(std::chrono::duration<double,std::milli>(now-previous).count());
+            else first_ms = std::chrono::duration<double,std::milli>(now-started).count();
             if (progress.is_open()) {
                 progress << visible+1 << ',' << token << ','
                          << std::chrono::duration<double,std::milli>(now-started).count() << ','
@@ -714,6 +718,9 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
         if (++visible == cancel_after) request.stop->request_stop();
     };
     const auto stop = request.stop->get_token();
+    // Include prompt formatting and tokenization. Stop at callback entry,
+    // before writing the first token. Hidden EOS never enters the sample.
+    started = Clock::now();
     auto result = user == "/continue" ? session.continue_generation(stream, stop)
                                       : session.generate(user, stream, stop);
     writer.finish();
@@ -726,11 +733,20 @@ void generate_turn(blackwell::InferenceSession& session, const std::string& user
         for (auto id : ids) std::cout << ' ' << id;
         std::cout << '\n';
     }
-    if (result.physical_width || (session.effective().q4 && session.effective().q4->diagnostics)) {
-        std::sort(intervals.begin(),intervals.end());
-        auto quantile=[&](size_t pct) {
-            return intervals.empty() ? 0. : intervals[(intervals.size()*pct+99)/100-1];
-        };
+    auto sorted = intervals;
+    std::sort(sorted.begin(),sorted.end());
+    auto quantile=[&](size_t pct) {
+        return sorted.empty() ? 0. : sorted[(sorted.size()*pct+99)/100-1];
+    };
+    if (latency) {
+        // Emit chronological intervals after commit. Zero denotes an
+        // unavailable TTFT or percentile on an empty sample.
+        std::printf("[latency] ttft_ms=%.6f p95_ms=%.6f intervals_ms=",first_ms,quantile(95));
+        for (size_t i=0; i<intervals.size(); ++i)
+            std::printf("%s%.6f", i ? "," : "", intervals[i]);
+        std::printf("\n");
+    }
+    if (result.physical_width || diagnostics) {
         std::printf("[residency] itl_p50=%.3f itl_p95=%.3f kv_requests=%zu kv_hits=%zu kv_faults=%zu kv_ns=%zu "
             "kv_h2d=%zu kv_d2h=%zu kv_payload=%zu predicted=%zu useful=%zu tiled=%zu "
             "kv_device=%zu expert_device=%zu changes=%zu failures=%zu expert_wait_ns=%zu\n",
