@@ -252,7 +252,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     plan.attention_backend=requested_backend==A::automatic ? A::reference : requested_backend;
     plan.tensor=plan.attention_backend==A::tensor_core;
     plan.native_graphs=p.native_graphs;
-    require(!p.fusion || (p.native_graphs == 31 && p.fusion <= 127),
+    require(!p.fusion || (p.native_graphs == 31 && p.fusion <= 255),
             "Decode fusion requires --native-graphs 31 and a supported fusion mask");
     plan.fusion=p.fusion;
     require(!p.native_graphs || (p.native_graphs<=31 && (!(p.native_graphs&16) || (p.native_graphs&2)) &&

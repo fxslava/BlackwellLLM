@@ -204,7 +204,7 @@ public:
     // Resolve page payloads anew, then launch behind the original upload wait.
     template<class Launch>
     bool decode_attention(size_t layer, int position, const float* q, const int* ids,
-                          const float* gate, float* out, bool building, Launch&& launch) {
+                          const float* gate, float* out, bool building, bool prefix, Launch&& launch) {
         PagedAttention op{position,1,int(geometry_.capacity),page_rows,
             {table_.get(),table_.count()},{q,4096},{ids,2051},{gate,4096},{out,4096},
             phase_,{invalid_.get(),1},true};
@@ -213,6 +213,11 @@ public:
             return true;
         }
         op.pages.count = describe(layer,position);
+        if (prefix && spill_->resident_prefix(int(layer),op,table_.get())) {
+            QSA_RANGE("QSA.kv_service");
+            launch(op);
+            return true;
+        }
         bool launched = false;
         spill_->attend(int(layer),op,table_.get(),[&](PagedAttention sparse,float*) {
             launch(sparse);

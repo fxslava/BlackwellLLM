@@ -106,7 +106,7 @@ void graph_full(const float* x, float* result, Scratch tmp) const {
         if (c>4099) index(true,true);
     } else index(position%4==3,position>=4096);
 
-    const bool projected = cache->decode_attention(layer/4,position,q,ids,gate,out,building,
+    const bool projected = cache->decode_attention(layer/4,position,q,ids,gate,out,building,graphs->fused(128),
         [&](PagedAttention op) {
             graphs->run(Region::attentionOut,layer,[&](cudaStream_t stream) {
                 decode_pointed(op,compact,pos,stream);

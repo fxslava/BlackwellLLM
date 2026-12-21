@@ -63,7 +63,7 @@ private:
             unsigned mask, ExclusiveExperts& experts, const WeightLookup& weights, float scale, unsigned fusion = 0) {
         if (running_ || !healthy_ || arithmetic_!=Arithmetic::bf16 || !batched_ ||
             prompt_chunk_<=8 || !experts.mapped_status() || !experts.skip_merge_clear() ||
-            state_.path()!=QsaPath::pointer || (fusion && (mask!=31 || fusion>127)) || mask>31 || ((mask&16) && !(mask&2)))
+            state_.path()!=QsaPath::pointer || (fusion && (mask!=31 || fusion>255)) || mask>31 || ((mask&16) && !(mask&2)))
             throw std::logic_error("Unsupported graph session");
         auto graphs = std::make_unique<decoder_detail::NativeGraphs>(mask,
             reinterpret_cast<int*>(rows_.get()+row),state_.recurrent(0),

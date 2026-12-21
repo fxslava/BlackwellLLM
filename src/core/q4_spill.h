@@ -397,6 +397,45 @@ public:
         CUDA_CHECK_THROW(decode_append(k,v,base,l_.stride*page_rows,position,stream));
     }
 
+    // Mask-31 decode only. The previous layer's mapped router event has
+    // joined every earlier attention reader, including any overflow gather
+    // and transfer. No replica is restored or evicted here. Supply a superset
+    // of valid page views, leaving the actual sparse IDs and reduction order
+    // entirely on device. Traced selections always take the regular path.
+    bool resident_prefix(int layer, const PagedAttention& op, kv::PageView* table) {
+        if (!active_ || sealed_ || layer<0 || layer>=layers || pending_>=0 ||
+            trace_.is_open() || groups_.is_open() || op.phase!=kv::Phase::decode ||
+            position_>=2048 || op.start!=position_ || op.tokens!=1 ||
+            end_!=position_+1 || next_[layer]!=end_ || op.capacity!=l_.capacity ||
+            op.page_rows!=page_rows || !table || op.pages.data!=table ||
+            op.pages.count!=size_t(1+position_/page_rows)) return false;
+        const int cutoff = position_/page_rows;
+        for (int p=0; p<cutoff; ++p)
+            if (pages_[layer*l_.pages+p].slot<0) return false;
+
+        // Through 512 complete groups all causal pages fit the selection.
+        // The normal no-fault path touches them in ascending physical order.
+        QSA_RANGE("QSA.kv_lookup");
+        auto* views = static_cast<kv::PageView*>(table_.base());
+        auto& last = last_[layer];
+        last.clear();
+        for (int p=0; p<cutoff; ++p) {
+            const int key = layer*l_.pages+p;
+            views[p] = {replica(key),page_rows,kv::Format::bf16};
+            last.push_back(p);
+            touch(key);
+            ++t_.requests;
+            ++t_.hits;
+            if (std::exchange(pages_[key].predicted,false)) ++t_.useful;
+        }
+        views[cutoff] = {active(layer,cutoff),1+position_%page_rows,kv::Format::bf16};
+        const size_t size = op.pages.count*sizeof(kv::PageView);
+        CUDA_CHECK_THROW(cudaMemcpyAsync(table,views,size,cudaMemcpyHostToDevice,nullptr));
+        t_.h2d += size;
+        t_.peak_device = (std::max)(t_.peak_device,l_.dirty+size_t(used_)*bytes);
+        return true;
+    }
+
     // Called before the projections, on the decoder's single owner thread.
     // Only earlier observed selections can predict a future working set.
     void prefetch(int layer) {

@@ -215,6 +215,9 @@ TEST_F(Q4CudaPinned, GroupFailureAfterEarlyUploadsClearsBothMaps) {
 TEST_F(Q4CudaPinned, QueryPreservesUploadFencesAndRecovery) {
     Bank bank;
     ExpertCache::MigrationConfig invalid{};
+    invalid.inline_scales = true;
+    EXPECT_THROW(ExpertCache(bank.source(),8,invalid),std::invalid_argument);
+    invalid.inline_scales = false;
     invalid.query_demand = true;
     EXPECT_THROW(ExpertCache(bank.source(),8,invalid),std::invalid_argument);
     group_failure(stream,true);
