@@ -133,3 +133,60 @@ The largest remaining idle intervals preceded direct expert H2D (1.980 ms) and t
 * Independent source review examined warp reductions, rounding, scaled expert indexing and sticky invalid status, graph ownership, mapped route visibility, staging reuse and transaction drains. It prompted an explicit rejection of inline scales without native expert graphs. No blocking correctness issue remained.
 
 The paired Golden `evidence/wave13/README.md` lists commands, raw-data exclusions and the offline replay procedure. The two Release builds use the same runtime source. Only the research build records NVTX and graph nodes. The first planning binary was preserved separately. The experimental controls remain opt-in.
+
+## GPU sampling on the integrated candidate
+
+A second same-binary experiment starts with f183 as A. All arms retain native graphs 31 and fusion bits 151. CPU is the full-readback control. CPU and A were rebuilt in the trial binary to avoid comparing rates across builds. The trial source is Engine `experiment/w13-23587282-sample-trials`, commit `3740e85` on top of `a69ae61`. The slot handoff includes a verified incremental Git bundle.
+
+* **CPU, f151** reads all 248,320 FP32 scores and scans them in vocabulary order. **A, f183** keeps the original logits on device and uses a single 1,024-thread checked argmax. A monotone integer key orders finite FP32 scores, treats signed zeros equally and makes any nonfinite value fatal. Ties resolve to the lowest vocabulary ID. Readback uses the existing selection synchronization and returns two 32-bit words for the token and invalid flag. This saves **993,272 D2H bytes per greedy selection**.
+* **B, f439** adds 256. A separate prebuilt head graph uses the original lane-strided FP32 dot products and shuffle order. It retains the original final BF16 round before comparison. The rounded keys have 16 spare low bits. Each eight-warp block emits one packed winner with reversed local ID. One CTA reduces 31,040 winners. This replaces a 993,280-byte logits row with 124,160 bytes of scratch, avoiding 1,738,240 logical bytes of intermediate writes and rereads per eligible forward. The weight traffic remains 1,017,118,720 bytes. The local reduction is part of LM head time. The alternate capture adds one executable with eight nodes.
+* **C, f695** adds 512 to A. It reads the checked device ID directly in one embedding kernel for all four HC streams. The two-word host copy runs asynchronously on the producer stream into the existing pinned lane after its PLE upload has completed. The transaction join covers this copy. The host still checks the flag and handles output, EOS, cancellation and the CPU n-gram hash. **B+C, f951** consumes B's packet the same way. All addresses are stable. The packet and first embedding plane are disjoint until consumption. No capture, node edit, extra blocking call or allocation is required in the steady window.
+* First selection from prefill or a resumed session uses A for the GPU arms. Final, stopped and EOS forwards keep full logits for continuation. Diagnostics, positive-temperature sampling and rollback keep the original full head. A transaction abort clears transient bindings before committed-prefix replay. No device ID bypasses the host decision to advance.
+
+### Where time went
+
+Values in microseconds per step from 12 interior windows of a connected 14-ID run. DMA measures physical copy service. API is the inclusive host call. Issue to finish includes queued work. CPU spans readback return to the end of the marked selection, or the checked packet consumption for C. These times overlap.
+
+| Variant | LM head | Separate reduction | D2H bytes | DMA | API | Issue to finish | CPU | Select entry to embedding |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| CPU | 1681.2 | 0 | 993280 | 36.59 | 119.94 | 62.87 | 130.06 | 525.0 |
+| A | 1647.6 | 22.96 | 8 | 1.06 | 92.76 | 88.16 | 0.26 | 356.4 |
+| B | 1613.8 | 3.26 | 8 | 0.90 | 25.49 | 23.03 | 0.24 | 285.5 |
+| C | 1666.3 | 22.82 | 8 | 1.10 | 4.51 | 1787.55 | 0.40 | 260.6 |
+| B+C | 1662.8 | 3.33 | 8 | 0.97 | 4.50 | 1769.05 | 0.39 | 260.3 |
+
+The async copy is enqueued while the head is still running. Measuring only from selection entry would credit C for moving work across the transaction boundary. The first three columns below use the same 11 adjacent pairs in each trace and stop at the physical start of the next embedding. The remaining columns cover full interior windows. Positive savings mean a shorter observed Max-Plus path relative to A.
+
+| Variant | Head start to embed µs | Head end to embed µs | Reduction end to embed µs | Kernels | Host submits | Blocking calls | Idle ms | Wall ms | Saved µs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CPU | 2266.6 | 579.4 | — | 1397.42 | 273.17 | 44 | 5.747 | 25.710 | −111.1 |
+| A | 2065.4 | 414.9 | 293.7 | 1398.42 | 274.17 | 44 | 5.672 | 25.599 | 0 |
+| B | 1951.9 | 338.0 | 334.5 | 1398.42 | 273.17 | 44 | 5.683 | 25.718 | −119.2 |
+| C | 2075.1 | 404.1 | 379.0 | 1395.42 | 271.17 | 43 | 5.624 | 25.638 | −39.9 |
+| B+C | 2046.4 | 379.3 | 375.8 | 1395.42 | 270.17 | 43 | 5.578 | 25.623 | −24.0 |
+
+A removed 129.8 µs of CPU work and 35.5 µs of DMA service against CPU. B shortened the measured head-to-embedding interval by 113.5 µs against A. On the full winning path B saved 105.5 µs across head, reduction, copy, CPU and embedding service and their fitted device delays, while other intervals grew by 224.7 µs. C eliminated one blocking copy and three kernels. Its matched handoff grew by 9.7 µs. B+C saved 19.1 µs on that handoff. These single-capture deltas include clock variation and changes elsewhere in the step. The ordinary repeated runs below govern promotion.
+
+### Matched plain decision
+
+Each cell at left is the mean of three plain runs in tok/s. The four right columns show paired savings against A in microseconds per generated token, calculated from decode durations. Rates were printed to two decimals by the CLI.
+
+| Arm | 128 | 4K | 8K | 16K | Saved at 128 | At 4K | At 8K | At 16K |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| CPU | 41.30 | 34.55 | 26.47 | 24.89 | −134.0 | −157.2 | −133.6 | −176.3 |
+| **A** | **41.53** | **34.74** | **26.56** | **25.00** | 0 | 0 | 0 | 0 |
+| B | 41.58 | 34.73 | 26.55 | 24.99 | 28.8 | −5.4 | −21.9 | −10.1 |
+| C | 41.51 | 34.80 | 26.54 | 25.00 | −9.2 | 55.5 | −29.1 | −5.7 |
+| B+C | 41.54 | 34.75 | 26.56 | 25.01 | 7.6 | 15.4 | 0.1 | 21.5 |
+
+**Keep A in the integrated candidate.** It beat the matched CPU control on all 12 paired durations, with one near-tie at 4K. B saved 7.4, 56.8 and 22.2 µs at 128 but lost ground on average at the three longer contexts. C improved all three 4K pairs and regressed on average at 128 and 8K. B+C's small positive means included reversals at every length. Its 8K pairs ranged from −137 to +256 µs. With no consistent end-to-end benefit over A, we retained B and C only on the trial branch. The main CLI accepts the original eight fusion bits.
+
+### Sampling checks
+
+* All 7,680 plain output IDs matched the frozen trajectories and the main graph baseline. The five 14-ID traces matched, with the same per-layer demand and zero graph updates. The independent graph checker passed another 1,920 reverse checks. The sampling viewer rendered all 205 capture and layer views in the Node smoke test.
+* All five arms passed greedy continuation, cancellation at position 144, rollback, retry and reset. The first seeded invocation failed in the harness because the temperature flag separated the slot option from its value. After fixing the argument order, A and B+C matched each other and their own reset replay with temperature 0.7, top-p 0.9, top-k 20 and seed 911.
+* Each GPU arm passed an additional 12,288-token wide gate. A, B, C and B+C measured 580.97, 581.64, 580.89 and 583.21 tok/s. All four emitted both reference IDs and committed EOS at position 12,291.
+* The trial build passed 141 focused validation tests including block winner replay, packet embedding, invalid scores and scratch reuse. Independent review covered packet lifetime, transaction joins, fallback logits, EOS and cancellation boundaries.
+* Connected trace register counts were 31 for the fused head, 28 for its final reduction and 16 for packet embedding. Grid occupancy ceilings were 100%, 1.39% and 2.78%. Separate Nsight Compute fixtures measured active-cycle occupancy of 93.84%, 58.61% and 16.29% respectively. The standalone checked reduction reached 66.35%. The head fixture used 8,216 rows. The connected timing uses the entire vocabulary.
+
+Golden `evidence/wave13/sampling` includes the interactive handoffs, raw counter rows, timing breakdown, trajectories by digest and offline verification instructions.
