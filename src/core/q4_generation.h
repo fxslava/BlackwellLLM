@@ -221,6 +221,18 @@ private:
     // Use one checked readback for finite validation and both selections.
     uint32_t select(const float* device, float temperature, float top_p,
                     size_t top_k, std::mt19937& rng) {
+        if (!temperature && graphs_ && graphs_->fused(32)) {
+            static_assert(vocab == 248320);
+            // forward_tile places x before the returned logits for every tile
+            // size. x is dead after the transaction joins. Keep borrowed logits
+            // intact and finish the packet readback before scratch is reused.
+            auto* packet = session_.scratch_.get();
+            CUDA_CHECK_THROW(launch_q4_checked_greedy(device,packet));
+            uint32_t result[2];
+            CUDA_CHECK_THROW(cudaMemcpy(result,packet,sizeof(result),cudaMemcpyDeviceToHost));
+            if (result[1] || result[0] >= vocab) throw std::runtime_error("Nonfinite Q4 logits");
+            return result[0];
+        }
         CUDA_CHECK_THROW(cudaMemcpy(logits_.data(),device,vocab*sizeof(float),cudaMemcpyDeviceToHost));
         for (float value : logits_)
             if (!std::isfinite(value)) throw std::runtime_error("Nonfinite Q4 logits");

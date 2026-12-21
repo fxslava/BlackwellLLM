@@ -108,6 +108,47 @@ void launch_bf16_gemv_batched(const void* d_W_bf16, const float* d_X, float* d_Y
 }
 
 #ifdef BLACKWELL_Q4_DRAFTS
+// Preserve IEEE order even for subnormals under FTZ. Collapse signed zero
+// and rank any nonfinite input above all finite values for fail-closed output.
+__global__ void q4_checked_greedy(const float* __restrict__ logits,
+                                  float* __restrict__ packet) {
+    __shared__ unsigned keys[32], ids[32];
+    const unsigned tid = threadIdx.x;
+    unsigned best = 0, id = ~0u;
+    #pragma unroll 4
+    for (unsigned i = tid; i < 248320; i += 1024) {
+        const unsigned bits = __float_as_uint(logits[i]);
+        const unsigned mag = bits & 0x7fffffffu;
+        const unsigned key = mag >= 0x7f800000u ? ~0u :
+            (bits >> 31 ? 0x80000000u - mag : 0x80000000u + mag);
+        if (key > best) {
+            best = key;
+            id = i;
+        }
+    }
+    const unsigned peak = __reduce_max_sync(~0u,best);
+    const unsigned winner = __reduce_min_sync(~0u,best == peak ? id : ~0u);
+    if ((tid % 32) == 0) {
+        keys[tid/32] = peak;
+        ids[tid/32] = winner;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const unsigned top = __reduce_max_sync(~0u,keys[tid]);
+        const unsigned first = __reduce_min_sync(~0u,keys[tid] == top ? ids[tid] : ~0u);
+        if (!tid) {
+            packet[0] = __uint_as_float(first);
+            packet[1] = __uint_as_float(top == ~0u);
+        }
+    }
+}
+
+cudaError_t launch_q4_checked_greedy(const float* logits, float* packet) {
+    if (!logits || !packet) return cudaErrorInvalidValue;
+    q4_checked_greedy<<<1,1024>>>(logits,packet);
+    return cudaGetLastError();
+}
+
 // Keep one ordered FP32 dot per lane and the original shuffle tree.
 // Larger complete panels amortize loads across eight rows and columns.
 // The 4 x 2 fallback also handles incomplete token and column tiles.

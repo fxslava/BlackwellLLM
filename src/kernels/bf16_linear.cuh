@@ -38,6 +38,10 @@ void launch_bf16_gemv_batched(const void* weights, const float* x, float* y,
                               size_t M, size_t K, size_t num_tokens, cudaStream_t stream);
 
 #ifdef BLACKWELL_Q4_DRAFTS
+// Reduce 248320 Q4 logits. The disjoint two-word packet receives the lowest
+// winning ID and a nonfinite flag, both as raw 32-bit unsigned integers.
+[[nodiscard]] cudaError_t launch_q4_checked_greedy(const float* logits, float* packet);
+
 // Same FP32 reduction, optionally round the final output to the BF16 grid.
 void launch_bf16_gemv_batched(const void* weights, const float* x, float* y,
                               size_t M, size_t K, size_t num_tokens, cudaStream_t stream, bool native);
