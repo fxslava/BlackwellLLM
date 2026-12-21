@@ -389,6 +389,28 @@ struct Step {
               gate(tmp.take(rows*I)), up(tmp.take(rows*I)), mid(tmp.take(rows*I)),
               shared(tmp.take(rows*H)), scalar(tmp.take(rows)), routed(tmp.take(rows*H)) {}
     };
+    void shared_rows(const float* x, const Mlp& layout, int rows, cudaStream_t stream) const {
+        constexpr std::string_view base = "mlp.";
+        const auto& [logits,ids,scores,gate,up,mid,shared,scalar,routed] = layout;
+        QSA_RANGE("QSA.shared_expert");
+        if (graphs && graphs->fused(4) && rows == 1) {
+            const auto g = weight({base,"shared_expert.gate_proj"},I*H,true);
+            const auto u = weight({base,"shared_expert.up_proj"},I*H,true);
+            const auto w = weight({base,"shared_expert_gate"},H,true);
+            portable::shared_projection(g.data,u.data,w.data,x,mid,scalar,stream);
+            check(cudaGetLastError());
+            project({base,"shared_expert.down_proj"},mid,shared,H,I,1,stream);
+            return;
+        }
+        project({base,"shared_expert.gate_proj"}, x, gate, I, H, rows,stream);
+        project({base,"shared_expert.up_proj"}, x, up, I, H, rows,stream);
+        if (numpy || native) {
+            portable::swiglu(gate,up,mid,false,stream,native,rows);
+        } else moe::expert_swiglu(gate, up, I, 1, I, mid);
+        check(cudaGetLastError());
+        project({base,"shared_expert.down_proj"}, mid, shared, H, I, rows,stream);
+        project({base,"shared_expert_gate"}, x, scalar, 1, H, rows,stream);
+    }
     void router(const float* x, Scratch tmp, int rows, cudaStream_t stream) const {
         QSA_RANGE("QSA.router");
         Mlp m(tmp,rows);
@@ -396,17 +418,25 @@ struct Step {
         if (graphs && graphs->mirror())
             check(moe::launch_mapped_top8(m.logits,m.ids,m.scores,graphs->mirror(),stream));
         else check(moe::launch_router_topk(m.logits,m.ids,m.scores,rows,256,8,stream));
+        if (graphs && graphs->fused(64)) {
+            // The mapped mirror already contains unrounded probabilities.
+            // Extend this capture through the shared branch. Its visibility
+            // event now covers both producers. The reader fence is unchanged.
+            portable::round_scores(m.scores,1,stream);
+            check(cudaGetLastError());
+            shared_rows(x,m,1,stream);
+        }
     }
 
     void ffn(const float* x, float* result, ExclusiveExperts& experts, Scratch tmp, int rows = 1, bool group = true) const {
-        constexpr std::string_view base = "mlp.";
         // HC capture already includes the router when both switches are on.
         if (graphs && graphs->shared()) {
             if (!graphs->hc()) graphs->run(Region::router,layer,[&](cudaStream_t stream) {
                 router(x,tmp,rows,stream);
             });
         } else if (!building()) router(x,tmp,rows,nullptr);
-        auto [logits,ids,scores,gate,up,mid,shared,scalar,routed] = Mlp(tmp,rows);
+        const Mlp layout(tmp,rows);
+        const auto& [logits,ids,scores,gate,up,mid,shared,scalar,routed] = layout;
         if (numpy) {
             portable::scores(logits,ids,scores);
             check(cudaGetLastError());
@@ -416,24 +446,7 @@ struct Step {
         const bool hybrid = experts.hybrid();
         ExclusiveExperts::Route route{};
         const auto project_shared = [&](cudaStream_t stream = nullptr) {
-            QSA_RANGE("QSA.shared_expert");
-            if (graphs && graphs->fused(4) && rows == 1) {
-                const auto g = weight({base,"shared_expert.gate_proj"},I*H,true);
-                const auto u = weight({base,"shared_expert.up_proj"},I*H,true);
-                const auto w = weight({base,"shared_expert_gate"},H,true);
-                portable::shared_projection(g.data,u.data,w.data,x,mid,scalar,stream);
-                check(cudaGetLastError());
-                project({base,"shared_expert.down_proj"},mid,shared,H,I,1,stream);
-                return;
-            }
-            project({base,"shared_expert.gate_proj"}, x, gate, I, H, rows,stream);
-            project({base,"shared_expert.up_proj"}, x, up, I, H, rows,stream);
-            if (numpy || native) {
-                portable::swiglu(gate,up,mid,false,stream,native,rows);
-            } else moe::expert_swiglu(gate, up, I, 1, I, mid);
-            check(cudaGetLastError());
-            project({base,"shared_expert.down_proj"}, mid, shared, H, I, rows,stream);
-            project({base,"shared_expert_gate"}, x, scalar, 1, H, rows,stream);
+            shared_rows(x,layout,rows,stream);
         };
         if (rows > 1) {
             project_shared();
@@ -450,6 +463,7 @@ struct Step {
         // Device rounding and shared projections do not feed cache selection.
         const bool early = !hybrid && experts.early_demand();
         const auto prepare_scores = [&] {
+            if (graphs && graphs->fused(64)) return;
             if (graphs && graphs->shared()) {
                 graphs->run(Region::shared,layer,[&](cudaStream_t stream) {
                     portable::round_scores(scores,1,stream);

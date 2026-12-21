@@ -40,6 +40,7 @@ struct Q4Overrides {
     bool query_demand = false;
     bool mapped_status = false;
     bool early_shared = false;
+    unsigned fusion = 0; // Experimental single-token kernels, requires native_graphs == 31
     unsigned native_graphs = 0; // 1 HC/GDN, 2 shared/router, 4 split experts, 8 attention, 16 route mirror
     bool graph_decode = false;
     bool split_decode = false;
@@ -108,6 +109,7 @@ struct Q4Plan {
     bool query_demand = false;
     bool mapped_status = false;
     bool early_shared = false;
+    unsigned fusion = 0; // Experimental single-token kernels, requires native_graphs == 31
     unsigned native_graphs = 0; // 1 HC/GDN, 2 shared/router, 4 split experts, 8 attention, 16 route mirror
     bool graph_decode = false;
     bool split_decode = false;

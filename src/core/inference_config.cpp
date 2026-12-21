@@ -111,7 +111,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
-           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.query_demand || o.mapped_status || o.early_shared || o.native_graphs || o.graph_decode || o.split_decode || o.skip_merge_clear || o.async_route || o.defer_status || o.diagnostics || o.reasoning_effort!="off" ||
+           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.query_demand || o.mapped_status || o.early_shared || o.fusion || o.native_graphs || o.graph_decode || o.split_decode || o.skip_merge_clear || o.async_route || o.defer_status || o.diagnostics || o.reasoning_effort!="off" ||
            o.kv_slots || o.kv_async || o.dynamic_budget || o.attention_backend || o.tensor || o.reserve_mib!=1536;
 }
 
@@ -252,6 +252,9 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     plan.attention_backend=requested_backend==A::automatic ? A::reference : requested_backend;
     plan.tensor=plan.attention_backend==A::tensor_core;
     plan.native_graphs=p.native_graphs;
+    require(!p.fusion || (p.native_graphs == 31 && p.fusion <= 127),
+            "Decode fusion requires --native-graphs 31 and a supported fusion mask");
+    plan.fusion=p.fusion;
     require(!p.native_graphs || (p.native_graphs<=31 && (!(p.native_graphs&16) || (p.native_graphs&2)) &&
             managed && !plan.tensor &&
             p.split_decode && p.mapped_status && p.async_route && p.defer_status && p.skip_merge_clear &&
@@ -513,6 +516,7 @@ std::string describe(const EffectiveConfig& c) {
           << " group_decode=" << q.group_decode << " query_demand=" << q.query_demand
           << " mapped_status=" << q.mapped_status
           << " early_shared=" << q.early_shared
+          << " fusion=" << q.fusion
           << " native_graphs=" << q.native_graphs
           << " graph_decode=" << q.graph_decode
           << " split_decode=" << q.split_decode

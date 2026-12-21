@@ -39,12 +39,12 @@ public:
     };
 
     Generation(DecoderSession& session, NgramReader& reader, const NgramHash& hash,
-               float scale, ExclusiveExperts& experts, WeightLookup weights, unsigned graph_mask = 0)
+               float scale, ExclusiveExperts& experts, WeightLookup weights, unsigned graph_mask = 0, unsigned fusion = 0)
         : session_(session), reader_(reader), hash_(hash), scale_(scale),
           experts_(experts), weights_(std::move(weights)), logits_(vocab),
           ids_(session.capacity()), modes_(session.capacity()), phases_(session.capacity()) {
         if (session_.position() || !weights_) throw std::invalid_argument("Q4 generation initialization");
-        if (graph_mask) graphs_ = session_.prepare_graphs(graph_mask,experts_,weights_,scale_);
+        if (graph_mask || fusion) graphs_ = session_.prepare_graphs(graph_mask,experts_,weights_,scale_,fusion);
     }
     Generation(const Generation&) = delete;
     Generation& operator=(const Generation&) = delete;

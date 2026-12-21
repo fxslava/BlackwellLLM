@@ -18,7 +18,7 @@ class NativeGraphs {
     static constexpr int layers = 40;
     static constexpr int regions = static_cast<int>(Region::count);
     std::array<cudaGraphExec_t, 2*layers*regions> exec_{};
-    unsigned mask_;
+    unsigned mask_, fusion_;
     size_t before_ = 0;
     const int* position_;
     int* mirror_;
@@ -38,8 +38,8 @@ class NativeGraphs {
     };
 
 public:
-    NativeGraphs(unsigned mask, const int* position, const float* first, int* mirror = nullptr)
-        : mask_(mask), position_(position), mirror_(mirror), first_(first) {
+    NativeGraphs(unsigned mask, const int* position, const float* first, int* mirror = nullptr, unsigned fusion = 0)
+        : mask_(mask), fusion_(fusion), position_(position), mirror_(mirror), first_(first) {
         size_t total;
         CUDA_CHECK_THROW(cudaMemGetInfo(&before_,&total));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&capture_,cudaStreamNonBlocking));
@@ -52,6 +52,7 @@ public:
         cudaStreamDestroy(capture_);
     }
     int* mirror() const { return mirror_; }
+    bool fused(unsigned bit) const { return (fusion_ & bit) != 0; }
     bool hc() const { return mask_ & 1; }
     bool shared() const { return mask_ & 2; }
     bool experts() const { return mask_ & 4; }

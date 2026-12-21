@@ -71,6 +71,7 @@ void print_usage(const char* exe) {
         "  --mapped-status\n"
         "  --early-shared\n"
         "  --graph-decode\n"
+        "  --fusion MASK         native graphs 31 only (1 HC, 2 GDN, 4 shared, 8 routed, 16 QSA, 32 greedy, 64 shared tail)\n"
         "  --native-graphs MASK  mapped11 bits 1 HC/GDN, 2 router/shared, 4 experts, 8 attention, 16 mapped route (needs 2)\n"
         "  --split-decode  --skip-merge-clear\n"
         "  --async-route  --defer-status\n"
@@ -210,6 +211,11 @@ bool parse_args(int argc, char** argv, Options& opt) {
             else if (name == "--skip-merge-clear") {
                 if (eq != arg.npos) bad_usage("--skip-merge-clear takes no value");
                 q.skip_merge_clear = true;
+            }
+            else if (name == "--fusion") {
+                auto mask = count();
+                if (!mask || mask > 127) bad_usage("--fusion expects 1..127");
+                q.fusion = static_cast<unsigned>(mask);
             }
             else if (name == "--native-graphs") {
                 auto mask = count();
