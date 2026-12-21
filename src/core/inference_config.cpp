@@ -111,7 +111,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
-           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.query_demand || o.async_route || o.defer_status || o.diagnostics || o.reasoning_effort!="off" ||
+           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.query_demand || o.split_decode || o.skip_merge_clear || o.async_route || o.defer_status || o.diagnostics || o.reasoning_effort!="off" ||
            o.kv_slots || o.kv_async || o.dynamic_budget || o.attention_backend || o.tensor || o.reserve_mib!=1536;
 }
 
@@ -188,6 +188,10 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p, size_t prompt_capacity)
     plan.precleared=p.precleared;
     plan.group_decode=p.group_decode;
     plan.query_demand=p.query_demand;
+    plan.split_decode=p.split_decode;
+    require(!p.split_decode || p.group_decode,"split-decode requires grouped decode");
+    plan.skip_merge_clear=p.skip_merge_clear;
+    require(!p.skip_merge_clear || p.group_decode,"skip-merge-clear requires grouped decode");
     plan.async_route=p.async_route;
     require(!p.async_route || p.group_decode,"async-route requires grouped decode");
     plan.defer_status=p.defer_status;
@@ -492,6 +496,8 @@ std::string describe(const EffectiveConfig& c) {
                                      q.transfer==ExpertTransfer::eager ? "eager" : "demand")
           << " early_demand=" << q.early_demand << " reclaim_banks=" << q.reclaim_banks << " reuse_status=" << q.precleared
           << " group_decode=" << q.group_decode << " query_demand=" << q.query_demand
+          << " split_decode=" << q.split_decode
+          << " skip_merge_clear=" << q.skip_merge_clear
           << " async_route=" << q.async_route
           << " defer_status=" << q.defer_status
           << " expert_storage=" << (q.pinned_experts ? "pinned" : "staged")

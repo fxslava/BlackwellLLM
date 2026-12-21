@@ -162,6 +162,7 @@ public:
         bool early_demand = false, reclaim_banks = false, precleared = false;
         bool group_decode = false;
         bool defer_status = false;
+        bool skip_merge_clear = false;
         bool split_decode = false; // issue mixed-route hits before the first upload wait
         bool query_demand = false; // one nonblocking transfer query per nonempty decode group
         size_t direct_budget = 0; // zero selects the original staged path

@@ -87,7 +87,7 @@ public:
         : experts_(checked_count(source.experts_per_layer)), cache_(source, slots) {}
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config)
-        : stream_layers_(config.stream_layers), group_decode_(config.group_decode), experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source,config)),
+        : stream_layers_(config.stream_layers), group_decode_(config.group_decode), skip_clear_(config.skip_merge_clear), experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source,config)),
           cache_(batch_->bind(source),slots,config) {}
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config,
@@ -163,6 +163,7 @@ public:
         verify_status();
     }
     bool group_decode() const { return group_decode_; }
+    bool skip_merge_clear() const { return group_decode_ && skip_clear_; }
     void finish_pending(std::stop_token stop) {
         if (cache_.pending_group()) {
             cache_.finish_group({static_cast<const int*>(batch_->flags.base()),batch_flags},stop);
@@ -330,7 +331,7 @@ private:
     std::array<std::unique_ptr<cpu::Team>,4> singleton_;
 #endif
     bool tile_active_ = false;
-    bool stream_layers_ = false, group_decode_ = false;
+    bool stream_layers_ = false, group_decode_ = false, skip_clear_ = false;
     size_t experts_;
     std::unique_ptr<Batch> batch_;
     Cache cache_;

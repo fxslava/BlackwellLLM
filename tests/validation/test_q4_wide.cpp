@@ -85,6 +85,7 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
         cfg.group_decode = mode!=0;
         cfg.split_decode = mode==2;
         cfg.async_route = mode!=0 && precleared;
+        cfg.skip_merge_clear = mode!=0 && precleared;
         cfg.replicate = true;
         cfg.early_demand = early;
         cfg.precleared = precleared;

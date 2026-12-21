@@ -68,6 +68,7 @@ void print_usage(const char* exe) {
         "  --batched-prefill   experimental GPU, paged BF16 arithmetic, --chunk 2..8\n"
         "  --prefill-mode auto|serial|small|wide  --prefill-width N (1..1024)\n"
         "  --early-demand  --reclaim-banks  --reuse-status  --group-decode  --query-demand (GPU experts)\n"
+        "  --split-decode  --skip-merge-clear\n"
         "  --async-route  --defer-status\n"
         "  --expert-storage staged|pinned  --pinned-mib N (includes all session pools)\n"
         "  --expert-residency auto|exclusive|replicated  --expert-transfer auto|demand|late|eager\n"
@@ -197,6 +198,14 @@ bool parse_args(int argc, char** argv, Options& opt) {
             else if (name == "--defer-status") {
                 if (eq != arg.npos) bad_usage("--defer-status takes no value");
                 q.defer_status = true;
+            }
+            else if (name == "--split-decode") {
+                if (eq != arg.npos) bad_usage("--split-decode takes no value");
+                q.split_decode = true;
+            }
+            else if (name == "--skip-merge-clear") {
+                if (eq != arg.npos) bad_usage("--skip-merge-clear takes no value");
+                q.skip_merge_clear = true;
             }
             else if (name == "--group-decode" || name == "--query-demand") {
                 if (eq != arg.npos) bad_usage("Grouped decode switches take no value");

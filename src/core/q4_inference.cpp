@@ -109,6 +109,8 @@ public:
         migration.precleared = p.precleared;
         migration.group_decode = p.group_decode;
         migration.query_demand = p.query_demand;
+        migration.split_decode = p.split_decode;
+        migration.skip_merge_clear = p.skip_merge_clear;
         migration.async_route = p.async_route;
         migration.defer_status = p.defer_status;
         migration.direct_budget = p.pinned_experts ? p.expert_pin : 0;

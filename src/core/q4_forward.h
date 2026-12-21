@@ -545,7 +545,10 @@ struct Step {
             }
             if (flags) experts.check_batch(flags);
         }
-        check(cudaMemsetAsync(result, 0, H*sizeof(float)));
+        // The grouped native merge assigns all H outputs without reading
+        // result. The ordered residual and all other callers retain the clear.
+        if (!experts.skip_merge_clear() || !native)
+            check(cudaMemsetAsync(result, 0, H*sizeof(float)));
         if (trace) experts.finish_pending(stop);
         if (numpy || native) portable::finish(routed,shared,scalar,result,native);
         else moe::finish_ffn(routed, shared, scalar, 1, H, result);
