@@ -252,8 +252,11 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     plan.attention_backend=requested_backend==A::automatic ? A::reference : requested_backend;
     plan.tensor=plan.attention_backend==A::tensor_core;
     plan.native_graphs=p.native_graphs;
-    require(!p.fusion || (p.native_graphs == 31 && p.fusion <= 255),
+    require(!p.fusion || (p.native_graphs == 31 && p.fusion <= 2047),
             "Decode fusion requires --native-graphs 31 and a supported fusion mask");
+    require(!(p.fusion & 1792) || (!(p.fusion & 64) && p.reclaim_banks && p.pinned_experts &&
+            (!(p.fusion & 1024) || (p.fusion & 512)) && !((p.fusion & 512) && (p.fusion & 8))),
+            "Asynchronous routing requires pinned reclaimed banks, separate shared and expanded scales");
     plan.fusion=p.fusion;
     require(!p.native_graphs || (p.native_graphs<=31 && (!(p.native_graphs&16) || (p.native_graphs&2)) &&
             managed && !plan.tensor &&
@@ -281,7 +284,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
 
     require(plan.protection<=2, "Expert protection depth must be 0, 1 or 2");
     require(!p.slots || (*p.slots && *p.slots<=moe::ExpertCache::kMaxMigrationSlots),
-            "Qwen4 expert slots must be in [1,1024]");
+            "Qwen4 expert slots must be in [1,1213]");
     require(plan.ple>=PleStorage::hybrid && plan.ple<=PleStorage::ssd, "Invalid Qwen4 PLE placement");
     const bool hybrid=plan.schedule!=Execution::gpu;
     if (hybrid) {
@@ -307,7 +310,7 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     const size_t commit=host.ullAvailPageFile;
     plan.commit_budget=(std::min)(commit-(std::min)(commit,2048*MiB),o.ram_bytes.value_or(SIZE_MAX));
     // Reject invalid fixed constraints without initializing CUDA.
-    const auto requested=p.slots.value_or(moe::ExpertCache::kMaxMigrationSlots);
+    const auto requested=p.slots.value_or(1024);
     const bool adaptive=o.autotune && !p.slots;
     plan.vram_budget=(std::min)(o.vram_bytes.value_or(SIZE_MAX),9216*MiB);
     auto admit=[&] {
@@ -369,7 +372,8 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
     require(!plan.pinned_experts || (!hybrid && plan.residency==ExpertResidency::replicated),
             "Pinned expert storage requires replicated GPU experts");
     plan.workspace_pin = DecoderSession::staging_for(width);
-    plan.other_pin = ExclusiveExperts::auxiliary_pinned(hybrid, plan.async_route);
+    plan.other_pin = ExclusiveExperts::auxiliary_pinned(hybrid, plan.async_route)
+                   + ExclusiveExperts::projection_bytes(plan.fusion);
     plan.kv_pin = pages.pinned;
     const size_t extra_pin = plan.workspace_pin + plan.other_pin + plan.kv_pin;
     // The load-only pinned upload is gone before session construction.
@@ -386,6 +390,8 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
                         + Generation::history_bytes(context) + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
     plan.device_workspace = DecoderSession::workspace_for(width) + sizeof(float)*DecoderSession::extra_scores(width,context);
     if (plan.native_graphs & 4) plan.device_workspace += NativeExpertGraphs::device_bytes;
+    if (plan.fusion & 512) plan.device_workspace += sizeof(BankGroup);
+    if (plan.fusion & 1024) plan.device_workspace += 40*256*sizeof(int);
     // Preserve driver and metadata slack separately from known payloads.
     plan.host_allowance = 2048*MiB + 96*MiB;
     plan.device_allowance = 1024*MiB;

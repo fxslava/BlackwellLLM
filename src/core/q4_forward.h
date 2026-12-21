@@ -428,13 +428,35 @@ struct Step {
         project({base,"shared_expert.down_proj"}, mid, shared, H, I, rows,stream);
         project({base,"shared_expert_gate"}, x, scalar, 1, H, rows,stream);
     }
-    void router(const float* x, Scratch tmp, int rows, cudaStream_t stream) const {
+    static BankGroup decode_bank(const float* x, Scratch tmp, int* invalid) {
+        BankGroup bank{};
+        bank.count = 8;
+        bank.input = x;
+        bank.invalid = invalid;
+        if (uintptr_t(tmp.free.data()) % alignof(float2)) tmp.take(1);
+        bank.restored = tmp.take(16*H);
+        bank.gate_up = tmp.take(16*I);
+        bank.down = tmp.take(8*H);
+        bank.scales = tmp.take(8*Nvfp4Record::scales);
+        return bank;
+    }
+
+    void router(const float* x, Scratch tmp, int rows, cudaStream_t stream, ExclusiveExperts& experts) const {
         QSA_RANGE("QSA.router");
         Mlp m(tmp,rows);
         project({"mlp.","gate"},x,m.logits,256,H,rows,stream);
         if (graphs && graphs->mirror())
             check(moe::launch_mapped_top8(m.logits,m.ids,m.scores,graphs->mirror(),stream));
         else check(moe::launch_router_topk(m.logits,m.ids,m.scores,rows,256,8,stream));
+        if (graphs && graphs->fused(512)) {
+            // Mirror the small-row arena layout in ffn. This status is
+            // device-private until the input fence, independent of the
+            // previous layer's mapped status awaiting host validation.
+            tmp.take<int>(8);
+            tmp.take(H);
+            auto* error = tmp.take<int>(ExclusiveExperts::batch_flags);
+            check(lookup_residency(experts.residency(),decode_bank(x,tmp,error),m.ids,layer,stream));
+        }
         if (graphs && graphs->fused(64)) {
             // The mapped mirror already contains unrounded probabilities.
             // Extend this capture through the shared branch. Its visibility
@@ -449,9 +471,9 @@ struct Step {
         // HC capture already includes the router when both switches are on.
         if (graphs && graphs->shared()) {
             if (!graphs->hc()) graphs->run(Region::router,layer,[&](cudaStream_t stream) {
-                router(x,tmp,rows,stream);
+                router(x,tmp,rows,stream,experts);
             });
-        } else if (!building()) router(x,tmp,rows,nullptr);
+        } else if (!building()) router(x,tmp,rows,nullptr,experts);
         const Mlp layout(tmp,rows);
         const auto& [logits,ids,scores,gate,up,mid,shared,scalar,routed] = layout;
         if (numpy) {
@@ -476,9 +498,14 @@ struct Step {
             emit("shared",shared,rows*H);
             return;
         }
-        // The CPU validates the downloaded scores before any rank issues.
+        // The CPU validates scores before DMA and terminal publication.
         // Device rounding and shared projections do not feed cache selection.
         const bool early = !hybrid && experts.early_demand();
+        const bool gpu_hits = graphs && graphs->fused(512);
+        const bool ahead = graphs && graphs->fused(256);
+        const auto residents = [&](cudaStream_t stream) {
+            check(run_residents(experts.residency().group,stream));
+        };
         const auto prepare_scores = [&] {
             if (graphs && graphs->fused(64)) return;
             if (graphs && graphs->shared()) {
@@ -486,6 +513,7 @@ struct Step {
                     portable::round_scores(scores,1,stream);
                     check(cudaGetLastError());
                     project_shared(stream);
+                    if (gpu_hits && ahead) residents(stream);
                 });
                 return;
             }
@@ -498,6 +526,7 @@ struct Step {
         };
         if (building()) {
             if (graphs->shared()) prepare_scores();
+            if (gpu_hits && !ahead) graphs->run(Region::residents,layer,residents);
             return;
         }
         bool prepared = false;
@@ -506,9 +535,12 @@ struct Step {
             experts.read_route(route,ids,[&] {
                 if (trace) return; // observation preserves the original callback order
                 QSA_RANGE("QSA.prepare_shared");
-                prepare_scores();
-                prepared = true;
-            },graphs && graphs->mirror());
+                if (gpu_hits && !ahead) graphs->run(Region::residents,layer,residents);
+                else {
+                    prepare_scores();
+                    prepared = true;
+                }
+            },graphs && graphs->mirror(),gpu_hits || ahead);
         }
         experts.finish_pending(stop);
         if (!early) prepare_scores();
@@ -547,25 +579,20 @@ struct Step {
             // Single row, eight distinct records, one stable expert-ID order.
             // Every provisional buffer is fully written by the group. The
             // sticky status alone needs a clear before the input fence.
-            BankGroup bank{};
-            bank.count = 8;
-            bank.input = x;
+            const auto* early_error = gpu_hits ? flags : nullptr;
+            const auto* packet = gpu_hits ? experts.check_projection(layer,ordered) : nullptr;
             const auto mapped = experts.mapped_status();
             if (mapped) {
                 QSA_RANGE("QSA.mapped_status");
                 experts.reset_mapped_status();
                 flags = mapped;
             }
-            bank.invalid = flags;
-            if (uintptr_t(tmp.free.data()) % alignof(float2)) tmp.take(1);
-            bank.restored = tmp.take(16*H);
-            bank.gate_up = tmp.take(16*I);
-            bank.down = tmp.take(8*H);
-            bank.scales = tmp.take(8*Nvfp4Record::scales);
+            auto bank = decode_bank(x,tmp,flags);
             experts.dispatch_decode(layer,ordered,weights,flags,[&](bool split) {
                 if (!prepared) prepare_scores();
                 if (!mapped && !split) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
             },[&](std::span<const uint8_t* const> records, unsigned hits, bool first) {
+                if (gpu_hits && first) return; // already issued on producer FIFO
                 QSA_RANGE("QSA.expert_gpu");
                 // The completed router D2H proves x and all earlier scratch
                 // users are done. The first phase never reads rounded scores
@@ -581,10 +608,10 @@ struct Step {
                     std::copy_n(experts.factors(layer,ordered[j]),6,entry.factors);
                 }
                 if (graphs && graphs->experts()) {
-                    QSA_RANGE(first ? "QSA.decode_resident" : hits ? "QSA.decode_missing" : "QSA.decode_group");
+                    QSA_RANGE(first ? "QSA.decode_resident" : hits && hits!=255 ? "QSA.decode_missing" : "QSA.decode_group");
                     auto* native_graphs = experts.native_experts();
                     if (!native_graphs) throw std::logic_error("Missing native expert graphs");
-                    check(native_graphs->replay(phase,mask,!first,ranks.data(),scores,routed,compute));
+                    check(native_graphs->replay(phase,mask,!first,ranks.data(),scores,routed,compute,early_error));
                 } else if (!hits) {
                     QSA_RANGE("QSA.decode_group");
                     check(launch_decode_group(phase,ranks.data(),scores,routed,compute,experts.decode_graph()));
@@ -599,7 +626,7 @@ struct Step {
                     QSA_RANGE("QSA.decode_scatter");
                     check(launch_decode_scatter(bank.down,ranks.data(),scores,routed,compute));
                 }
-            },stop);
+            },stop,packet);
         } else if (hybrid) {
             const auto offsets = experts.hybrid_dispatch(layer, ordered, weights, x, down, flags,
                 prepare, [&](int id, const uint8_t* record, float* row, int* status) {
@@ -729,7 +756,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
             step.emit("attn_join", y, t*D);
             step.read("mlp_hyper_connection.", y, mixed, injection, tmp,rows,stream);
             step.emit("mlp_input", mixed, t*H);
-            if (hc && graphs->shared()) step.router(mixed,tmp,1,stream);
+            if (hc && graphs->shared()) step.router(mixed,tmp,1,stream,experts);
         };
         const auto front = [&](cudaStream_t stream) {
             if (hc && step.layer>1) residual(stream);
@@ -745,6 +772,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
                 after_attention(stream);
             }
         };
+        if (!building && graphs && graphs->fused(512)) experts.project_layer(step.layer);
         if (hc) graphs->run(Region::front,step.layer,front);
         else if (!building) front(nullptr);
         if (full) {

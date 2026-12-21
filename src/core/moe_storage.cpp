@@ -941,7 +941,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                           std::stop_token stop, std::span<const uint8_t> row_masks,
                           std::span<const RowUse> usage,
                           const std::function<void()>& after_submit, const GroupConsumer& group,
-                          const ResidentConsumer& residents) {
+                          const ResidentConsumer& residents, std::span<const int> projected_misses) {
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active || !c.migration->generation)
         throw std::logic_error("MoE: begin a token before migration");
@@ -1031,7 +1031,21 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 hit_mask |= uint64_t{1} << r;
                 move.victim = move.key;
             }
-            for (size_t r = 0; r < ids.size(); ++r) {
+            // The producer has already compacted misses in ascending ID
+            // order. Check the entire packet before the first overwrite.
+            if (projected_misses.data()) {
+                unsigned expected = 0;
+                for (int r : projected_misses) {
+                    if (unsigned(r)>=ids.size() || (1u<<r)<=expected)
+                        throw std::logic_error("Unordered projected demand");
+                    expected |= 1u<<r;
+                }
+                if ((expected ^ hit_mask) != (1u<<ids.size())-1)
+                    throw std::logic_error("Stale projected demand");
+            }
+            const auto count = projected_misses.data() ? projected_misses.size() : ids.size();
+            for (size_t i = 0; i < count; ++i) {
+                const size_t r = projected_misses.data() ? projected_misses[i] : i;
                 if (hit_mask & (uint64_t{1} << r)) continue;
                 check_cancel();
                 auto& move = m.moves[r];
@@ -1233,6 +1247,43 @@ size_t ExpertCache::free_slots() const {
     if (c.host.empty() || c.faulted || (c.migration && c.migration->active))
         throw std::logic_error("MoE: unavailable exclusive cache");
     return (c.migration ? c.migration->keys.size() : c.slots.size()) - c.counters.device_experts;
+}
+
+const uint8_t* ExpertCache::projected_base() const {
+    const auto& c = *impl_;
+    if (!c.migration || !c.migration->config.reclaim_banks || !c.direct_bytes ||
+        !c.device.get() || c.count!=256 || c.host.size()!=40*256)
+        throw std::logic_error("Invalid fixed expert projection");
+    return c.device.get();
+}
+
+void ExpertCache::project_layer(int* dst, size_t layer, bool incremental) const {
+    const auto& m = *impl_->migration;
+    if (layer>=40 || m.poisoned || (m.active && !m.pending))
+        throw std::logic_error("Stale projected route");
+    if (incremental && layer) {
+        if (!m.pending) throw std::logic_error("Missing decode generation");
+        for (const auto& move : m.moves) {
+            *dst++ = move.victim==empty_key ? -1 : int(move.victim);
+            *dst++ = int(move.key);
+            *dst++ = int(move.slot);
+        }
+    } else {
+        const auto first = incremental ? 0 : layer*256;
+        const auto size = incremental ? 40*256 : 256;
+        for (int i=0; i<size; ++i) {
+            const auto slot = m.by_key[first+i];
+            dst[i] = slot==empty_key ? -1 : int(slot);
+        }
+    }
+}
+
+int ExpertCache::projected_slot(size_t layer, int id) const {
+    const auto& m = *impl_->migration;
+    if (layer>=40 || unsigned(id)>=256 || m.active || m.poisoned)
+        throw std::logic_error("Invalid projected lookup");
+    const auto slot = m.by_key.at(layer*256+id);
+    return slot==empty_key ? -1 : int(slot);
 }
 
 bool ExpertCache::on_device(size_t layer, int expert) const {

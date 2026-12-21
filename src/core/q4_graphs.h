@@ -6,7 +6,7 @@
 
 namespace blackwell::qwen4::decoder_detail {
 
-enum class Region { front, after_attention, router, shared, before_ple, head,
+enum class Region { front, after_attention, router, shared, residents, before_ple, head,
                     attention, attentionPool, attentionLong, attentionLongPool, attentionOut, count };
 
 // One immutable dispatch table per generation owner. Graphs bind that owner's

@@ -8,6 +8,7 @@
 #include "memory_pool.h"
 #include "q4_hybrid.h"
 #include <cstring>
+#include <cfloat>
 #include <stop_token>
 #include <stdexcept>
 #include <bitset>
@@ -37,6 +38,10 @@ public:
         std::array<float,capacity> probabilities;
     };
 
+    static constexpr size_t projection_bytes(unsigned mask) {
+        return mask & 512 ? sizeof(ResidencyPacket)+256*sizeof(int)*(mask&1024 ? 40 : 1) : 0;
+    }
+
 private:
     using Cache = moe::ExpertCache;
     struct Batch {
@@ -49,6 +54,10 @@ private:
         int* mapped = nullptr;
         Routes routes;
         PinnedHostPool route;
+        PinnedHostPool projection;
+        DeviceBuffer<BankGroup> provisional;
+        DeviceBuffer<int> directory;
+        ResidencyView view{};
         cudaEvent_t visible = nullptr;
         std::unique_ptr<DecodeGraph> graph;
         std::unique_ptr<NativeExpertGraphs> native;
@@ -111,6 +120,17 @@ public:
             batch_->graph = std::make_unique<DecodeGraph>();
             CUDA_CHECK_THROW(batch_->graph->initialize(batch_->compute));
         }
+        if (config.routing & 512) {
+            auto& b = *batch_;
+            b.projection.reserve(projection_bytes(config.routing));
+            void* ptr = nullptr;
+            CUDA_CHECK_THROW(cudaHostGetDevicePointer(&ptr,b.projection.base(),0));
+            auto* packet = static_cast<ResidencyPacket*>(ptr);
+            b.provisional.allocate(1);
+            if (config.routing & 1024) b.directory.allocate(40*256);
+            b.view = {reinterpret_cast<int*>(packet+1), b.directory.get(),packet,
+                      cache_.projected_base(),int(slots),b.provisional.get()};
+        }
         if (config.native_experts) {
             size_t before, after, total;
             CUDA_CHECK_THROW(cudaMemGetInfo(&before,&total));
@@ -150,11 +170,41 @@ public:
     }
     size_t pinned_bytes() const {
         return cache_.pinned_bytes() + (hybrid_ ? hybrid_->pinned_bytes() : 0)
-             + (batch_ ? batch_->flags.capacity() + batch_->route.capacity() : 0);
+             + (batch_ ? batch_->flags.capacity() + batch_->route.capacity() + batch_->projection.capacity() : 0);
     }
     static constexpr size_t auxiliary_pinned(bool hybrid, bool async_route = false) {
         return batch_flags*sizeof(int) + (hybrid ? HybridTransport::staging_bytes : 0)
              + (async_route ? sizeof(Route) : 0);
+    }
+
+    ResidencyView residency() const {
+        if (!batch_ || !batch_->view.group) throw std::logic_error("Missing GPU residency binding");
+        return batch_->view;
+    }
+    void project_layer(size_t layer) {
+        auto* packet = static_cast<ResidencyPacket*>(batch_->projection.base());
+        cache_.project_layer(reinterpret_cast<int*>(packet+1),layer,batch_->view.directory!=nullptr);
+    }
+    const ResidencyPacket* check_projection(size_t layer, const std::array<int,8>& sorted) const {
+        const auto& p = *static_cast<const ResidencyPacket*>(batch_->projection.base());
+        unsigned miss = 0, hits = 0;
+        for (int i=0; i<8; ++i) {
+            if (p.slots[i]!=cache_.projected_slot(layer,sorted[i]))
+                throw std::logic_error("Stale GPU slot");
+            if (p.slots[i]>=0) {
+                hits |= 1u<<i;
+                const auto* scales = factors(layer,sorted[i]);
+                for (int j=0; j<6; j+=2) {
+                    const float a = scales[j], b = scales[j+1];
+                    if (a<512*FLT_MIN || !std::isfinite((a*448.f)*6.f) ||
+                        !(a*b>0) || !std::isfinite(a*b))
+                        throw std::runtime_error("Invalid resident factors");
+                }
+            }
+            else if (p.missing[miss++]!=i) throw std::logic_error("Bad GPU miss list");
+        }
+        if (p.hits!=hits || p.count!=miss) throw std::logic_error("Bad GPU hit mask");
+        return &p;
     }
 
     // Top-8 writes adjacent IDs and scores on the legacy stream. The host
@@ -169,7 +219,7 @@ public:
     }
     void read_route(Route& out, const int* ids) { read_route(out,ids,[] {}); }
     template<class Prepare>
-    void read_route(Route& out, const int* ids, Prepare&& prepare, bool mirrored = false) {
+    void read_route(Route& out, const int* ids, Prepare&& prepare, bool mirrored = false, bool ahead = false) {
         if (!batch_ || !batch_->visible) {
             CUDA_CHECK_THROW(cudaMemcpy(&out,ids,sizeof(out),cudaMemcpyDeviceToHost));
             return;
@@ -184,7 +234,7 @@ public:
             // The route row is immutable in pinned memory after the event.
             // Independent kernels on the producer stream can follow the copy
             // while the CPU waits. No lease or status is published here.
-            if (batch_->early_shared) prepare();
+            if (batch_->early_shared || ahead) prepare();
             CUDA_CHECK_THROW(cudaEventSynchronize(batch_->visible));
         } catch (...) {
             // Even failure to record the fence may leave a copy in flight.
@@ -230,11 +280,12 @@ public:
     }
     template<class Setup,class Launch>
     void dispatch_decode(size_t layer, std::span<const int> ids, std::span<const float> scores,
-                         const int* flags, Setup&& setup, Launch&& launch, std::stop_token stop) {
+                         const int* flags, Setup&& setup, Launch&& launch, std::stop_token stop,
+                         const ResidencyPacket* projected = nullptr) {
         validate(ids,scores);
         if (!group_decode_ || !flags || !batch_ || hybrid() || (batch_->mapped && flags!=batch_->mapped))
             throw std::logic_error("Q4: invalid grouped decoder");
-        unsigned hits = 0;
+        unsigned hits = projected ? projected->hits : 0;
         auto first = [&](std::span<const uint8_t* const> records, unsigned mask) {
             hits = mask;
             launch(records,hits,true);
@@ -244,7 +295,8 @@ public:
             launch(records,hits,false);
             if (!batch_->mapped) copy_status(flags);
         };
-        cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue),std::ref(first));
+        cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue),std::ref(first),
+                       projected ? std::span<const int>(projected->missing,projected->count) : std::span<const int>{});
         if (!cache_.pending_group()) verify_status();
     }
     void resize_replicas(size_t slots) {
@@ -259,6 +311,7 @@ public:
     }
     void release() { cache_.release(); }
     void cancel() {
+        if (batch_ && batch_->view.group) CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
         if (batch_) CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
         if (hybrid_) hybrid_->drain();
         cache_.clear();

@@ -201,7 +201,7 @@ TEST(Q4CpuDecoder, BudgetsExclusiveRecordsAndDisjointStreams) {
     EXPECT_EQ(async.pinned_bytes,16u*1769504);
     real.free_vram = async.device_bytes + 1536*MiB - 1;
     EXPECT_THROW(plan_prefix(real,true),std::runtime_error);
-    ++real.requested_slots;
+    real.requested_slots = blackwell::moe::ExpertCache::kMaxMigrationSlots+1;
     EXPECT_THROW(plan_prefix(real,true),std::invalid_argument);
     EXPECT_EQ(plan.peak_host_bytes, b.ram_budget);
     b.free_vram = (1536 + 6 + 8)*MiB;

@@ -104,6 +104,25 @@ public:
     [[nodiscard]] cudaError_t initialize(cudaStream_t stream) noexcept;
 };
 
+// Read exactly once by the lookup CTA after Top-8. Host may reuse the
+// input and inspect the output only after the router visibility event.
+struct ResidencyPacket {
+    int slots[8]; // ascending expert ID order, -1 for a miss
+    unsigned hits, count;
+    int missing[8]; // compact indices into slots
+};
+struct ResidencyView {
+    const int* projected;
+    int* directory; // optional GPU-maintained inverse map
+    ResidencyPacket* packet;
+    const uint8_t* base;
+    int capacity;
+    BankGroup* group;
+};
+cudaError_t lookup_residency(ResidencyView view, BankGroup group, const int* ids,
+                             int layer, cudaStream_t stream) noexcept;
+cudaError_t run_residents(const BankGroup* group, cudaStream_t stream) noexcept;
+
 // One private device binding per compute stream. Each resident launch must
 // be followed by its complementary terminal launch, or drained and discarded
 // on cancellation. A full terminal launch needs no resident phase. The caller
@@ -124,7 +143,8 @@ public:
     [[nodiscard]] cudaError_t initialize(cudaStream_t stream, bool inline_scales = false) noexcept;
     [[nodiscard]] cudaError_t replay(BankGroup group, unsigned mask, bool terminal,
                                      const int* host_ranks, const float* device_scores,
-                                     float* routed, cudaStream_t stream) noexcept;
+                                     float* routed, cudaStream_t stream,
+                                     const int* early_error = nullptr) noexcept;
 };
 
 // Single-token mixed-residency decode. Enqueue two complementary nonempty

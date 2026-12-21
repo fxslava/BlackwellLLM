@@ -167,6 +167,69 @@ __global__ void decode_scatter(const float* down, DecodeRanks order, const float
     scatter_rows(down,order,scores,routed);
 }
 
+// Single CTA. A new token reseeds the optional device directory from
+// all projected tags. Subsequent layers apply only the preceding eight
+// reservations. Distinct slots and all-hit reservation exclude conflicts.
+__global__ void residency_lookup(ResidencyView v, const __grid_constant__ BankGroup g,
+                                 const int* ids, int layer) {
+    const int lane = threadIdx.x;
+    if (v.directory) {
+        if (!layer) {
+            for (int i=lane; i<40*256; i+=blockDim.x) v.directory[i] = v.projected[i];
+        } else if (lane<8) {
+            const int* delta = v.projected+3*lane;
+            if (delta[0]>=0 && delta[0]!=delta[1]) v.directory[delta[0]] = -1;
+            v.directory[delta[1]] = delta[2];
+        }
+        __syncthreads();
+    }
+    if (lane>=8) return;
+    const int id = ids[lane];
+    int row = 0;
+    for (int j=0; j<8; ++j) row += ids[j]<id || (ids[j]==id && j<lane);
+    const int* table = v.directory ? v.directory+256*layer : v.projected;
+    const int slot = unsigned(id)<256 ? table[id] : -1;
+    const bool hit = unsigned(slot)<unsigned(v.capacity);
+    const unsigned mask = __ballot_sync(255,hit);
+    // Convert rank order to ascending ID order for the ordered scatter.
+    const unsigned sorted = __reduce_or_sync(255,hit ? 1u<<row : 0u);
+    const unsigned prior = __popc(sorted & ((1u<<row)-1));
+    v.packet->slots[row] = hit ? slot : -1;
+    if (!hit) v.packet->missing[row-prior] = row;
+    if (!lane) {
+        v.packet->hits = sorted;
+        v.packet->count = 8-__popc(mask);
+        *g.invalid = 0;
+        auto& dst = *v.group;
+        dst.count = __popc(sorted);
+        dst.invalid = g.invalid;
+        dst.input = g.input;
+        dst.down = g.down;
+        dst.restored = g.restored;
+        dst.gate_up = g.gate_up;
+        dst.scales = g.scales;
+    }
+    if (hit) {
+        auto& entry = v.group->experts[prior];
+        entry.end = row+1;
+        entry.record = v.base + size_t(slot)*1769504;
+        const auto* factors = reinterpret_cast<const float*>(entry.record+3*H*I/2+scales_per);
+        for (int j=0; j<6; ++j) entry.factors[j] = factors[j];
+    }
+}
+
+__global__ void early_scales(const BankGroup* g) {
+    if (blockIdx.y<g->count) expand_scales(*g);
+}
+template<bool Down>
+__global__ void early_quantize(const BankGroup* g) {
+    if (blockIdx.y<g->count) quantize_rows<Down,true>(*g,g->count);
+}
+template<bool Down>
+__global__ void early_project(const BankGroup* g) {
+    if (blockIdx.y<g->count) project_rows<Down,true,Down>(*g,g->count);
+}
+
 namespace bound {
 struct Binding {
     BankGroup group;
@@ -181,7 +244,9 @@ static_assert(sizeof(Binding) <= NativeExpertGraphs::device_bytes);
 // another submission, pinned row or copy-engine dependency. Stream FIFO
 // orders this publication, all readers and the next phase's overwrite.
 template<bool Inline>
-__global__ void bank_scales(const __grid_constant__ Binding binding, Binding* dst) {
+__global__ void bank_scales(const __grid_constant__ Binding binding, Binding* dst, const int* early_error) {
+    if (!blockIdx.x && !blockIdx.y && !threadIdx.x && early_error && *early_error)
+        atomicExch(binding.group.invalid,1);
     if constexpr (!Inline) expand_scales(binding.group);
     if (!blockIdx.x && !blockIdx.y) {
         const auto* src = reinterpret_cast<const unsigned char*>(&binding);
@@ -199,6 +264,12 @@ __global__ void bank_quantize(const Binding* b, int rows) {
 template<bool Down, bool Inline>
 __global__ void bank_project(const Binding* b, int rows) {
     project_rows<Down,true,Down,Inline>(b->group,rows);
+}
+
+__global__ void decode_scatter(const float* down, DecodeRanks order, const float* scores,
+                               float* routed, const int* error, int* invalid) {
+    if (!blockIdx.x && !threadIdx.x && *error) atomicExch(invalid,1);
+    scatter_rows(down,order,scores,routed);
 }
 
 __global__ void decode_scatter(const Binding* b) {
@@ -292,6 +363,20 @@ cudaError_t DecodeGraph::initialize(cudaStream_t stream) noexcept {
     return cudaSuccess;
 }
 
+cudaError_t lookup_residency(ResidencyView view, BankGroup group, const int* ids,
+                             int layer, cudaStream_t stream) noexcept {
+    residency_lookup<<<1,256,0,stream>>>(view,group,ids,layer);
+    return cudaGetLastError();
+}
+cudaError_t run_residents(const BankGroup* g, cudaStream_t stream) noexcept {
+    early_scales<<<dim3(scales_per/256,8),256,0,stream>>>(g);
+    early_quantize<false><<<dim3(H/512,8,2),256,0,stream>>>(g);
+    early_project<false><<<dim3(I/8,8,2),128,0,stream>>>(g);
+    early_quantize<true><<<dim3(I/512,8),256,0,stream>>>(g);
+    early_project<true><<<dim3(H/8,8),128,0,stream>>>(g);
+    return cudaGetLastError();
+}
+
 NativeExpertGraphs::~NativeExpertGraphs() {
     if (stream_) cudaStreamSynchronize(stream_);
     for (auto exec : resident_) if (exec) cudaGraphExecDestroy(exec);
@@ -353,9 +438,9 @@ cudaError_t NativeExpertGraphs::initialize(cudaStream_t stream, bool inline_scal
 
 cudaError_t NativeExpertGraphs::replay(BankGroup group, unsigned mask, bool terminal,
                                        const int* host_ranks, const float* scores, float* routed,
-                                       cudaStream_t stream) noexcept {
+                                       cudaStream_t stream, const int* early_error) noexcept {
     constexpr unsigned full = (1u<<n)-1;
-    if (!ready_ || stream!=stream_ || !mask || mask>full || (!terminal && mask==full) ||
+    if (!ready_ || stream!=stream_ || (!mask && (!terminal || !early_error)) || mask>full || (!terminal && mask==full) ||
         group.count!=n || !group.input || !group.restored || uintptr_t(group.restored)%alignof(float2) ||
         !group.scales || !group.gate_up || !group.down || !group.invalid ||
         (terminal && (!host_ranks || !scores || !routed))) return cudaErrorInvalidValue;
@@ -374,11 +459,16 @@ cudaError_t NativeExpertGraphs::replay(BankGroup group, unsigned mask, bool term
         if (!entry.record || entry.end!=j+1 || !valid_factors(entry)) return cudaErrorInvalidValue;
         binding.group.experts[rows++] = entry;
     }
+    if (!rows) {
+        bound::decode_scatter<<<H/256,256,0,stream>>>(group.down,binding.order,scores,routed,
+                                                     early_error,group.invalid);
+        return cudaGetLastError();
+    }
     binding.group.count = rows;
     const auto exec = terminal ? terminal_[rows-1] : resident_[rows-1];
     auto* dst = static_cast<bound::Binding*>(device_);
-    if (inline_scales_) bound::bank_scales<true><<<dim3(1,rows),256,0,stream>>>(binding,dst);
-    else bound::bank_scales<false><<<dim3(scales_per/256,rows),256,0,stream>>>(binding,dst);
+    if (inline_scales_) bound::bank_scales<true><<<dim3(1,rows),256,0,stream>>>(binding,dst,early_error);
+    else bound::bank_scales<false><<<dim3(scales_per/256,rows),256,0,stream>>>(binding,dst,early_error);
     if (auto err=cudaGetLastError()) return err;
     return cudaGraphLaunch(exec,stream);
 }

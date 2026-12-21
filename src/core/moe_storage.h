@@ -143,7 +143,7 @@ public:
         std::function<void(size_t, std::span<uint8_t>)> read;
     };
     ExpertCache(const Preload& source, size_t slots);
-    static constexpr size_t kMaxMigrationSlots = 1024;
+    static constexpr size_t kMaxMigrationSlots = 1213;
     static constexpr size_t kMaxMigrationBytes = 2048ull << 20;
     static constexpr size_t kBatch = MigrationQueue::capacity;
     enum class FaultPoint { Saved, Uploaded, Consumed, Commit };
@@ -171,9 +171,15 @@ public:
         size_t direct_budget = 0; // zero selects the original staged path
         bool async_route = false; // optional pinned single-row grouped route readback
         bool native_experts = false; // immutable per-phase CUDA graphs
+        unsigned routing = 0; // 512 early resident, 1024 device directory
         bool inline_scales = false; // decode scale bytes in native projections
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
+    // Single-owner decode only. Snapshot the private projection (the
+    // preceding layer can still await its status publication).
+    const uint8_t* projected_base() const;
+    void project_layer(int* dst, size_t layer, bool incremental) const;
+    int projected_slot(size_t layer, int id) const;
     uint64_t begin_token(uint64_t sequence, size_t rows = 1);
     // Opt into layer streaming for this generation only. Called before
     // attention/recurrence, with no route information. No-op in demand mode.
@@ -198,7 +204,8 @@ public:
                  std::stop_token stop = {}, std::span<const uint8_t> row_masks = {},
                  std::span<const RowUse> usage = {},
                  const std::function<void()>& after_submit = {},
-                 const GroupConsumer& group = {}, const ResidentConsumer& residents = {});
+                 const GroupConsumer& group = {}, const ResidentConsumer& residents = {},
+                 std::span<const int> projected_misses = {});
     static constexpr size_t aligned_stride(size_t bytes) {
         if (!bytes || bytes > kBudgetBytes / 2)
             throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");
