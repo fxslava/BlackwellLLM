@@ -19,6 +19,7 @@ class NativeGraphs {
     static constexpr int regions = static_cast<int>(Region::count);
     std::array<cudaGraphExec_t, 2*layers*regions> exec_{};
     unsigned mask_;
+    size_t before_ = 0;
     const int* position_;
     cudaStream_t capture_ = nullptr;
     bool building_ = true;
@@ -37,6 +38,8 @@ class NativeGraphs {
 public:
     NativeGraphs(unsigned mask, const int* position, const float* first)
         : mask_(mask), position_(position), first_(first) {
+        size_t total;
+        CUDA_CHECK_THROW(cudaMemGetInfo(&before_,&total));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&capture_,cudaStreamNonBlocking));
     }
     NativeGraphs(const NativeGraphs&) = delete;
@@ -93,6 +96,10 @@ public:
         CUDA_CHECK_THROW(cudaStreamSynchronize(capture_));
         upload_ms_ = elapsed(start);
         building_ = false;
+        size_t after, total;
+        CUDA_CHECK_THROW(cudaMemGetInfo(&after,&total));
+        std::fprintf(stderr,"[graph-memory] free_delta_bytes=%lld table_bytes=%zu\n",
+                     static_cast<long long>(before_)-static_cast<long long>(after),sizeof(*this));
         std::fprintf(stderr,"[native-graphs] mask=%u graphs=%zu nodes=%zu capture_ms=%.3f instantiate_ms=%.3f upload_ms=%.3f\n",
                      mask_,graphs_,nodes_,capture_ms_,instantiate_ms_,upload_ms_);
     }
