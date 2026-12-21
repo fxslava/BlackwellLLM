@@ -502,7 +502,7 @@ struct Step {
                 }
                 if (!hits) {
                     QSA_RANGE("QSA.decode_group");
-                    check(launch_decode_group(phase,ranks.data(),scores,routed,compute));
+                    check(launch_decode_group(phase,ranks.data(),scores,routed,compute,experts.decode_graph()));
                 } else if (first) {
                     QSA_RANGE("QSA.decode_resident");
                     check(launch_decode_subset(phase,mask,compute));

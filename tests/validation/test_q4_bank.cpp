@@ -24,6 +24,100 @@ void same_bytes(const CudaVector<float>& expected, const CudaVector<float>& actu
     ASSERT_EQ(0,std::memcmp(a.data(),b.data(),a.size()*sizeof(float)));
 }
 
+TEST_F(Q4BankCuda, DecodeGraphRebindsSlotsScratchAndPermutation) {
+    constexpr int n=BankGroup::capacity, h=BankGroup::hidden, inner=BankGroup::inner;
+    using R=Nvfp4Record;
+    CudaVector<uint8_t> slots(n*R::stride);
+    CudaVector<float> x(2*h), scores(2*n), scales(2*n*R::scales), restored(4*n*h),
+        pair(4*n*inner), down(2*n*h), routed(2*h), ref_pair(2*n*inner), ref_down(n*h), ref(h);
+    CudaVector<int> flag(2), ref_flag(1);
+    std::mt19937 rng(347);
+    std::vector<uint8_t> bytes(slots.num_elements);
+    for (int j=0;j<n;++j) {
+        auto* record=bytes.data()+j*R::stride;
+        for (size_t i=0;i<R::packed;++i) record[i]=uint8_t(rng());
+        for (size_t i=0;i<R::scales;++i) record[R::packed+i]=uint8_t(1+rng()%56);
+    }
+    slots.upload(bytes);
+    x.upload(test_utils::random_normal(2*h,991));
+    scores.upload({.341f,.245f,.174f,.112f,.060f,.040f,.021f,.007f,
+                   .388f,.217f,.160f,.111f,.063f,.033f,.017f,.011f});
+    portable::round_scores(scores.d_ptr);
+    portable::round_scores(scores.d_ptr+n);
+    ASSERT_EQ(cudaGetLastError(),cudaSuccess);
+    flag.upload({0,0});
+    ref_flag.upload({0});
+    ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+
+    DecodeGraph graph;
+    ASSERT_EQ(cudaErrorInvalidValue,graph.initialize(nullptr));
+    ASSERT_EQ(cudaSuccess,graph.initialize(stream));
+    ASSERT_EQ(cudaErrorInvalidValue,graph.initialize(stream));
+    std::array<int,n> order{5,0,6,2,7,3,1,4};
+    BankGroup g{};
+    for (int pass=0;pass<2;++pass) {
+        g.count=n;
+        g.input=x.d_ptr+pass*h;
+        g.scales=scales.d_ptr+pass*n*R::scales;
+        g.restored=restored.d_ptr+pass*2*n*h;
+        g.gate_up=pair.d_ptr+pass*2*n*inner;
+        g.down=down.d_ptr+pass*n*h;
+        g.invalid=flag.d_ptr+pass;
+        for (int i=0;i<n;++i) {
+            auto& e=g.experts[i];
+            e.record=slots.d_ptr+((i*3+pass)%n)*R::stride;
+            e.end=i+1;
+            for (int p=0;p<3;++p) {
+                e.factors[2*p]=.0011f*(1+p+i+pass);
+                e.factors[2*p+1]=.0043f*(3-p+i+pass);
+            }
+        }
+        auto direct=g;
+        direct.down=ref_down;
+        direct.gate_up=ref_pair;
+        direct.invalid=ref_flag;
+        const auto* prob=scores.d_ptr+pass*n;
+        auto* dst=routed.d_ptr+pass*h;
+        auto duplicate=order;
+        duplicate[0]=duplicate[1];
+        EXPECT_EQ(cudaErrorInvalidValue,launch_decode_group(g,duplicate.data(),prob,dst,stream,&graph));
+        ASSERT_EQ(cudaSuccess,launch_decode_group(direct,order.data(),prob,ref,stream));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.scales,0xff,n*R::scales*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.restored,0xff,2*n*h*sizeof(float),stream));
+        ASSERT_EQ(cudaSuccess,launch_decode_group(g,order.data(),prob,dst,stream,&graph));
+        std::reverse(order.begin(),order.end());
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+        auto equal=[&](const CudaVector<float>& oracle, const float* actual) {
+            std::vector<float> a;
+            oracle.download(a);
+            std::vector<float> b(a.size());
+            ASSERT_EQ(cudaSuccess,cudaMemcpy(b.data(),actual,b.size()*sizeof(float),cudaMemcpyDeviceToHost));
+            ASSERT_TRUE(std::any_of(a.begin(),a.end(),[](float v) { return v!=0.f; }));
+            ASSERT_TRUE(std::all_of(a.begin(),a.end(),[](float v) { return std::isfinite(v); }));
+            ASSERT_EQ(0,std::memcmp(a.data(),b.data(),a.size()*sizeof(float)));
+        };
+        ASSERT_NO_FATAL_FAILURE(equal(ref_pair,g.gate_up));
+        ASSERT_NO_FATAL_FAILURE(equal(ref_down,g.down));
+        ASSERT_NO_FATAL_FAILURE(equal(ref,dst));
+    }
+    std::vector<int> status;
+    flag.download(status);
+    EXPECT_EQ(status,std::vector<int>({0,0}));
+    // Bad data in the last rank marks only this invocation's status.
+    auto* bad=slots.d_ptr+(g.experts[n-1].record-slots.d_ptr)+R::packed;
+    ASSERT_EQ(cudaSuccess,cudaMemsetAsync(bad,0,1,stream));
+    ASSERT_EQ(cudaSuccess,launch_decode_group(g,order.data(),scores,routed,stream,&graph));
+    ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+    flag.download(status);
+    EXPECT_EQ(status,std::vector<int>({0,1}));
+    slots.upload(bytes);
+    ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+    ASSERT_EQ(cudaSuccess,launch_decode_group(g,order.data(),scores,routed,stream,&graph));
+    ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+    flag.download(status);
+    EXPECT_EQ(status,std::vector<int>({0,1}));
+}
+
 TEST_F(Q4BankCuda, OrderedPanelsAndTailMatchSingleRowProjections) {
     constexpr int n=2048;
     for (int k : {2048,4096}) {

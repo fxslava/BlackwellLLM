@@ -169,8 +169,60 @@ cudaError_t launch_bank_group(BankGroup g, cudaStream_t stream) noexcept {
     return cudaGetLastError();
 }
 
+namespace {
+// The explicit graph has the same six kernels, grid sizes and sequence as
+// direct execution. Construction uses inert arguments, never launched.
+// CUDA copies kernel arguments by value at each Add or SetParams call.
+cudaError_t decode_nodes(cudaGraph_t graph, cudaGraphExec_t exec, cudaGraphNode_t* nodes,
+                         BankGroup& g, DecodeRanks& order, const float* scores, float* routed) {
+    int n = BankGroup::capacity;
+    const float* down = g.down;
+    void* scales[] = {&g};
+    void* bank[] = {&g,&n};
+    void* scatter[] = {&down,&order,&scores,&routed};
+    auto bind = [&](int i, void* kernel, dim3 grid, unsigned threads, void** args) {
+        cudaKernelNodeParams p{};
+        p.func = kernel;
+        p.gridDim = grid;
+        p.blockDim = dim3(threads);
+        p.kernelParams = args;
+        if (exec) return cudaGraphExecKernelNodeSetParams(exec,nodes[i],&p);
+        return cudaGraphAddKernelNode(nodes+i,graph,i ? nodes+i-1 : nullptr,i ? 1 : 0,&p);
+    };
+    if (auto err=bind(0,reinterpret_cast<void*>(bank_scales),
+                      dim3(scales_per/256,n),256,scales)) return err;
+    if (auto err=bind(1,reinterpret_cast<void*>(bank_quantize<false,true>),
+                      dim3(H/512,n,2),256,bank)) return err;
+    if (auto err=bind(2,reinterpret_cast<void*>(bank_project<false,true>),
+                      dim3(I/8,n,2),128,bank)) return err;
+    if (auto err=bind(3,reinterpret_cast<void*>(bank_quantize<true,true>),
+                      dim3(I/512,n),256,bank)) return err;
+    if (auto err=bind(4,reinterpret_cast<void*>(bank_project<true,true>),
+                      dim3(H/8,n),128,bank)) return err;
+    return bind(5,reinterpret_cast<void*>(decode_scatter),dim3(H/256),256,scatter);
+}
+} // namespace
+
+DecodeGraph::~DecodeGraph() {
+    if (exec_) cudaGraphExecDestroy(exec_);
+    if (graph_) cudaGraphDestroy(graph_);
+}
+
+cudaError_t DecodeGraph::initialize(cudaStream_t stream) noexcept {
+    if (graph_ || !stream) return cudaErrorInvalidValue;
+    if (auto err=cudaGraphCreate(&graph_,0)) return err;
+    BankGroup placeholder{};
+    DecodeRanks ranks{};
+    if (auto err=decode_nodes(graph_,nullptr,nodes_,placeholder,ranks,nullptr,nullptr)) return err;
+    if (auto err=cudaGraphInstantiate(&exec_,graph_,0)) return err;
+    if (auto err=cudaGraphUpload(exec_,stream)) return err;
+    if (auto err=cudaStreamSynchronize(stream)) return err;
+    ready_ = true;
+    return cudaSuccess;
+}
+
 cudaError_t launch_decode_group(BankGroup g, const int* host_ranks, const float* device_scores,
-                                float* routed, cudaStream_t stream) noexcept {
+                                float* routed, cudaStream_t stream, DecodeGraph* graph) noexcept {
     constexpr int n = BankGroup::capacity;
     static_assert(n == 8);
     if (g.count != n || !host_ranks || !device_scores || !routed || !g.input || !g.restored ||
@@ -185,6 +237,14 @@ cudaError_t launch_decode_group(BankGroup g, const int* host_ranks, const float*
             unsigned(rank) >= unsigned(n) || (seen & (1u<<rank))) return cudaErrorInvalidValue;
         seen |= 1u<<rank;
         order.rank[i] = rank;
+    }
+    if (graph) {
+        if (!graph->ready_ || !stream) return cudaErrorInvalidValue;
+        // A failed patch cannot enqueue a partially updated graph. A retry
+        // rewrites all six nodes before launching on the fenced stream.
+        if (auto err=decode_nodes(graph->graph_,graph->exec_,graph->nodes_,g,order,device_scores,routed))
+            return err;
+        return cudaGraphLaunch(graph->exec_,stream);
     }
     bank_scales<<<dim3(scales_per/256,n),256,0,stream>>>(g);
     if (auto err=cudaGetLastError()) return err;

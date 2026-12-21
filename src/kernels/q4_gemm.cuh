@@ -81,9 +81,28 @@ struct BankGroup {
 // each have hidden floats. Workspace has rows=count=8 as above. Scores are
 // eight validated, BF16-rounded floats in original rank order on device.
 // Preclear invalid once and discard every result unless the joined flag is zero.
+class DecodeGraph;
 [[nodiscard]] cudaError_t launch_decode_group(BankGroup group, const int* host_ranks,
                                                const float* device_scores, float* routed,
-                                               cudaStream_t stream) noexcept;
+                                               cudaStream_t stream, DecodeGraph* graph = nullptr) noexcept;
+
+// One graph per single-owner grouped decoder. Initialize before the first
+// turn and keep the object alive until the expert stream has drained.
+// Only launch_decode_group can enqueue it, after validating every input.
+class DecodeGraph {
+    cudaGraph_t graph_ = nullptr;
+    cudaGraphExec_t exec_ = nullptr;
+    cudaGraphNode_t nodes_[6]{};
+    bool ready_ = false;
+    friend cudaError_t launch_decode_group(BankGroup, const int*, const float*, float*,
+                                           cudaStream_t, DecodeGraph*) noexcept;
+public:
+    DecodeGraph() = default;
+    DecodeGraph(const DecodeGraph&) = delete;
+    DecodeGraph& operator=(const DecodeGraph&) = delete;
+    ~DecodeGraph();
+    [[nodiscard]] cudaError_t initialize(cudaStream_t stream) noexcept;
+};
 
 // Single-token mixed-residency decode. Enqueue two complementary nonempty
 // subsets on the same stream with one precleared sticky word, then one

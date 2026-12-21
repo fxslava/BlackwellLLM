@@ -2,6 +2,7 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 
 #include "kernels/moe_router.cuh"
+#include "kernels/q4_gemm.cuh"
 #include "moe_storage.h"
 #include "q4_record.h"
 #include "memory_pool.h"
@@ -48,6 +49,7 @@ private:
         Routes routes;
         PinnedHostPool route;
         cudaEvent_t visible = nullptr;
+        std::unique_ptr<DecodeGraph> graph;
 
         Batch(const Cache::Preload& source, const Cache::MigrationConfig& config) {
             if (config.async_route && !config.group_decode)
@@ -88,7 +90,13 @@ public:
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config)
         : stream_layers_(config.stream_layers), group_decode_(config.group_decode), skip_clear_(config.skip_merge_clear), experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source,config)),
-          cache_(batch_->bind(source),slots,config) {}
+          cache_(batch_->bind(source),slots,config) {
+        if (config.graph_decode) {
+            if (!config.group_decode) throw std::invalid_argument("Q4: graph requires grouped decode");
+            batch_->graph = std::make_unique<DecodeGraph>();
+            CUDA_CHECK_THROW(batch_->graph->initialize(batch_->compute));
+        }
+    }
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config,
                      HybridConfig mode) : ExclusiveExperts(source,slots,config) {
@@ -162,6 +170,7 @@ public:
         CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
         verify_status();
     }
+    DecodeGraph* decode_graph() const { return batch_ ? batch_->graph.get() : nullptr; }
     bool group_decode() const { return group_decode_; }
     bool skip_merge_clear() const { return group_decode_ && skip_clear_; }
     void finish_pending(std::stop_token stop) {
