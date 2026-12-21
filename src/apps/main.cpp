@@ -68,6 +68,7 @@ void print_usage(const char* exe) {
         "  --batched-prefill   experimental GPU, paged BF16 arithmetic, --chunk 2..8\n"
         "  --prefill-mode auto|serial|small|wide  --prefill-width N (1..1024)\n"
         "  --early-demand  --reclaim-banks  --reuse-status  --group-decode  --query-demand (GPU experts)\n"
+        "  --async-route  --defer-status\n"
         "  --expert-storage staged|pinned  --pinned-mib N (includes all session pools)\n"
         "  --expert-residency auto|exclusive|replicated  --expert-transfer auto|demand|late|eager\n"
         "  --prefill-stats     report actual width, latency and expert bytes per turn\n"
@@ -189,6 +190,14 @@ bool parse_args(int argc, char** argv, Options& opt) {
             else if (name == "--expert-residency")
                 q.residency = choice<ExpertResidency>(name, value(), {{"auto",ExpertResidency::automatic},
                     {"exclusive",ExpertResidency::exclusive},{"replicated",ExpertResidency::replicated}});
+            else if (name == "--async-route") {
+                if (eq != arg.npos) bad_usage("--async-route takes no value");
+                q.async_route = true;
+            }
+            else if (name == "--defer-status") {
+                if (eq != arg.npos) bad_usage("--defer-status takes no value");
+                q.defer_status = true;
+            }
             else if (name == "--group-decode" || name == "--query-demand") {
                 if (eq != arg.npos) bad_usage("Grouped decode switches take no value");
                 if (name == "--group-decode") q.group_decode = true;
