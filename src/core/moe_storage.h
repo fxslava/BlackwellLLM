@@ -164,6 +164,7 @@ public:
         bool defer_status = false;
         bool query_demand = false; // one nonblocking transfer query per nonempty decode group
         size_t direct_budget = 0; // zero selects the original staged path
+        bool async_route = false; // optional pinned single-row grouped route readback
     };
     ExpertCache(const Preload& source, size_t slots, MigrationConfig config);
     uint64_t begin_token(uint64_t sequence, size_t rows = 1);

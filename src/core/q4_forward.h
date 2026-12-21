@@ -392,14 +392,10 @@ struct Step {
         emit("router", logits, rows*256);
         emit("ids", ids, rows*8);
         const bool hybrid = experts.hybrid();
-        struct Route {
-            std::array<int,8> ids;
-            std::array<float,8> scores;
-        } route{};
-        static_assert(std::is_trivially_copyable_v<Route> && sizeof(Route) == 16*sizeof(float));
+        ExclusiveExperts::Route route{};
         if (rows == 1) {
             QSA_RANGE("QSA.route_d2h");
-            check(cudaMemcpy(&route, ids, sizeof(route), cudaMemcpyDeviceToHost));
+            experts.read_route(route,ids);
         }
         if (rows == 1) experts.finish_pending(stop);
         auto* gate = tmp.take(rows*I);

@@ -12,6 +12,7 @@
 #include <bitset>
 #include <cmath>
 #include <functional>
+#include <type_traits>
 #include <span>
 
 namespace blackwell::qwen4 {
@@ -24,6 +25,11 @@ public:
     static constexpr size_t batch_flags = moe::ExpertCache::kBatch * flags_per_expert;
     // One owner validates all eight ranks before dispatch. The host arrays
     // are reused after each synchronous permutation upload, never by workers.
+    struct Route {
+        std::array<int,8> ids;
+        std::array<float,8> scores;
+    };
+    static_assert(std::is_trivially_copyable_v<Route> && sizeof(Route) == 16*sizeof(float));
     struct Routes {
         static constexpr int capacity = 8*1024;
         std::array<int,capacity> selected, order;
@@ -40,22 +46,31 @@ private:
         cudaEvent_t inputs = nullptr;
         PinnedHostPool flags{batch_flags*sizeof(int)};
         Routes routes;
+        PinnedHostPool route;
+        cudaEvent_t visible = nullptr;
 
-        explicit Batch(const Cache::Preload& source) {
+        Batch(const Cache::Preload& source, const Cache::MigrationConfig& config) {
+            if (config.async_route && !config.group_decode)
+                throw std::invalid_argument("Q4 pinned route needs grouped decode");
             if (source.raw_bytes != Nvfp4Record::raw || !source.read ||
                 source.records > source.host_budget / Nvfp4Record::stride)
                 throw std::invalid_argument("Q4 async record geometry");
             factors.resize(source.records);
+            if (config.async_route) route.reserve(sizeof(Route));
             CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&compute,cudaStreamNonBlocking));
             try {
                 CUDA_CHECK_THROW(cudaEventCreateWithFlags(&inputs,cudaEventDisableTiming));
+                if (config.async_route)
+                    CUDA_CHECK_THROW(cudaEventCreateWithFlags(&visible,cudaEventDisableTiming));
             } catch (...) {
+                if (inputs) cudaEventDestroy(inputs);
                 cudaStreamDestroy(compute);
                 throw;
             }
         }
         ~Batch() {
             cudaStreamSynchronize(compute);
+            if (visible) cudaEventDestroy(visible);
             cudaEventDestroy(inputs);
             cudaStreamDestroy(compute);
         }
@@ -72,7 +87,7 @@ public:
         : experts_(checked_count(source.experts_per_layer)), cache_(source, slots) {}
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config)
-        : stream_layers_(config.stream_layers), group_decode_(config.group_decode), experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source)),
+        : stream_layers_(config.stream_layers), group_decode_(config.group_decode), experts_(checked_count(source.experts_per_layer)), batch_(std::make_unique<Batch>(source,config)),
           cache_(batch_->bind(source),slots,config) {}
 
     ExclusiveExperts(const Cache::Preload& source, size_t slots, Cache::MigrationConfig config,
@@ -101,9 +116,33 @@ public:
     size_t host_completions(size_t layer, int expert) const {
         return cache_.host_completions(layer, expert);
     }
-    size_t pinned_bytes() const { return cache_.pinned_bytes() + (hybrid_ ? hybrid_->pinned_bytes() : 0) + (batch_ ? batch_->flags.capacity() : 0); }
-    static constexpr size_t auxiliary_pinned(bool hybrid) {
-        return batch_flags*sizeof(int) + (hybrid ? HybridTransport::staging_bytes : 0);
+    size_t pinned_bytes() const {
+        return cache_.pinned_bytes() + (hybrid_ ? hybrid_->pinned_bytes() : 0)
+             + (batch_ ? batch_->flags.capacity() + batch_->route.capacity() : 0);
+    }
+    static constexpr size_t auxiliary_pinned(bool hybrid, bool async_route = false) {
+        return batch_flags*sizeof(int) + (hybrid ? HybridTransport::staging_bytes : 0)
+             + (async_route ? sizeof(Route) : 0);
+    }
+
+    // Top-8 writes adjacent IDs and scores on the legacy stream. The host
+    // needs both before issuing leases or launching a resident rank.
+    void read_route(Route& out, const int* ids) {
+        if (!batch_ || !batch_->visible) {
+            CUDA_CHECK_THROW(cudaMemcpy(&out,ids,sizeof(out),cudaMemcpyDeviceToHost));
+            return;
+        }
+        try {
+            CUDA_CHECK_THROW(cudaMemcpyAsync(batch_->route.base(),ids,sizeof(out),
+                                            cudaMemcpyDeviceToHost,nullptr));
+            CUDA_CHECK_THROW(cudaEventRecord(batch_->visible,nullptr));
+            CUDA_CHECK_THROW(cudaEventSynchronize(batch_->visible));
+        } catch (...) {
+            // Even failure to record the fence may leave a copy in flight.
+            cudaStreamSynchronize(nullptr);
+            throw;
+        }
+        std::memcpy(&out,batch_->route.base(),sizeof(out));
     }
     HybridStats worker_stats() const { return hybrid_ ? hybrid_->stats() : HybridStats{}; }
     bool early_demand() const { return cache_.early_demand(); }

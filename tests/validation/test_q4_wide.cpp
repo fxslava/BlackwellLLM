@@ -27,6 +27,38 @@ TEST(Q4WideCpu, WideOptInDoesNotChangeAdmission) {
         EXPECT_THROW(validate(128,mode),std::invalid_argument);
 }
 
+TEST_F(Q4WideCuda, PinnedRoutePreservesEveryGenerationAndBudget) {
+    using Cache = blackwell::moe::ExpertCache;
+    using Record = Nvfp4Record;
+    using Row = ExclusiveExperts::Route;
+    Cache::Preload source{8,8,Record::raw,8*Record::stride,
+        [](size_t id,std::span<uint8_t> record) {
+            test_utils::fill_cpu_expert(record,id%2==0);
+        }};
+    Cache::MigrationConfig cfg{};
+    cfg.replicate = cfg.early_demand = cfg.async_route = true;
+    EXPECT_THROW(ExclusiveExperts(source,8,cfg),std::invalid_argument);
+    cfg.group_decode = true;
+    CudaVector<int> dev(16);
+    for (bool pinned : {false,true}) {
+        cfg.async_route = pinned;
+        ExclusiveExperts experts(source,8,cfg);
+        EXPECT_EQ(experts.pinned_bytes(),
+                  2*Cache::kBatch*Record::stride + ExclusiveExperts::auxiliary_pinned(false,pinned));
+        for (int generation = 0; generation < 16; ++generation) {
+            Row input{}, actual{};
+            for (int i = 0; i < 8; ++i) {
+                input.ids[i]=(generation+i)%8;
+                input.scores[i]=i==(generation%8) ? .5625f : .0625f;
+            }
+            ASSERT_EQ(cudaSuccess,cudaMemcpy(dev.d_ptr,&input,sizeof(input),cudaMemcpyHostToDevice));
+            experts.read_route(actual,dev.d_ptr);
+            EXPECT_EQ(0,std::memcmp(&actual,&input,sizeof(input)));
+            experts.validate_route(actual.ids,actual.scores);
+        }
+    }
+}
+
 TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
     using Step = decoder_detail::Step;
     using Cache = blackwell::moe::ExpertCache;
@@ -51,6 +83,7 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
         if (grouped && !early) continue;
         Cache::MigrationConfig cfg{};
         cfg.group_decode = grouped;
+        cfg.async_route = grouped && precleared;
         cfg.replicate = true;
         cfg.early_demand = early;
         cfg.precleared = precleared;
