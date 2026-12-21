@@ -210,6 +210,11 @@ bool parse_args(int argc, char** argv, Options& opt) {
                 if (eq != arg.npos) bad_usage("--skip-merge-clear takes no value");
                 q.skip_merge_clear = true;
             }
+            else if (name == "--native-graphs") {
+                auto mask = count();
+                if (!mask || mask > 15) bad_usage("--native-graphs expects 1..15");
+                q.native_graphs = static_cast<unsigned>(mask);
+            }
             else if (name == "--graph-decode") {
                 if (eq != arg.npos) bad_usage("--graph-decode takes no value");
                 q.graph_decode = true;

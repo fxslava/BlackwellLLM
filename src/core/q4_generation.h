@@ -39,11 +39,12 @@ public:
     };
 
     Generation(DecoderSession& session, NgramReader& reader, const NgramHash& hash,
-               float scale, ExclusiveExperts& experts, WeightLookup weights)
+               float scale, ExclusiveExperts& experts, WeightLookup weights, unsigned graph_mask = 0)
         : session_(session), reader_(reader), hash_(hash), scale_(scale),
           experts_(experts), weights_(std::move(weights)), logits_(vocab),
           ids_(session.capacity()), modes_(session.capacity()), phases_(session.capacity()) {
         if (session_.position() || !weights_) throw std::invalid_argument("Q4 generation initialization");
+        if (graph_mask) graphs_ = session_.prepare_graphs(graph_mask,experts_,weights_,scale_);
     }
     Generation(const Generation&) = delete;
     Generation& operator=(const Generation&) = delete;
@@ -165,7 +166,7 @@ public:
                 const bool measure = step == 0 && timing && timing->detailed;
                 const auto start = measure ? Clock::now() : Clock::time_point{};
                 next = session_.run(std::span(ids_).subspan(used-1,1),
-                    reader_,hash_,scale_,experts_,weights_,trace,stop,kv::Phase::decode);
+                    reader_,hash_,scale_,experts_,weights_,trace,stop,kv::Phase::decode,graphs_.get());
                 if (measure)
                     timing->first_decode_ms = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
                 if (result.eos || result.stopped) break;
@@ -205,7 +206,7 @@ private:
             // state whenever a compressed page influenced that token.
             if (phases_[i] == kv::Phase::decode) {
                 last_ = session_.run(std::span(ids_).subspan(i,1),reader_,hash_,scale_,experts_,weights_,
-                             {},{},kv::Phase::decode);
+                             {},{},kv::Phase::decode,graphs_.get());
             } else {
                 while (end < committed_ && phases_[end] == phases_[i] && modes_[end] == modes_[i]) ++end;
                 last_ = session_.run_prompt(std::span(ids_).subspan(i,end-i),reader_,hash_,scale_,experts_,weights_);
@@ -248,6 +249,7 @@ private:
     float scale_;
     ExclusiveExperts& experts_;
     WeightLookup weights_;
+    std::unique_ptr<decoder_detail::NativeGraphs> graphs_;
     std::vector<float> logits_;
     std::vector<uint32_t> ranks_;
     std::vector<uint32_t> ids_;

@@ -576,11 +576,11 @@ __global__ void ordered_columns(const float* __restrict__ q, const float* __rest
 
 void launch_q4_columns(const float* q, const float* k, const float* v,
                        const float* dt, const float* bias, const float* log_a,
-                       const float* beta, float* state, float* out, int rows) {
+                       const float* beta, float* state, float* out, int rows, cudaStream_t stream) {
     if (rows > 1)
-        ordered_columns<<<dim3(32, 4), 32>>>(q, k, v, dt, bias, log_a, beta, state, out, rows);
+        ordered_columns<<<dim3(32, 4), 32, 0, stream>>>(q, k, v, dt, bias, log_a, beta, state, out, rows);
     else if (rows == 1)
-        launch_selective_scan_update(q, k, v, nullptr, dt, bias, log_a, beta, state, out, 32, 128, 128, false);
+        launch_selective_scan_update(q, k, v, nullptr, dt, bias, log_a, beta, state, out, 32, 128, 128, false, stream);
 }
 
 void launch_q4_gdn_inputs(const float* raw, float* history, const float* conv,

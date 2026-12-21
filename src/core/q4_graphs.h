@@ -1,0 +1,101 @@
+#pragma once
+#include "common.h"
+#include <array>
+#include <chrono>
+#include <cstdio>
+
+namespace blackwell::qwen4::decoder_detail {
+
+enum class Region { front, after_attention, router, shared, before_ple, head,
+                    attention, attentionPool, attentionLong, attentionLongPool, attentionOut, count };
+
+// One immutable dispatch table per generation owner. Graphs bind that owner's
+// weights, decoder workspace, cache and shadow state. Only the engine thread
+// touches this table. Capture on a private stream, replay on the same legacy
+// FIFO as eager producers and their existing event hand-offs.
+class NativeGraphs {
+    using Clock = std::chrono::steady_clock;
+    static constexpr int layers = 40;
+    static constexpr int regions = static_cast<int>(Region::count);
+    std::array<cudaGraphExec_t, 2*layers*regions> exec_{};
+    unsigned mask_;
+    const int* position_;
+    cudaStream_t capture_ = nullptr;
+    bool building_ = true;
+    const float* first_;
+    int plane_ = 0;
+    size_t graphs_ = 0, nodes_ = 0;
+    double capture_ms_ = 0, instantiate_ms_ = 0, upload_ms_ = 0;
+    static double elapsed(Clock::time_point start) {
+        return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    }
+    struct Definition {
+        cudaGraph_t graph = nullptr;
+        ~Definition() { if (graph) cudaGraphDestroy(graph); }
+    };
+
+public:
+    NativeGraphs(unsigned mask, const int* position, const float* first)
+        : mask_(mask), position_(position), first_(first) {
+        CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&capture_,cudaStreamNonBlocking));
+    }
+    NativeGraphs(const NativeGraphs&) = delete;
+    NativeGraphs& operator=(const NativeGraphs&) = delete;
+    ~NativeGraphs() {
+        if (building_) cudaStreamSynchronize(capture_);
+        for (auto handle : exec_) if (handle) cudaGraphExecDestroy(handle);
+        cudaStreamDestroy(capture_);
+    }
+    bool hc() const { return mask_ & 1; }
+    bool shared() const { return mask_ & 2; }
+    bool experts() const { return mask_ & 4; }
+    bool attention() const { return mask_ & 8; }
+    bool building() const { return building_; }
+    const int* position() const { return position_; }
+    void select(const float* pending) { plane_ = pending != first_; }
+
+    template<class Emit>
+    void run(Region region, int layer, Emit&& emit) {
+        // Only recurrent and indexer nodes can reference a rotating plane.
+        const bool rotates = (region == Region::front && layer%4 != 3) ||
+            (region >= Region::attention && region < Region::attentionOut);
+        if (building_ && plane_ && !rotates) return;
+        auto& handle = exec_.at(((rotates ? plane_ : 0)*layers+layer)*regions+int(region));
+        if (!building_) {
+            CUDA_CHECK_THROW(cudaGraphLaunch(handle,nullptr));
+            return;
+        }
+        if (handle) throw std::logic_error("Duplicate native graph binding");
+        Definition def;
+        auto start = Clock::now();
+        CUDA_CHECK_THROW(cudaStreamBeginCapture(capture_,cudaStreamCaptureModeThreadLocal));
+        try {
+            emit(capture_);
+        } catch (...) {
+            cudaStreamEndCapture(capture_,&def.graph);
+            throw;
+        }
+        CUDA_CHECK_THROW(cudaStreamEndCapture(capture_,&def.graph));
+        size_t count = 0;
+        CUDA_CHECK_THROW(cudaGraphGetNodes(def.graph,nullptr,&count));
+        if (!count) throw std::logic_error("Empty native graph");
+        capture_ms_ += elapsed(start);
+        start = Clock::now();
+        CUDA_CHECK_THROW(cudaGraphInstantiate(&handle,def.graph,0));
+        instantiate_ms_ += elapsed(start);
+        nodes_ += count;
+        ++graphs_;
+    }
+
+    void upload() {
+        const auto start = Clock::now();
+        for (auto handle : exec_) if (handle) CUDA_CHECK_THROW(cudaGraphUpload(handle,capture_));
+        CUDA_CHECK_THROW(cudaStreamSynchronize(capture_));
+        upload_ms_ = elapsed(start);
+        building_ = false;
+        std::fprintf(stderr,"[native-graphs] mask=%u graphs=%zu nodes=%zu capture_ms=%.3f instantiate_ms=%.3f upload_ms=%.3f\n",
+                     mask_,graphs_,nodes_,capture_ms_,instantiate_ms_,upload_ms_);
+    }
+};
+
+} // namespace blackwell::qwen4::decoder_detail

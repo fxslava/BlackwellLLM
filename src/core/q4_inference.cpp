@@ -112,6 +112,7 @@ public:
         migration.mapped_status = p.mapped_status;
         migration.early_shared = p.early_shared;
         migration.graph_decode = p.graph_decode;
+        migration.native_experts = (p.native_graphs & 4) != 0;
         migration.split_decode = p.split_decode;
         migration.skip_merge_clear = p.skip_merge_clear;
         migration.async_route = p.async_route;
@@ -133,7 +134,7 @@ public:
             [this](const std::string& key) {
                 const auto& w = weights_.dense.at(key);
                 return MixView<const __nv_bfloat16>{w.get(),w.count()};
-            });
+            },p.native_graphs);
         if (experts_->device_bytes() != p.slots*Nvfp4Record::stride ||
             session_.pinned_bytes()+experts_->pinned_bytes() != p.pinned_bytes)
             throw std::runtime_error("Qwen4 allocation differs from planned staging or expert residency");

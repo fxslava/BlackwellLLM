@@ -361,8 +361,8 @@ void gather_rows(const float* x, float* packed, const int* ranks, int rows, cuda
 void scatter_rows(const float* down, float* routed, const float* scores, const int* ranks, int rows, cudaStream_t stream) {
     permute<true><<<dim3(H/256,rows),256,0,stream>>>(down,routed,scores,ranks);
 }
-void round_scores(float* scores, int rows) {
-    cast_scores<<<rows,8>>>(scores);
+void round_scores(float* scores, int rows, cudaStream_t stream) {
+    cast_scores<<<rows,8,0,stream>>>(scores);
 }
 void scatter_bf16(const float* row, const int* rank, const float* scores, float* routed, cudaStream_t stream) {
     scatter<<<H/256,256,0,stream>>>(row,rank,scores,routed);
@@ -370,7 +370,7 @@ void scatter_bf16(const float* row, const int* rank, const float* scores, float*
 void scores(const float* logits, const int* ids, float* weights) {
     probabilities<<<1,1>>>(logits,ids,weights);
 }
-void finish(const float* routed, float* shared, const float* scalar, float* result, bool native, int rows) {
-    merge<<<rows*H/256,256>>>(routed,shared,scalar,result,native);
+void finish(const float* routed, float* shared, const float* scalar, float* result, bool native, int rows, cudaStream_t stream) {
+    merge<<<rows*H/256,256,0,stream>>>(routed,shared,scalar,result,native);
 }
 } // namespace blackwell::qwen4::portable

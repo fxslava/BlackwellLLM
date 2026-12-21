@@ -58,6 +58,24 @@ private:
     cudaEvent_t ready_ = nullptr;
     int device_ = 0;
     bool healthy_ = true, running_ = false;
+    friend class Generation;
+    std::unique_ptr<decoder_detail::NativeGraphs> prepare_graphs(
+            unsigned mask, ExclusiveExperts& experts, const WeightLookup& weights, float scale) {
+        if (running_ || !healthy_ || arithmetic_!=Arithmetic::bf16 || !batched_ ||
+            prompt_chunk_<=8 || !experts.mapped_status() || !experts.skip_merge_clear() ||
+            state_.path()!=QsaPath::pointer || mask>15)
+            throw std::logic_error("Unsupported graph session");
+        auto graphs = std::make_unique<decoder_detail::NativeGraphs>(mask,
+            reinterpret_cast<int*>(rows_.get()+row),state_.recurrent(0));
+        const uint32_t dummy = 0;
+        state_.bind_planes([&] {
+            graphs->select(state_.recurrent(0));
+            forward_tile({&dummy,1},0,state_,experts,weights,weight_key_,rows_.get(),scale,
+                         {scratch_.get(),scratch_.count()},{},{},arithmetic_,{},group_,capacity()<=4096,graphs.get());
+        });
+        graphs->upload();
+        return graphs;
+    }
 
 public:
     explicit DecoderSession(int capacity, Arithmetic arithmetic = Arithmetic::ordered,
@@ -158,7 +176,9 @@ public:
     const float* run(std::span<const uint32_t> ids, NgramReader& reader,
                      const NgramHash& hash, float scale, ExclusiveExperts& experts,
                      const WeightLookup& weights, const Trace& trace = {},
-                     std::stop_token stop = {}, kv::Phase phase = kv::Phase::prefill) {
+                     std::stop_token stop = {}, kv::Phase phase = kv::Phase::prefill,
+                     decoder_detail::NativeGraphs* graphs = nullptr) {
+        if (trace || phase != kv::Phase::decode) graphs = nullptr;
         if (phase != kv::Phase::prefill && !(phase == kv::Phase::decode && ids.size() == 1))
             throw std::invalid_argument("Q4 decode requires one token");
         if (running_ || experts.tile_active_) throw std::logic_error("Active Q4 session");
@@ -190,6 +210,12 @@ public:
             if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 tile");
         };
         check();
+        // Decode uses one row of a multi-row staging allocation. Piggyback
+        // position on the PLE transfer. Layer 1 waits on ready_ before the
+        // first attention graph at layer 3, including on prefix replay.
+        const bool descriptor = graphs && graphs->attention();
+        const int start = static_cast<int>(position());
+        if (graphs) graphs->select(state_.recurrent(0));
         auto producer = std::async(std::launch::async, [&] {
             QSA_RANGE("QSA.ple_reader");
             CUDA_CHECK_THROW(cudaSetDevice(device_));
@@ -199,7 +225,8 @@ public:
                 reader.batch({hashes+i,n}, {host+i*row,n*row}, stop);
             }
             check();
-            CUDA_CHECK_THROW(cudaMemcpyAsync(rows_.get(), host, ids.size()*row,
+            if (descriptor) std::memcpy(host+row,&start,sizeof(start));
+            CUDA_CHECK_THROW(cudaMemcpyAsync(rows_.get(), host, ids.size()*row+(descriptor ? sizeof(start) : 0),
                                             cudaMemcpyHostToDevice, transfer_));
             CUDA_CHECK_THROW(cudaEventRecord(ready_, transfer_));
         });
@@ -224,7 +251,7 @@ public:
                 check();
                 experts.begin_token(sequence_);
                 result = forward_tile(ids.subspan(i,1), p, state_, experts, weights, weight_key_, rows_.get() + i*row,
-                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop, group_, native_small);
+                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop, group_, native_small, graphs);
                 check();
             },phase);
         } catch (...) {

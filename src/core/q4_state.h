@@ -28,6 +28,18 @@ class DecoderState {
         return layer / 4;
     }
 
+    friend class DecoderSession;
+    // Capture only. No kernels execute or transactional data changes.
+    template<class Capture>
+    void bind_planes(Capture&& capture) {
+        if (active_ || !valid_) throw std::logic_error("Unavailable graph state");
+        capture();
+        std::swap(live_,pending_);
+        try { capture(); }
+        catch (...) { std::swap(live_,pending_); throw; }
+        std::swap(live_,pending_);
+    }
+
     int capacity_;
     QsaPath path_ = QsaPath::normal;
     PrefixCursor cursor_;

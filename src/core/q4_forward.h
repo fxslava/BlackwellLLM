@@ -2,6 +2,7 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 
 #include "q4_offload.h"
+#include "q4_graphs.h"
 #include "q4_record.h"
 #include "q4_state.h"
 #include "kernels/q4_portable.cuh"
@@ -68,6 +69,8 @@ struct Step {
     static constexpr std::string_view root = "model.language_model.";
     std::string& key;
     size_t prefix_size = 0;
+    NativeGraphs* graphs = nullptr;
+    bool building() const { return graphs && graphs->building(); }
 
     // WeightLookup consumes its key immediately. Never retain a view into
     // this buffer across calls, including multiple lookups in one initializer.
@@ -91,14 +94,14 @@ struct Step {
         return w;
     }
 
-    void project(Name name, const float* x, float* y, int n, int k = H, int rows = 1) const {
+    void project(Name name, const float* x, float* y, int n, int k = H, int rows = 1, cudaStream_t stream = nullptr) const {
         const auto w = weight(name, size_t(n)*k,true);
         if (numpy) portable::project(w.data,x,y,n,k);
-        else launch_bf16_gemv_batched(w.data, x, y, n, k, rows, nullptr, native);
+        else launch_bf16_gemv_batched(w.data, x, y, n, k, rows, stream, native);
         check(cudaGetLastError());
     }
 
-    void read(std::string_view name, const float* x, float* mixed, float* injection, Scratch tmp, int rows = 1) const {
+    void read(std::string_view name, const float* x, float* mixed, float* injection, Scratch tmp, int rows = 1, cudaStream_t stream = nullptr) const {
         const size_t t = rows;
         QSA_RANGE("QSA.hc_read");
         const auto base = name;
@@ -111,16 +114,16 @@ struct Step {
         if (numpy) {
             portable::read(op);
             check(cudaGetLastError());
-        } else check(launch_hc_read(op, nullptr, native));
+        } else check(launch_hc_read(op, stream, native));
     }
 
-    void join(const float* x, const float* block, const float* injection, float* y, int rows = 1) const {
+    void join(const float* x, const float* block, const float* injection, float* y, int rows = 1, cudaStream_t stream = nullptr) const {
         QSA_RANGE("QSA.hc_join");
         const size_t t = rows;
         if (numpy) {
             portable::join(x,block,injection,y);
             check(cudaGetLastError());
-        } else check(launch_hc_join({x,t*D}, {block,t*H}, {injection,t*4}, {y,t*D}, rows, H, nullptr, native));
+        } else check(launch_hc_join({x,t*D}, {block,t*H}, {injection,t*4}, {y,t*D}, rows, H, stream, native));
     }
 
     void ple(const uint8_t* rows, float scale, const float* x, float* y, Scratch tmp, int count) const {
@@ -142,12 +145,12 @@ struct Step {
         for (int i=0; i<count; ++i) emit("ple", y+i*D, D);
     }
 
-    void linear(const float* x, float* result, Scratch tmp, int rows = 1) const {
+    void linear(const float* x, float* result, Scratch tmp, int rows = 1, cudaStream_t stream = nullptr) const {
         QSA_RANGE("QSA.gdn");
         constexpr std::string_view base = "linear_attn.";
         const auto promote = [&](const char* name, int count) {
             float* dst = tmp.take(count);
-            ssm::launch_bf16_to_f32(weight({base,name}, count).data, dst, count);
+            ssm::launch_bf16_to_f32(weight({base,name}, count).data, dst, count,stream);
             return dst;
         };
         auto* conv = promote("conv1d.weight", D*4);
@@ -159,10 +162,10 @@ struct Step {
         auto* z = tmp.take(rows*4096);
         auto* a = tmp.take(rows*32);
         auto* b = tmp.take(rows*32);
-        project({base,"in_proj_qkv"}, x, raw, D,H,rows);
-        project({base,"in_proj_z"}, x, z, 4096,H,rows);
-        project({base,"in_proj_a"}, x, a, 32,H,rows);
-        project({base,"in_proj_b"}, x, b, 32,H,rows);
+        project({base,"in_proj_qkv"}, x, raw, D,H,rows,stream);
+        project({base,"in_proj_z"}, x, z, 4096,H,rows,stream);
+        project({base,"in_proj_a"}, x, a, 32,H,rows,stream);
+        project({base,"in_proj_b"}, x, b, 32,H,rows,stream);
         if (numpy) {
             auto* values = tmp.take(4096);
             portable::linear(raw,a,b,z,conv,dt,log_a,gamma,state.conv(layer),
@@ -171,20 +174,20 @@ struct Step {
             project({base,"out_proj"},values,result,H,4096);
             return;
         }
-        if (native) ssm::launch_q4_gdn_inputs(raw, state.conv(layer), conv, qkv, b, nullptr, rows);
+        if (native) ssm::launch_q4_gdn_inputs(raw, state.conv(layer), conv, qkv, b, stream, rows);
         else ssm::launch_causal_conv1d_update(raw, state.conv(layer), conv, nullptr, qkv, D, 4, true);
         auto* q = tmp.take(rows*4096);
         auto* k = tmp.take(rows*4096);
         auto* v = tmp.take(rows*4096);
-        ssm::launch_ssm_split_norm_broadcast_batched(qkv, q, k, v, 16, 32, 128, rows);
+        ssm::launch_ssm_split_norm_broadcast_batched(qkv, q, k, v, 16, 32, 128, rows,stream);
         if (!native) ssm::launch_sigmoid_inplace(b, 32);
         auto* out = tmp.take(rows*4096);
         auto* gated = tmp.take(rows*4096);
-        ssm::launch_q4_columns(q,k,v,a,dt,log_a,b,state.recurrent(layer),out,rows);
-        if (native) ssm::launch_q4_gdn_norm(out, z, gamma, gated, nullptr,rows);
+        ssm::launch_q4_columns(q,k,v,a,dt,log_a,b,state.recurrent(layer),out,rows,stream);
+        if (native) ssm::launch_q4_gdn_norm(out, z, gamma, gated, stream,rows);
         else ssm::launch_sigmoid_rmsnorm_per_head(out, z, gamma, gated, 32, 128, 1.e-6f);
         check(cudaGetLastError());
-        project({base,"out_proj"}, gated, result, H, 4096,rows);
+        project({base,"out_proj"}, gated, result, H, 4096,rows,stream);
     }
 
 #include "q4_attention.inl"
@@ -375,16 +378,32 @@ struct Step {
     }
 
 #include "q4_wide_moe.inl"
+    // One layout for eager dispatch, graph capture and the delayed residual.
+    struct Mlp {
+        float *logits;
+        int *ids;
+        float *scores, *gate, *up, *mid, *shared, *scalar, *routed;
+        Mlp(Scratch& tmp, int rows)
+            : logits(tmp.take(rows*256)), ids(tmp.take<int>(rows*8)), scores(tmp.take(rows*8)),
+              gate(tmp.take(rows*I)), up(tmp.take(rows*I)), mid(tmp.take(rows*I)),
+              shared(tmp.take(rows*H)), scalar(tmp.take(rows)), routed(tmp.take(rows*H)) {}
+    };
+    void router(const float* x, Scratch tmp, int rows, cudaStream_t stream) const {
+        QSA_RANGE("QSA.router");
+        Mlp m(tmp,rows);
+        project({"mlp.","gate"},x,m.logits,256,H,rows,stream);
+        check(moe::launch_router_topk(m.logits,m.ids,m.scores,rows,256,8,stream));
+    }
+
     void ffn(const float* x, float* result, ExclusiveExperts& experts, Scratch tmp, int rows = 1, bool group = true) const {
         constexpr std::string_view base = "mlp.";
-        auto* logits = tmp.take(rows*256);
-        auto* ids = tmp.take<int>(rows*8);
-        auto* scores = tmp.take(rows*8);
-        {
-            QSA_RANGE("QSA.router");
-            project({base,"gate"}, x, logits, 256, H, rows);
-            check(moe::launch_router_topk(logits, ids, scores, rows, 256, 8));
-        }
+        // HC capture already includes the router when both switches are on.
+        if (graphs && graphs->shared()) {
+            if (!graphs->hc()) graphs->run(Region::router,layer,[&](cudaStream_t stream) {
+                router(x,tmp,rows,stream);
+            });
+        } else if (!building()) router(x,tmp,rows,nullptr);
+        auto [logits,ids,scores,gate,up,mid,shared,scalar,routed] = Mlp(tmp,rows);
         if (numpy) {
             portable::scores(logits,ids,scores);
             check(cudaGetLastError());
@@ -393,23 +412,17 @@ struct Step {
         emit("ids", ids, rows*8);
         const bool hybrid = experts.hybrid();
         ExclusiveExperts::Route route{};
-        auto* gate = tmp.take(rows*I);
-        auto* up = tmp.take(rows*I);
-        auto* mid = tmp.take(rows*I);
-        auto* shared = tmp.take(rows*H);
-        auto* scalar = tmp.take(rows);
-        const auto project_shared = [&] {
+        const auto project_shared = [&](cudaStream_t stream = nullptr) {
             QSA_RANGE("QSA.shared_expert");
-            project({base,"shared_expert.gate_proj"}, x, gate, I, H, rows);
-            project({base,"shared_expert.up_proj"}, x, up, I, H, rows);
+            project({base,"shared_expert.gate_proj"}, x, gate, I, H, rows,stream);
+            project({base,"shared_expert.up_proj"}, x, up, I, H, rows,stream);
             if (numpy || native) {
-                portable::swiglu(gate,up,mid,false,nullptr,native,rows);
+                portable::swiglu(gate,up,mid,false,stream,native,rows);
             } else moe::expert_swiglu(gate, up, I, 1, I, mid);
             check(cudaGetLastError());
-            project({base,"shared_expert.down_proj"}, mid, shared, H, I, rows);
-            project({base,"shared_expert_gate"}, x, scalar, 1, H, rows);
+            project({base,"shared_expert.down_proj"}, mid, shared, H, I, rows,stream);
+            project({base,"shared_expert_gate"}, x, scalar, 1, H, rows,stream);
         };
-        auto* routed = tmp.take(rows*H);
         if (rows > 1) {
             project_shared();
             if (rows>8) wide_group(x,routed,scores,ids,experts,tmp,rows,group);
@@ -425,6 +438,14 @@ struct Step {
         // Device rounding and shared projections do not feed cache selection.
         const bool early = !hybrid && experts.early_demand();
         const auto prepare_scores = [&] {
+            if (graphs && graphs->shared()) {
+                graphs->run(Region::shared,layer,[&](cudaStream_t stream) {
+                    portable::round_scores(scores,1,stream);
+                    check(cudaGetLastError());
+                    project_shared(stream);
+                });
+                return;
+            }
             if (native) {
                 portable::round_scores(scores);
                 check(cudaGetLastError());
@@ -432,6 +453,10 @@ struct Step {
             emit("scores", scores, 8);
             if (!hybrid) project_shared();
         };
+        if (building()) {
+            if (graphs->shared()) prepare_scores();
+            return;
+        }
         bool prepared = false;
         {
             QSA_RANGE("QSA.route_d2h");
@@ -562,6 +587,7 @@ struct Step {
             }
             if (flags) experts.check_batch(flags);
         }
+        if (graphs && graphs->hc()) return; // consumed by the next residual graph
         // The grouped native merge assigns all H outputs without reading
         // result. The ordered residual and all other callers retain the clear.
         if (!experts.skip_merge_clear() || !native)
@@ -582,7 +608,7 @@ struct Step {
 inline const float* forward_tile(std::span<const uint32_t> tokens, int p, DecoderState& state,
         ExclusiveExperts& experts, const WeightLookup& lookup, std::string& weight_key, const uint8_t* d_ple_rows, float ple_scale,
         std::span<float> d_scratch, const Trace& trace, const std::function<void()>& wait_ple,
-        Arithmetic arithmetic, std::stop_token stop, bool group = true, bool native_small = false) {
+        Arithmetic arithmetic, std::stop_token stop, bool group = true, bool native_small = false, decoder_detail::NativeGraphs* graphs = nullptr) {
     using decoder_detail::Step;
     using decoder_detail::check;
     constexpr int H = Step::H, D = Step::D;
@@ -599,6 +625,11 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         throw std::invalid_argument("Invalid Q4 forward inputs");
     decoder_detail::Scratch tmp{d_scratch};
     Step step{lookup, trace, state, p, numpy, arithmetic == Arithmetic::bf16, stop, 0, weight_key};
+    step.graphs = graphs;
+    using decoder_detail::Region;
+    if (graphs && (t!=1 || !step.native || trace)) throw std::logic_error("Invalid graph tile");
+    const bool hc = graphs && graphs->hc();
+    const bool building = step.building();
     step.prefix(Step::root);
     const int rows = static_cast<int>(t);
     auto* x = tmp.take(t*D);
@@ -606,7 +637,16 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     auto* mixed = tmp.take(t*H);
     auto* injection = tmp.take(t*4);
     auto* block = tmp.take(t*H);
-    {
+    // The compute-to-producer wait already issued by the expert cache
+    // dominates this residual, including when fused into the next layer.
+    const auto residual = [&](cudaStream_t stream) {
+        auto layout = tmp;
+        Step::Mlp m(layout,1);
+        portable::finish(m.routed,m.shared,m.scalar,block,true,1,stream);
+        check(cudaGetLastError());
+        step.join(y,block,injection,x,1,stream);
+    };
+    if (!building) {
         QSA_RANGE("QSA.embedding");
         const auto embedding = step.weight({{},"embed_tokens.weight"}, Step::V*H);
         for (int i=0; i<rows; ++i) {
@@ -627,51 +667,74 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         step.emit("input", x, t*D);
         if (step.layer == 1) {
             QSA_RANGE("QSA.ple");
-            if (wait_ple) wait_ple();
+            if (hc) graphs->run(Region::before_ple,0,residual);
+            if (!building && wait_ple) wait_ple();
             // launch_ple already handles the nine-row causal history. Keep
             // one status read per slice and advance its history exactly once.
             // The extra wide workspace covers 64 * (2H + 4D) float words.
             const int slice = rows >= 64 ? 64 : 1;
-            for (int i=0; i<rows; i+=slice) {
+            for (int i=0; !building && i<rows; i+=slice) {
                 step.ple(d_ple_rows+i*H, ple_scale, x+i*D, y+i*D, tmp, (std::min)(slice,rows-i));
                 if (rows > 1) state.advance_ple();
             }
             std::swap(x,y);
         }
-        step.read("attn_hyper_connection.", x, mixed, injection, tmp, rows);
-        step.emit("attn_input", mixed, t*H);
-        // Keep causal updates ordered within each layer, including the
-        // indexer's four-row boundaries and the recurrent convolution.
-        if (step.layer % 4 == 3 && state.path() != QsaPath::normal && !native_small) {
-            for (int i=0; i<rows; i+=64) {
-                step.position = p+i;
-                step.connected_full(mixed+i*H,block+i*H,tmp,(std::min)(64,rows-i));
-            }
-        } else if (rows>8) {
-            for (int i=0; i<rows; i+=64)
-                step.linear(mixed+i*H,block+i*H,tmp,(std::min)(64,rows-i));
-        } else for (int i=0; i<rows; ++i) {
-            step.position = p+i;
-            if (step.layer % 4 == 3) step.full(mixed+i*H, block+i*H, tmp);
-            else step.linear(mixed+i*H, block+i*H, tmp);
-        }
+        const bool full = step.layer%4 == 3;
+        const auto after_attention = [&](cudaStream_t stream) {
+            step.emit("attn", block, t*H);
+            step.join(x,block,injection,y,rows,stream);
+            step.emit("attn_join", y, t*D);
+            step.read("mlp_hyper_connection.", y, mixed, injection, tmp,rows,stream);
+            step.emit("mlp_input", mixed, t*H);
+            if (hc && graphs->shared()) step.router(mixed,tmp,1,stream);
+        };
+        const auto front = [&](cudaStream_t stream) {
+            if (hc && step.layer>1) residual(stream);
+            step.read("attn_hyper_connection.", x, mixed, injection, tmp, rows,stream);
+            step.emit("attn_input", mixed, t*H);
+            if (!full) {
+                const int width = rows>8 ? 64 : 1;
+                for (int i=0; i<rows; i+=width)
+                    step.linear(mixed+i*H,block+i*H,tmp,(std::min)(width,rows-i),stream);
 #ifdef BLACKWELL_QSA_RESEARCH
-        if (trace && step.layer%4!=3)
-            step.emit("gdn_state",state.recurrent(step.layer),32*128*128+3*8192);
+                if (trace) step.emit("gdn_state",state.recurrent(step.layer),32*128*128+3*8192);
 #endif
-        step.emit("attn", block, t*H);
-        step.join(x,block,injection,y,rows);
-        step.emit("attn_join", y, t*D);
-        step.read("mlp_hyper_connection.", y, mixed, injection, tmp,rows);
-        step.emit("mlp_input", mixed, t*H);
+                after_attention(stream);
+            }
+        };
+        if (hc) graphs->run(Region::front,step.layer,front);
+        else if (!building) front(nullptr);
+        if (full) {
+            if (!building || graphs->attention()) {
+                const bool connected = state.path()!=QsaPath::normal && !native_small;
+                const int width = connected ? 64 : 1;
+                for (int i=0; i<rows; i+=width) {
+                    step.position = p+i;
+                    if (connected) step.connected_full(mixed+i*H,block+i*H,tmp,(std::min)(64,rows-i));
+                    else step.full(mixed+i*H,block+i*H,tmp);
+                }
+            }
+            if (hc) graphs->run(Region::after_attention,step.layer,after_attention);
+            else if (!building) after_attention(nullptr);
+        }
         {
             QSA_RANGE("QSA.moe");
             step.ffn(mixed, block, experts, tmp,rows,group);
         }
-        step.join(y,block,injection,x,rows);
+        if (!hc && !building) step.join(y,block,injection,x,rows);
         step.emit("output", x, t*D);
     }
     step.prefix(Step::root);
+    if (hc) {
+        graphs->run(Region::head,39,[&](cudaStream_t stream) {
+            residual(stream);
+            step.read("hyper_connection_mixer.",x,mixed,nullptr,tmp,1,stream);
+            step.prefix({});
+            step.project({{},"lm_head"},mixed,tmp.free.data(),Step::V,H,1,stream);
+        });
+        return tmp.free.data();
+    }
+    if (building) return nullptr;
     step.read("hyper_connection_mixer.", x, mixed, nullptr, tmp,rows);
     step.prefix({});
     auto* logits = tmp.take(Step::V);

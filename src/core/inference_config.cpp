@@ -111,7 +111,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
-           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.query_demand || o.mapped_status || o.early_shared || o.graph_decode || o.split_decode || o.skip_merge_clear || o.async_route || o.defer_status || o.diagnostics || o.reasoning_effort!="off" ||
+           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.query_demand || o.mapped_status || o.early_shared || o.native_graphs || o.graph_decode || o.split_decode || o.skip_merge_clear || o.async_route || o.defer_status || o.diagnostics || o.reasoning_effort!="off" ||
            o.kv_slots || o.kv_async || o.dynamic_budget || o.attention_backend || o.tensor || o.reserve_mib!=1536;
 }
 
@@ -251,6 +251,11 @@ Q4Plan resolve_q4(const ChatOptions& o, size_t context) {
     // There is no admitted automatic MMA crossover. Preserve small native transactions.
     plan.attention_backend=requested_backend==A::automatic ? A::reference : requested_backend;
     plan.tensor=plan.attention_backend==A::tensor_core;
+    plan.native_graphs=p.native_graphs;
+    require(!p.native_graphs || (p.native_graphs<=15 && managed && !plan.tensor &&
+            p.split_decode && p.mapped_status && p.async_route && p.defer_status && p.skip_merge_clear &&
+            !p.early_shared && !p.dynamic_budget && plan.schedule==Execution::gpu),
+            "Native graphs require mapped11 split GPU decode with fixed wide RAM reference attention");
     require(!plan.tensor || plan.prefill_mode==PrefillMode::wide, "Tensor attention requires wide prefill");
     require(p.reserve_mib>0 && p.reserve_mib<=65536,"Invalid GPU reserve");
     plan.reserve_mib=p.reserve_mib;
@@ -376,6 +381,7 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
                         + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
                         + Generation::history_bytes(context) + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
     plan.device_workspace = DecoderSession::workspace_for(width) + sizeof(float)*DecoderSession::extra_scores(width,context);
+    if (plan.native_graphs & 4) plan.device_workspace += NativeExpertGraphs::device_bytes;
     // Preserve driver and metadata slack separately from known payloads.
     plan.host_allowance = 2048*MiB + 96*MiB;
     plan.device_allowance = 1024*MiB;
@@ -506,6 +512,7 @@ std::string describe(const EffectiveConfig& c) {
           << " group_decode=" << q.group_decode << " query_demand=" << q.query_demand
           << " mapped_status=" << q.mapped_status
           << " early_shared=" << q.early_shared
+          << " native_graphs=" << q.native_graphs
           << " graph_decode=" << q.graph_decode
           << " split_decode=" << q.split_decode
           << " skip_merge_clear=" << q.skip_merge_clear
