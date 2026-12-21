@@ -38,6 +38,7 @@ struct Q4Overrides {
     bool pinned_experts = false, early_demand = false, reclaim_banks = false, precleared = false;
     bool group_decode = false;
     bool query_demand = false;
+    bool mapped_status = false;
     bool early_shared = false;
     bool graph_decode = false;
     bool split_decode = false;
@@ -104,6 +105,7 @@ struct Q4Plan {
     bool pinned_experts = false, early_demand = false, reclaim_banks = false, precleared = false;
     bool group_decode = false;
     bool query_demand = false;
+    bool mapped_status = false;
     bool early_shared = false;
     bool graph_decode = false;
     bool split_decode = false;

@@ -46,6 +46,7 @@ private:
         cudaStream_t compute = nullptr;
         cudaEvent_t inputs = nullptr;
         PinnedHostPool flags{batch_flags*sizeof(int)};
+        int* mapped = nullptr;
         Routes routes;
         PinnedHostPool route;
         cudaEvent_t visible = nullptr;
@@ -63,6 +64,14 @@ private:
                 throw std::invalid_argument("Q4 async record geometry");
             factors.resize(source.records);
             if (config.async_route) route.reserve(sizeof(Route));
+            if (config.mapped_status) {
+                if (!config.group_decode)
+                    throw std::invalid_argument("Q4 mapped status needs grouped decode");
+                void* device = nullptr;
+                CUDA_CHECK_THROW(cudaHostGetDevicePointer(&device,flags.base(),0));
+                if (!device) throw std::runtime_error("Q4 missing mapped status address");
+                mapped = static_cast<int*>(device);
+            }
             CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&compute,cudaStreamNonBlocking));
             try {
                 CUDA_CHECK_THROW(cudaEventCreateWithFlags(&inputs,cudaEventDisableTiming));
@@ -182,6 +191,14 @@ public:
     }
     DecodeGraph* decode_graph() const { return batch_ ? batch_->graph.get() : nullptr; }
     bool group_decode() const { return group_decode_; }
+    int* mapped_status() const { return batch_ ? batch_->mapped : nullptr; }
+    void reset_mapped_status() {
+        // Only the GPU may write this word during the group. Host access
+        // is bracketed by the prior join and the first reader launch.
+        if (!mapped_status() || cache_.pending_group())
+            throw std::logic_error("Q4 status row still owned by device");
+        std::memset(batch_->flags.base(),0,batch_flags*sizeof(int));
+    }
     bool skip_merge_clear() const { return group_decode_ && skip_clear_; }
     void finish_pending(std::stop_token stop) {
         if (cache_.pending_group()) {
@@ -192,7 +209,7 @@ public:
     void dispatch_decode(size_t layer, std::span<const int> ids, std::span<const float> scores,
                          const int* flags, Setup&& setup, Launch&& launch, std::stop_token stop) {
         validate(ids,scores);
-        if (!group_decode_ || !flags || !batch_ || hybrid())
+        if (!group_decode_ || !flags || !batch_ || hybrid() || (batch_->mapped && flags!=batch_->mapped))
             throw std::logic_error("Q4: invalid grouped decoder");
         unsigned hits = 0;
         auto first = [&](std::span<const uint8_t* const> records, unsigned mask) {
@@ -202,7 +219,7 @@ public:
         auto prepare = [&] { setup(hits!=0); fence_inputs(); };
         auto issue = [&](std::span<const uint8_t* const> records) {
             launch(records,hits,false);
-            copy_status(flags);
+            if (!batch_->mapped) copy_status(flags);
         };
         cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue),std::ref(first));
         if (!cache_.pending_group()) verify_status();

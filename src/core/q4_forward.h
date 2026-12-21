@@ -482,6 +482,12 @@ struct Step {
             BankGroup bank{};
             bank.count = 8;
             bank.input = x;
+            const auto mapped = experts.mapped_status();
+            if (mapped) {
+                QSA_RANGE("QSA.mapped_status");
+                experts.reset_mapped_status();
+                flags = mapped;
+            }
             bank.invalid = flags;
             if (uintptr_t(tmp.free.data()) % alignof(float2)) tmp.take(1);
             bank.restored = tmp.take(16*H);
@@ -490,13 +496,13 @@ struct Step {
             bank.scales = tmp.take(8*Nvfp4Record::scales);
             experts.dispatch_decode(layer,ordered,weights,flags,[&](bool split) {
                 if (!prepared) prepare_scores();
-                if (!split) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
+                if (!mapped && !split) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
             },[&](std::span<const uint8_t* const> records, unsigned hits, bool first) {
                 QSA_RANGE("QSA.expert_gpu");
                 // The completed router D2H proves x and all earlier scratch
                 // users are done. The first phase never reads rounded scores
                 // or shared data. Keep one sticky word through both phases.
-                if (first) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int),compute));
+                if (!mapped && first) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int),compute));
                 BankGroup phase = bank;
                 const unsigned mask = first ? hits : (0xffu ^ hits);
                 for (int j=0; j<8; ++j) {

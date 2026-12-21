@@ -84,12 +84,13 @@ TEST_F(Q4WideCuda, SingleRowPreclearedStatusMatchesResetAndRetainsFailures) {
     std::string key;
     Step step{lookup,trace,state,0,false,true,{},0,key};
     std::vector<float> reference;
-    for (bool early : {false,true}) for (bool precleared : {false,true}) for (int mode : {0,1,2,3,4}) {
+    for (bool early : {false,true}) for (bool precleared : {false,true}) for (int mode : {0,1,2,3,4,5,6}) {
         if (mode && !early) continue;
         Cache::MigrationConfig cfg{};
         cfg.group_decode = mode!=0;
-        cfg.split_decode = mode==2 || mode==3;
-        cfg.defer_status = mode>=3;
+        cfg.split_decode = mode==2 || mode==3 || mode==5;
+        cfg.defer_status = mode>=3 && mode!=6;
+        cfg.mapped_status = mode>=5;
         cfg.early_shared = cfg.defer_status && precleared;
         cfg.query_demand = cfg.defer_status;
         cfg.async_route = mode!=0 && precleared;

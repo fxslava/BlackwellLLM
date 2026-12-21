@@ -111,7 +111,7 @@ ModelInfo inspect(const std::string& dir, ModelConfig& dense) {
 bool has_q4_options(const Q4Overrides& o) {
     return o.batched_prefill || o.schedule || o.teams || o.threads || o.slots || o.chunk || o.protection ||
            o.ple || o.kv || o.arithmetic || o.prefill_mode || o.prefill_width ||
-           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.query_demand || o.early_shared || o.graph_decode || o.split_decode || o.skip_merge_clear || o.async_route || o.defer_status || o.diagnostics || o.reasoning_effort!="off" ||
+           o.residency || o.transfer || o.pinned_experts || o.early_demand || o.reclaim_banks || o.precleared || o.group_decode || o.query_demand || o.mapped_status || o.early_shared || o.graph_decode || o.split_decode || o.skip_merge_clear || o.async_route || o.defer_status || o.diagnostics || o.reasoning_effort!="off" ||
            o.kv_slots || o.kv_async || o.dynamic_budget || o.attention_backend || o.tensor || o.reserve_mib!=1536;
 }
 
@@ -188,6 +188,8 @@ void resolve_prefill(Q4Plan& plan, const Q4Overrides& p, size_t prompt_capacity)
     plan.precleared=p.precleared;
     plan.group_decode=p.group_decode;
     plan.query_demand=p.query_demand;
+    plan.mapped_status=p.mapped_status;
+    require(!p.mapped_status || p.group_decode,"mapped-status requires grouped decode");
     require(!p.early_shared || p.async_route,"early-shared requires async-route");
     plan.early_shared=p.early_shared;
     require(!p.early_shared || p.group_decode,"early-shared requires grouped decode");
@@ -502,6 +504,7 @@ std::string describe(const EffectiveConfig& c) {
                                      q.transfer==ExpertTransfer::eager ? "eager" : "demand")
           << " early_demand=" << q.early_demand << " reclaim_banks=" << q.reclaim_banks << " reuse_status=" << q.precleared
           << " group_decode=" << q.group_decode << " query_demand=" << q.query_demand
+          << " mapped_status=" << q.mapped_status
           << " early_shared=" << q.early_shared
           << " graph_decode=" << q.graph_decode
           << " split_decode=" << q.split_decode

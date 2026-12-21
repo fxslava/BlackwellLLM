@@ -68,6 +68,7 @@ void print_usage(const char* exe) {
         "  --batched-prefill   experimental GPU, paged BF16 arithmetic, --chunk 2..8\n"
         "  --prefill-mode auto|serial|small|wide  --prefill-width N (1..1024)\n"
         "  --early-demand  --reclaim-banks  --reuse-status  --group-decode  --query-demand (GPU experts)\n"
+        "  --mapped-status\n"
         "  --early-shared\n"
         "  --graph-decode\n"
         "  --split-decode  --skip-merge-clear\n"
@@ -216,6 +217,10 @@ bool parse_args(int argc, char** argv, Options& opt) {
             else if (name == "--early-shared") {
                 if (eq != arg.npos) bad_usage("--early-shared takes no value");
                 q.early_shared = true;
+            }
+            else if (name == "--mapped-status") {
+                if (eq != arg.npos) bad_usage("--mapped-status takes no value");
+                q.mapped_status = true;
             }
             else if (name == "--group-decode" || name == "--query-demand") {
                 if (eq != arg.npos) bad_usage("Grouped decode switches take no value");
