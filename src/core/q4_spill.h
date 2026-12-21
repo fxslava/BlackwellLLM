@@ -387,6 +387,16 @@ public:
         return active(int(layer),pos/16)+(pos%16)*row_bytes;
     }
 
+    // Ring geometry depends only on capacity. Replica pool resizes never
+    // change this binding. The owner calls append() before replay to reserve
+    // exactly one row and validate the absolute position in the transaction.
+    void capture_append(int layer, const float* k, const float* v,
+                        const int* position, cudaStream_t stream) {
+        if (layer<0 || layer>=layers) throw std::logic_error("QSA RAM graph layer");
+        auto* base = reinterpret_cast<__nv_bfloat16*>(active(layer,0));
+        CUDA_CHECK_THROW(decode_append(k,v,base,l_.stride*page_rows,position,stream));
+    }
+
     // Called before the projections, on the decoder's single owner thread.
     // Only earlier observed selections can predict a future working set.
     void prefetch(int layer) {

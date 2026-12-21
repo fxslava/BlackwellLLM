@@ -8,7 +8,10 @@ namespace blackwell::qwen4 {
 namespace {
 using activation::bf16;
 
-__global__ void append_bf16(const float* k, const float* v, __nv_bfloat16* row) {
+template<bool Dynamic = false>
+__global__ void append_bf16(const float* k, const float* v, __nv_bfloat16* row,
+                            int rows = 0, const int* position = nullptr) {
+    if constexpr (Dynamic) row += (*position % rows) * 1024;
     const int d = threadIdx.x;
     row[d] = __float2bfloat16_rn(k[d]);
     row[512+d] = __float2bfloat16_rn(v[d]);
@@ -156,6 +159,14 @@ cudaError_t launch_append_bf16(MixView<const float> k, MixView<const float> v,
     if (!valid(k,512) || !valid(v,512) || !valid(row,1024) || !disjoint(k,v,row))
         return cudaErrorInvalidValue;
     append_bf16<<<1,512,0,stream>>>(k.data, v.data, row.data);
+    return cudaGetLastError();
+}
+
+// Ring row = ((p / page_rows) % stride) * page_rows + p % page_rows.
+cudaError_t decode_append(const float* k, const float* v, __nv_bfloat16* ring, int rows,
+                          const int* position, cudaStream_t stream) {
+    if (!k || !v || !ring || !position || rows<1) return cudaErrorInvalidValue;
+    append_bf16<true><<<1,512,0,stream>>>(k,v,ring,rows,position);
     return cudaGetLastError();
 }
 

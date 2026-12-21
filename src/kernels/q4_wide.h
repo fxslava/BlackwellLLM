@@ -21,6 +21,8 @@ cudaError_t connected_indexer(Indexer, bool tiled);
 // The selected graph must match pool=(p%4==3), radix=(p>=4096).
 cudaError_t decode_qk(float*, const __nv_bfloat16*, int heads, const int* position, cudaStream_t);
 cudaError_t decode_indexer(Indexer, const int* position, bool pool, bool radix, cudaStream_t);
+cudaError_t decode_append(const float* k, const float* v, __nv_bfloat16* ring, int rows,
+                          const int* position, cudaStream_t);
 void decode_pointed(PagedAttention, float* scratch, const int* position, cudaStream_t);
 }
 

@@ -55,7 +55,7 @@ void graph_full(const float* x, float* result, Scratch tmp) const {
     if (!cache || !native || state.path()!=QsaPath::pointer || trace)
         throw std::logic_error("Invalid QSA decode graph dispatch");
     const bool building = graphs->building();
-    if (!building) cache->prefetch(layer/4);
+    cache->begin_decode_attention(layer/4,position,building);
     const int c = state.capacity();
     const size_t groups = c/4;
     auto* qg = tmp.take(D);
@@ -87,6 +87,7 @@ void graph_full(const float* x, float* result, Scratch tmp) const {
                 weight({base,"indexer.k_layernorm.weight"},128),
                 {queries,512},{state.keys(layer),groups*128},{state.tail(layer),384},
                 {scores,groups},{ids,2051}},pos,pool,radix,stream));
+            cache->capture_append(layer/4,k,v,pos,stream);
         });
     };
     if (building) {
@@ -96,7 +97,7 @@ void graph_full(const float* x, float* result, Scratch tmp) const {
         if (c>4099) index(true,true);
     } else index(position%4==3,position>=4096);
 
-    const bool projected = cache->decode_attention(layer/4,position,k,v,q,ids,gate,out,building,
+    const bool projected = cache->decode_attention(layer/4,position,q,ids,gate,out,building,
         [&](PagedAttention op) {
             graphs->run(Region::attentionOut,layer,[&](cudaStream_t stream) {
                 decode_pointed(op,compact,pos,stream);
