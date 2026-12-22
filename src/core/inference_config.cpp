@@ -390,6 +390,12 @@ void qwen4::plan_chat_resources(Q4Plan& target, size_t context, size_t requested
                         + DecoderSession::lookup_bytes(plan.batched_prefill ? width : plan.chunk)
                         + (hybrid ? plan.teams*cpu::Team::workspace_bytes() : 0)
                         + Generation::history_bytes(context) + Generation::vocab*(sizeof(float)+sizeof(uint32_t));
+    if (Wave16::enabled()) {
+        // Four private expert workspaces and worker metadata. Thread
+        // stacks are covered by the process allowance and commit guard.
+        plan.host_workspace += sizeof(Wave16)+256*1024;
+        if (Forecast::option("BW16_ROUTE")=="C") plan.host_workspace += 40*256*2048*sizeof(uint16_t);
+    }
     if (plan.fusion & 2048) plan.host_workspace += TextWeights::records*sizeof(uint64_t);
     plan.device_workspace = DecoderSession::workspace_for(width) + sizeof(float)*DecoderSession::extra_scores(width,context);
     if (plan.native_graphs & 4) plan.device_workspace += NativeExpertGraphs::device_bytes;

@@ -45,6 +45,8 @@ std::vector<DWORD_PTR> worker_masks(size_t count) {
 
 } // namespace
 
+#pragma warning(push)
+#pragma warning(disable:4324) // isolate worker-owned cache lines
 struct HybridTeam::Impl {
     using Clock = std::chrono::steady_clock;
     static constexpr size_t width = 2048, limit = 4;
@@ -172,6 +174,8 @@ struct HybridTeam::Impl {
         }
     }
 };
+
+#pragma warning(pop)
 
 HybridTeam::HybridTeam(size_t workers, bool affinity) {
     if (!workers || workers > 64) throw std::invalid_argument("Invalid hybrid worker count");

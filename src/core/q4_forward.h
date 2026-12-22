@@ -445,6 +445,21 @@ struct Step {
         QSA_RANGE("QSA.router");
         Mlp m(tmp,rows);
         if (rows==1 && graphs && graphs->fused(512)) {
+            if (auto* wave=experts.wave16()) {
+                if (wave->team || !wave->gate.empty())
+                    check(cudaMemcpyAsync(wave->input,x,Wave16::row,cudaMemcpyDeviceToHost,stream));
+                if (wave->routing) {
+                    if (wave->audit.is_open() && !wave->gate.empty()) {
+                        project({"mlp.","gate"},x,m.logits,256,H,1,stream);
+                        check(cudaMemcpyAsync(wave->reference,m.logits,256*sizeof(float),cudaMemcpyDeviceToHost,stream));
+                    }
+                    if (wave->gate.empty()) {
+                        project({"mlp.","gate"},x,m.logits,256,H,1,stream);
+                        check(cudaMemcpyAsync(wave->logits,m.logits,256*sizeof(float),cudaMemcpyDeviceToHost,stream));
+                    }
+                    return;
+                }
+            }
             // Capture immutable future weights once. The existing route
             // visibility event publishes these 256 mapped scores as well.
             const int h = experts.gate_horizon();
@@ -458,6 +473,11 @@ struct Step {
             }
         }
         project({"mlp.","gate"},x,m.logits,256,H,rows,stream);
+        score_route(x,tmp,m,rows,stream,experts);
+    }
+
+    void score_route(const float* x,Scratch tmp,const Mlp& m,int rows,cudaStream_t stream,
+                     ExclusiveExperts& experts) const {
         if (graphs && graphs->mirror())
             check(moe::launch_mapped_top8(m.logits,m.ids,m.scores,graphs->mirror(),stream));
         else check(moe::launch_router_topk(m.logits,m.ids,m.scores,rows,256,8,stream));
@@ -519,14 +539,28 @@ struct Step {
         const auto residents = [&](cudaStream_t stream) {
             check(run_residents(experts.residency().group,stream));
         };
+        auto* wave=gpu_hits ? experts.wave16() : nullptr;
+        const bool host_route=wave && wave->routing;
+        const auto publish_route=[&] {
+            if (!host_route) return;
+            graphs->run(Region::router,layer,[&](cudaStream_t stream) {
+                if (!wave->gate.empty())
+                    check(cudaMemcpyAsync(logits,wave->logits,256*sizeof(float),cudaMemcpyHostToDevice,stream));
+                // Keep CUDA expf, warp sums and normalization bit exact.
+                score_route(x,tmp,layout,1,stream,experts);
+                portable::round_scores(scores,1,stream);
+                check(cudaGetLastError());
+                residents(stream);
+            });
+        };
         const auto prepare_scores = [&] {
             if (graphs && graphs->fused(64)) return;
             if (graphs && graphs->shared()) {
                 graphs->run(Region::shared,layer,[&](cudaStream_t stream) {
-                    portable::round_scores(scores,1,stream);
+                    if (!host_route) portable::round_scores(scores,1,stream);
                     check(cudaGetLastError());
                     project_shared(stream);
-                    if (gpu_hits && ahead) residents(stream);
+                    if (!host_route && gpu_hits && ahead) residents(stream);
                 });
                 return;
             }
@@ -539,6 +573,7 @@ struct Step {
         };
         if (building()) {
             if (graphs->shared()) prepare_scores();
+            publish_route();
             if (gpu_hits && !ahead) graphs->run(Region::residents,layer,residents);
             return;
         }
@@ -556,6 +591,13 @@ struct Step {
             },graphs && graphs->mirror(),gpu_hits || ahead);
         }
         experts.finish_pending(stop);
+        if (host_route) {
+            // Previous residency read is inside its post-route graph. The
+            // visibility fence above is our first safe table reuse point.
+            experts.project_layer(layer);
+            wave->select(layer);
+            route.ids=wave->ranked;
+        } else if (wave) wave->audit_route(&route,sizeof(route));
         if (!early) prepare_scores();
 
         // Visit experts in ascending ID order. Keep the original route rank
@@ -603,6 +645,7 @@ struct Step {
             auto bank = decode_bank(x,tmp,flags);
             experts.dispatch_decode(layer,ordered,weights,flags,[&](bool split) {
                 if (!prepared) prepare_scores();
+                publish_route();
                 if (!mapped && !split) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int)));
             },[&](std::span<const uint8_t* const> records, unsigned hits, bool first) {
                 if (gpu_hits && first) return; // already issued on producer FIFO
@@ -612,7 +655,8 @@ struct Step {
                 // or shared data. Keep one sticky word through both phases.
                 if (!mapped && first) check(cudaMemsetAsync(flags,0,ExclusiveExperts::batch_flags*sizeof(int),compute));
                 BankGroup phase = bank;
-                const unsigned mask = first ? hits : (0xffu ^ hits);
+                const unsigned cpu_mask=wave ? wave->mask : 0;
+                const unsigned mask = first ? hits : (0xffu ^ (hits|cpu_mask));
                 for (int j=0; j<8; ++j) {
                     if (!(mask & (1u<<j))) continue;
                     auto& entry = phase.experts[j];
@@ -624,7 +668,11 @@ struct Step {
                     QSA_RANGE(first ? "QSA.decode_resident" : hits && hits!=255 ? "QSA.decode_missing" : "QSA.decode_group");
                     auto* native_graphs = experts.native_experts();
                     if (!native_graphs) throw std::logic_error("Missing native expert graphs");
-                    check(native_graphs->replay(phase,mask,!first,ranks.data(),scores,routed,compute,early_error));
+                    if (cpu_mask) {
+                        if (mask) check(native_graphs->replay(phase,mask,false,nullptr,nullptr,nullptr,compute,early_error));
+                        wave->deliver(bank.down);
+                        check(native_graphs->replay(phase,0,true,ranks.data(),scores,routed,compute,early_error));
+                    } else check(native_graphs->replay(phase,mask,!first,ranks.data(),scores,routed,compute,early_error));
                 } else if (!hits) {
                     QSA_RANGE("QSA.decode_group");
                     check(launch_decode_group(phase,ranks.data(),scores,routed,compute,experts.decode_graph()));
@@ -786,7 +834,8 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
                 after_attention(stream);
             }
         };
-        if (!building && graphs && graphs->fused(512)) experts.project_layer(step.layer);
+        if (!building && graphs && graphs->fused(512) && !(experts.wave16() && experts.wave16()->routing))
+            experts.project_layer(step.layer);
         if (hc) graphs->run(Region::front,step.layer,front);
         else if (!building) front(nullptr);
         if (full) {

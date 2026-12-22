@@ -5,7 +5,7 @@
 #include "kernels/q4_gemm.cuh"
 #include "moe_storage.h"
 #include "q4_record.h"
-#include "q4_prefetch.h"
+#include "q4_wave16.h"
 #include "memory_pool.h"
 #include "q4_hybrid.h"
 #include <cstring>
@@ -74,7 +74,7 @@ private:
                 source.records > source.host_budget / Nvfp4Record::stride)
                 throw std::invalid_argument("Q4 async record geometry");
             factors.resize(source.records);
-            if (config.async_route) route.reserve(sizeof(Route)+Forecast::hidden_bytes());
+            if (config.async_route) route.reserve(sizeof(Route)+Forecast::hidden_bytes()+Wave16::bytes());
             if (config.mapped_status) {
                 if (!config.group_decode)
                     throw std::invalid_argument("Q4 mapped status needs grouped decode");
@@ -127,6 +127,13 @@ public:
                     !config.native_experts || !config.defer_status || !config.split_decode || config.elastic)
                     throw std::invalid_argument("Wave 15 requires the fixed max14 plan");
                 forecast_ = std::make_unique<Forecast>();
+            }
+            if (Wave16::enabled()) {
+                if (config.routing!=6656 || !config.direct_budget || !config.async_route ||
+                    !config.native_experts || !config.defer_status || !config.split_decode || config.elastic ||
+                    (forecast_ && forecast_->mode!="baseline"))
+                    throw std::invalid_argument("Wave 16 requires pinned max14 without prediction");
+                wave_=std::make_unique<Wave16>(features(),batch_->compute);
             }
             auto& b = *batch_;
             b.projection.reserve(projection_bytes(config.routing));
@@ -181,13 +188,14 @@ public:
     }
     static size_t auxiliary_pinned(bool hybrid, bool async_route = false) {
         return batch_flags*sizeof(int) + (hybrid ? HybridTransport::staging_bytes : 0)
-             + (async_route ? sizeof(Route)+Forecast::hidden_bytes() : 0);
+             + (async_route ? sizeof(Route)+Forecast::hidden_bytes()+Wave16::bytes() : 0);
     }
 
     ResidencyView residency() const {
         if (!batch_ || !batch_->view.group) throw std::logic_error("Missing GPU residency binding");
         return batch_->view;
     }
+    Wave16* wave16() const { return wave_.get(); }
     int gate_horizon() const {
         return forecast_ && forecast_->mapped_gate() ? static_cast<int>(forecast_->h) : 0;
     }
@@ -209,6 +217,16 @@ public:
         cache_.project_layer(reinterpret_cast<int*>(packet+1),layer,batch_->view.directory!=nullptr);
     }
     const ResidencyPacket* check_projection(size_t layer, const std::array<int,8>& sorted) const {
+        if (wave_ && wave_->routing) {
+            auto& p=wave_->packet;
+            p={};
+            for (int i=0;i<8;++i) {
+                p.slots[i]=cache_.projected_slot(layer,sorted[i]);
+                if (p.slots[i]<0) p.missing[p.count++]=i;
+                else p.hits|=1u<<i;
+            }
+            return &p;
+        }
         const auto& p = *static_cast<const ResidencyPacket*>(batch_->projection.base());
         unsigned miss = 0, hits = 0;
         for (int i=0; i<8; ++i) {
@@ -264,7 +282,7 @@ public:
             cudaStreamSynchronize(nullptr);
             throw;
         }
-        std::memcpy(&out,batch_->route.base(),sizeof(out));
+        if (!wave_ || !wave_->routing) std::memcpy(&out,batch_->route.base(),sizeof(out));
     }
     HybridStats worker_stats() const { return hybrid_ ? hybrid_->stats() : HybridStats{}; }
     bool early_demand() const { return cache_.early_demand(); }
@@ -296,7 +314,26 @@ public:
         std::memset(batch_->flags.base(),0,batch_flags*sizeof(int));
     }
     bool skip_merge_clear() const { return group_decode_ && skip_clear_; }
+    // Called after the existing route fence or final-layer join. Validate
+    // the GPU probabilities and rank agreement before committing a group.
+    void check_wave() {
+        if (!wave_) return;
+        wave_->finish();
+        if (wave_->verify) {
+            Route actual{};
+            std::memcpy(&actual,batch_->route.base(),sizeof(actual));
+            validate(actual.ids,actual.scores);
+            wave_->audit_route(&actual,sizeof(actual));
+            if (actual.ids!=wave_->ranked) throw std::runtime_error("CPU TopK rank mismatch");
+            const auto& gpu=*static_cast<const ResidencyPacket*>(batch_->projection.base());
+            if (gpu.hits!=wave_->packet.hits || gpu.count!=wave_->packet.count ||
+                !std::equal(gpu.slots,gpu.slots+8,wave_->packet.slots))
+                throw std::runtime_error("CPU residency disagreement");
+            wave_->verify=false;
+        }
+    }
     void finish_pending(std::stop_token stop) {
+        check_wave();
         if (cache_.pending_group()) {
             cache_.finish_group({static_cast<const int*>(batch_->flags.base()),batch_flags},stop);
         }
@@ -305,12 +342,13 @@ public:
     void dispatch_decode(size_t layer, std::span<const int> ids, std::span<const float> scores,
                          const int* flags, Setup&& setup, Launch&& launch, std::stop_token stop,
                          const ResidencyPacket* projected = nullptr) {
-        validate(ids,scores);
+        if (!wave_ || !wave_->routing) validate(ids,scores);
         if (!group_decode_ || !flags || !batch_ || hybrid() || (batch_->mapped && flags!=batch_->mapped))
             throw std::logic_error("Q4: invalid grouped decoder");
-        if (projected && (!batch_->view.group || projected!=batch_->projection.base() ||
+        if (projected && (!batch_->view.group || (projected!=batch_->projection.base() && (!wave_ || projected!=&wave_->packet)) ||
                           projected->count>8 || projected->hits>255))
             throw std::logic_error("Foreign or malformed projected route");
+        if (wave_ && projected) wave_->dispatch(cache_,int(layer),ids,*projected);
         unsigned hits = projected ? projected->hits : 0;
         auto first = [&](std::span<const uint8_t* const> records, unsigned mask) {
             hits = mask;
@@ -322,7 +360,9 @@ public:
             if (!batch_->mapped) copy_status(flags);
         };
         cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue),std::ref(first),
-                       projected ? std::span<const int>(projected->missing,projected->count) : std::span<const int>{});
+                       projected ? std::span<const int>(projected->missing,projected->count) : std::span<const int>{},
+                       wave_ && projected ? wave_->mask : 0);
+        if (wave_ && projected && !cache_.pending_group()) check_wave();
         if (!cache_.pending_group()) verify_status();
     }
     void resize_replicas(size_t slots) {
@@ -344,6 +384,7 @@ public:
     void cancel() {
         if (batch_ && batch_->view.group) CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
         if (batch_) CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
+        if (wave_) wave_->cancel();
         if (hybrid_) hybrid_->drain();
         cache_.clear();
         if (forecast_) forecast_->reset();
@@ -480,6 +521,7 @@ private:
     std::unique_ptr<Batch> batch_;
     Cache cache_;
     std::unique_ptr<Forecast> forecast_;
+    std::unique_ptr<Wave16> wave_;
     std::unique_ptr<HybridRuntime> hybrid_;
 };
 

@@ -94,9 +94,9 @@ public:
                    config.q4->tensor ? QsaPath::tensor : config.q4->prefill_mode == PrefillMode::wide ? QsaPath::pointer : QsaPath::normal,
                    true,config.q4->chunk,config.q4->kv_slots,config.q4->kv_async) {
         const auto& p = *config.q4;
-        if (Forecast::enabled() && (p.fusion!=7095 || p.native_graphs!=31 || !p.pinned_experts ||
+        if ((Forecast::enabled() || Wave16::enabled()) && (p.fusion!=7095 || p.native_graphs!=31 || !p.pinned_experts ||
                                     p.dynamic_budget || !p.reclaim_banks || p.schedule!=Execution::gpu))
-            throw std::invalid_argument("BW15_MODE requires the pinned fixed max14 native decode plan");
+            throw std::invalid_argument("Wave 15/16 requires the pinned fixed max14 native decode plan");
         reader_.configure(weights_.parts,ple_mode(p.ple),p.ple_bytes);
         MEMORYSTATUSEX host{};
         host.dwLength = sizeof(host);
@@ -135,6 +135,14 @@ public:
         experts_ = std::make_unique<ExclusiveExperts>(source,p.slots,migration,hybrid);
         const auto load_ms = std::chrono::duration<double,std::milli>(Clock::now()-expert_start).count();
         weights_.release_preload();
+        if (auto* wave=experts_->wave16(); wave && !wave->gate.empty()) {
+            for (int l=0;l<40;++l) {
+                const auto& w=weights_.dense.at("model.language_model.layers."+std::to_string(l)+".mlp.gate.weight");
+                if (w.count()!=256*2048) throw std::invalid_argument("Invalid CPU router shape");
+                CUDA_CHECK_THROW(cudaMemcpy(wave->gate.data()+l*256*2048,w.get(),256*2048*sizeof(uint16_t),
+                                            cudaMemcpyDeviceToHost));
+            }
+        }
         generation_ = std::make_unique<Generation>(session_,reader_,weights_.hash,weights_.scale,*experts_,
             [this](const std::string& key) {
                 const auto& w = weights_.dense.at(key);

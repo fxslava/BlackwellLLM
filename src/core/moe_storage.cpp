@@ -265,6 +265,7 @@ struct Migration {
     cudaEvent_t pending = nullptr; // borrowed terminal slot event
     std::array<MigrationQueue::Handle,ExpertCache::kBatch> pending_handles{};
     uint64_t pending_hits = 0;
+    unsigned pending_cpu = 0;
     size_t pending_soft = 0;
     cudaStream_t download = nullptr;
 
@@ -1047,12 +1048,20 @@ std::array<int,ExpertCache::kBatch> ExpertCache::prefetch(
     return result;
 }
 
+const uint8_t* ExpertCache::pinned_replica(size_t layer, int expert) const {
+    const auto& c = *impl_;
+    if (!c.direct_bytes || !c.migration || !c.migration->config.replicate ||
+        unsigned(expert)>=c.count || layer>=c.host.size()/c.count)
+        throw std::logic_error("Missing permanent host replica");
+    return c.host[c.index(layer,expert)]->data.get();
+}
+
 void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                           const std::function<void(size_t, const uint8_t*)>& consume,
                           std::stop_token stop, std::span<const uint8_t> row_masks,
                           std::span<const RowUse> usage,
                           const std::function<void()>& after_submit, const GroupConsumer& group,
-                          const ResidentConsumer& residents, std::span<const int> projected_misses) {
+                          const ResidentConsumer& residents, std::span<const int> projected_misses, unsigned cpu_mask) {
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active || !c.migration->generation)
         throw std::logic_error("MoE: begin a token before migration");
@@ -1084,6 +1093,9 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         throw std::invalid_argument("MoE: early demand needs a replicated slot per rank");
     const bool projected = projected_misses.data()!=nullptr;
     const bool fifo_join = projected && (m.config.routing & 4096);
+    if (cpu_mask && (!fifo_join || !c.direct_bytes || m.leased.any() || (m.config.routing & 1024) ||
+                     cpu_mask>255 || std::popcount(cpu_mask)>4))
+        throw std::logic_error("CPU ranks require fixed pinned FIFO decode");
     const bool bonus = projected && (m.config.routing & 2048);
     if (projected && (!(m.config.routing & 512) || !after_submit || !group || !early || !m.config.replicate || !m.config.native_experts))
         throw std::logic_error("Invalid projected CPU consumer");
@@ -1191,13 +1203,14 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                         throw std::logic_error("Unordered projected demand");
                     expected |= 1u<<r;
                 }
+                if ((cpu_mask & expected)!=cpu_mask) throw std::logic_error("CPU rank is not a miss");
                 if ((expected ^ hit_mask) != (1u<<ids.size())-1)
                     throw std::logic_error("Stale projected demand");
             }
             const auto count = projected_misses.data() ? projected_misses.size() : ids.size();
             for (size_t i = 0; i < count; ++i) {
                 const size_t r = projected_misses.data() ? projected_misses[i] : i;
-                if ((hit_mask | c.counters.last_late_mask) & (uint64_t{1} << r)) continue;
+                if ((hit_mask | cpu_mask | c.counters.last_late_mask) & (uint64_t{1} << r)) continue;
                 check_cancel();
                 auto& move = m.moves[r];
                 {
@@ -1268,6 +1281,11 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 move.slot = m.select(move.key);
                 move.victim = m.keys[move.slot];
             }
+            if (cpu_mask & (1u<<r)) {
+                if (bonus) m.policy.touch_decode(move.key,false);
+                else m.policy.touch(move.key);
+                continue;
+            }
             auto& slot = c.slots[move.slot];
             if (!early && move.victim != move.key) {
                 if (move.victim != empty_key && m.policy.protected_now(move.victim)) ++soft;
@@ -1319,15 +1337,18 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             // their lease through scatter and the common status copy.
             check_cancel();
             group(records);
+            cudaEvent_t done = nullptr;
             for (size_t r = 0; r < kBatch; ++r) {
-                CUDA_CHECK_THROW(cudaEventRecord(c.slots[m.moves[r].slot].last_use.value,compute));
+                if (cpu_mask & (1u<<r)) continue;
+                done = c.slots[m.moves[r].slot].last_use.value;
+                CUDA_CHECK_THROW(cudaEventRecord(done,compute));
                 if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
             }
             if (m.config.defer_status && layer+1 < c.host.size()/c.count) {
                 // All reads, scatters and the pinned status copy precede this
                 // record. The legacy continuation may only consume provisional
                 // output after it. Keep the queue and cache projection private.
-                auto done = c.slots[m.moves.back().slot].last_use.value;
+                m.pending_cpu = cpu_mask; // at least four GPU readers own the common join
                 CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr,done,0));
                 m.pending_handles = handles;
                 m.pending_hits = hit_mask;
@@ -1366,6 +1387,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             }
             continue;
         }
+        if (cpu_mask & (1u<<r)) { ++c.counters.misses; continue; }
         if (m.moves[r].victim != empty_key && m.moves[r].victim != m.moves[r].key)
             c.counters.last_victim_plus_one[r] = m.moves[r].victim + 1;
         if (hit_mask & (uint64_t{1} << r)) ++c.counters.hits;
@@ -1616,6 +1638,7 @@ void ExpertCache::finish_group(std::span<const int> status, std::stop_token stop
     c.counters.last_victim_plus_one.fill(0);
     for (size_t r=0;r<kBatch;++r) {
         const auto& move=m.moves[r];
+        if (m.pending_cpu & (1u<<r)) { ++c.counters.misses; continue; }
         if (m.pending_hits & (uint64_t{1}<<r)) ++c.counters.hits;
         else if (c.counters.last_late_mask & (uint64_t{1}<<r)) ++c.counters.misses;
         else {

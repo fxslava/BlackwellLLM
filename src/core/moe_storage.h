@@ -217,7 +217,9 @@ public:
                  std::span<const RowUse> usage = {},
                  const std::function<void()>& after_submit = {},
                  const GroupConsumer& group = {}, const ResidentConsumer& residents = {},
-                 std::span<const int> projected_misses = {});
+                 std::span<const int> projected_misses = {}, unsigned cpu_mask = 0);
+    // Immutable for the entire lifetime of the fixed replicated cache.
+    const uint8_t* pinned_replica(size_t layer, int expert) const;
     static constexpr size_t aligned_stride(size_t bytes) {
         if (!bytes || bytes > kBudgetBytes / 2)
             throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");
