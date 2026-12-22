@@ -188,6 +188,9 @@ public:
         if (!batch_ || !batch_->view.group) throw std::logic_error("Missing GPU residency binding");
         return batch_->view;
     }
+    int gate_horizon() const {
+        return forecast_ && forecast_->mapped_gate() ? static_cast<int>(forecast_->h) : 0;
+    }
     void capture_features(const float* x,cudaStream_t producer) {
         if (forecast_ && forecast_->width)
             CUDA_CHECK_THROW(cudaMemcpyAsync(features(),x,forecast_->width,cudaMemcpyDeviceToHost,producer));
@@ -196,7 +199,10 @@ public:
         return reinterpret_cast<float*>(static_cast<Route*>(batch_->route.base())+1);
     }
     void forecast(size_t layer, const Route& route, const std::array<int,8>& sorted, unsigned hits) {
-        if (forecast_) forecast_->submit(cache_,layer,route.ids,sorted,hits,features(),reinterpret_cast<const int*>(static_cast<ResidencyPacket*>(batch_->projection.base())+1));
+        if (forecast_) {
+            auto* packet = static_cast<const ResidencyPacket*>(batch_->projection.base());
+            forecast_->submit(cache_,layer,route.ids,sorted,hits,features(),reinterpret_cast<const int*>(packet+1));
+        }
     }
     void project_layer(size_t layer) {
         auto* packet = static_cast<ResidencyPacket*>(batch_->projection.base());

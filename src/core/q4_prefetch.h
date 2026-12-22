@@ -22,9 +22,11 @@ struct Forecast {
     static size_t hidden_bytes() {
         const auto name = option("BW15_MODE");
         if (name=="record" || name=="router" || name=="router_gate") return 2048*sizeof(float);
+        if (name=="gpu_gate" || name=="gpu_router") return 256*sizeof(float);
         if (name=="linear" || name=="mlp" || name=="hybrid") return 128*sizeof(float);
         return 0;
     }
+    bool mapped_gate() const { return mode=="gpu_gate" || mode=="gpu_router"; }
     const size_t width = hidden_bytes();
     const std::string mode = option("BW15_MODE");
     using Route = std::array<int,8>;
@@ -69,6 +71,8 @@ struct Forecast {
         } else if (mode=="oracle") {
             load(oracle,option("BW15_IDS"),0);
             if (oracle.size()%40) throw std::invalid_argument("Incomplete oracle token");
+        } else if (mapped_gate()) {
+            if (mode=="gpu_gate") load(cutoff,base+"gate"+suffix,40);
         } else if (mode=="router" || mode=="router_gate") {
             std::vector<uint16_t> gate;
             load(gate,option("BW15_ROUTER"),40*256*2048);
@@ -105,6 +109,8 @@ struct Forecast {
             affine(x,w,128,32,hidden);
             for (auto& f:hidden) f=(std::max)(0.f,f);
             affine(hidden,w+129*32,32,256,score.data());
+        } else if (mapped_gate()) {
+            std::copy_n(x,256,score.begin());
         } else if (mode=="transition") {
             for (int id:ids) {
                 const auto* w=weights.data()+(target*256+id)*256;

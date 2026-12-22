@@ -444,7 +444,19 @@ struct Step {
     void router(const float* x, Scratch tmp, int rows, cudaStream_t stream, ExclusiveExperts& experts) const {
         QSA_RANGE("QSA.router");
         Mlp m(tmp,rows);
-        if (rows==1 && graphs && graphs->fused(512)) experts.capture_features(x,stream);
+        if (rows==1 && graphs && graphs->fused(512)) {
+            // Capture immutable future weights once. The existing route
+            // visibility event publishes these 256 mapped scores as well.
+            const int h = experts.gate_horizon();
+            if (!h) experts.capture_features(x,stream);
+            else if (layer+h<40) {
+                const auto gate = lookup(std::string(root)+"layers."+std::to_string(layer+h)+".mlp.gate.weight");
+                if (!valid(gate,256*H)) throw std::invalid_argument("Invalid forecast gate");
+                auto* out = reinterpret_cast<float*>(experts.route_mirror()+16);
+                launch_bf16_gemv_batched(gate.data,x,out,256,H,1,stream,true);
+                check(cudaGetLastError());
+            }
+        }
         project({"mlp.","gate"},x,m.logits,256,H,rows,stream);
         if (graphs && graphs->mirror())
             check(moe::launch_mapped_top8(m.logits,m.ids,m.scores,graphs->mirror(),stream));
