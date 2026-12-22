@@ -98,3 +98,18 @@ Use the fixed replicated GPU configuration, 1,213 slots, fusion 7095, graphs 31,
 - `BW16_WORKERS` accepts 1–12. `BW16_AFFINITY=1` spreads over physical cores before SMT siblings. AVX-512 capability is required for CPU projection and experts.
 - `BW16_LOG` records per-layer masks and timings. `BW16_AUDIT` records ranked IDs and raw score bits and verifies CPU gate logits against the GPU. Neither option was used for plain timing. The 15 short audits have identical 5,120-packet digests. Both C and D checked every logit.
 - The paired Golden directory `evidence/wave16` contains all 120 ordinary turns as timings and hashes, the profile ledgers, interactive gold-template Gantt, validation, tables and reproduction commands. All 15,360 plain IDs matched the frozen control with the same positions and EOS. GPU, hybrid, adaptive and combined transcripts each covered continuation, cancellation at position 144, rollback, retry and reset. The 12,288-token wide gate returned 3793, 13 and EOS at physical width 1,024. Worker tests cover invalid scales, retries, bytewise down-row equality and ordered mixed scatter. These are internal equivalence checks.
+
+## Longer-context captures
+
+Separate 14-ID captures at each length used the same research executable. The table gives mean milliseconds for the 12 interior selection windows of each configuration. No KV spill DAG was fitted for longer contexts. The exported 480-step ledger includes H2D, D2H, D2D, expert counts, bytes and worker intersections across all ten configurations.
+
+| Context | A no kernels | A fully idle | A DMA overlap | Oracle no kernels | Adaptive no kernels |
+|---|---:|---:|---:|---:|---:|
+| 128 | 10.225 | 3.852 | 0.817 | 6.327 | 15.635 |
+| 4K | 12.848 | 5.276 | 0.530 | 8.514 | 17.348 |
+| 8K | 25.297 | 14.473 | 1.323 | 22.347 | 29.897 |
+| 16K | 29.851 | 17.555 | 1.151 | 26.895 | 34.684 |
+
+At 8K the adaptive capture even uploaded 4.13 MB more expert weights per token than the matched GPU control. At 16K it avoided 6.49 MB yet still lost throughput. A shorter queue of immediate demand misses cannot guarantee fewer future uploads.
+
+The initial validation suite passed 145 tests. The final run passed all 147 including two further GPU comparisons for native CPU projection, stable ties and rejection of nonfinite logits. The original operational and oracle code paths remain available with every new switch unset.
