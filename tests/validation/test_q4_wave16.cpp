@@ -3,6 +3,8 @@
 #include "core/q4_cpu.h"
 #include "core/q4_hybrid_cpu.h"
 #include "kernels/q4_gemm.cuh"
+#include "kernels/bf16_linear.cuh"
+#include "core/q4_wave16.h"
 
 #include <array>
 #include <cstring>
@@ -177,6 +179,50 @@ TEST_F(Q4Wave16Cuda, OneThroughFourRowsAndOrderedScatterMatchNativeGraphsBytewis
             routed.download(actual);
             ASSERT_EQ(0,std::memcmp(expected.data(),actual.data(),h*sizeof(float)));
         }
+    }
+}
+
+
+TEST_F(Q4Wave16Cuda, CpuRankingIsStableAtTheCutoffAndRejectsNonfiniteRows) {
+    std::vector<float> memory(5*h+512);
+    Wave16 wave(memory.data(),stream);
+    std::fill_n(wave.logits,256,-1000.f);
+    for (int id : {231,33,0,65,21,6,9,42,18}) wave.logits[id]=5.f;
+    wave.logits[191]=6.f;
+    wave.select(0);
+    const std::array<int,8> expected{191,0,6,9,18,21,33,42};
+    EXPECT_EQ(wave.ranked,expected);
+    wave.logits[201]=std::numeric_limits<float>::quiet_NaN();
+    EXPECT_THROW(wave.select(0),std::runtime_error);
+    wave.logits[201]=-std::numeric_limits<float>::infinity();
+    EXPECT_THROW(wave.select(0),std::runtime_error);
+}
+
+TEST_F(Q4Wave16Cuda, CpuWarpProjectionAndRankingMatchGpuOnIdenticalInputs) {
+    if (cpu::resolve(cpu::Isa::native)!=cpu::Isa::native) GTEST_SKIP();
+    std::vector<float> memory(5*h+512);
+    Wave16 wave(memory.data(),stream);
+    const auto weights=test_utils::random_normal(256*h,1604);
+    for (float f:weights) wave.gate.push_back(uint16_t(std::bit_cast<uint32_t>(f)>>16));
+    CudaVector<uint16_t> matrix(256*h);
+    CudaVector<float> x(h),logits(256),scores(8);
+    CudaVector<int> ids(8);
+    matrix.upload(wave.gate);
+    for (int seed=0;seed<8;++seed) {
+        auto input=test_utils::random_normal(h,seed+1605);
+        std::copy(input.begin(),input.end(),wave.input);
+        x.upload(input);
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+        launch_bf16_gemv_batched(matrix.d_ptr,x,logits,256,h,1,stream,true);
+        ASSERT_EQ(cudaSuccess,blackwell::moe::launch_router_topk(logits,ids,scores,1,256,8,stream));
+        wave.select(0);
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+        std::vector<int> selected;
+        std::vector<float> expected;
+        ids.download(selected);
+        logits.download(expected);
+        ASSERT_EQ(0,std::memcmp(expected.data(),wave.logits,256*sizeof(float)));
+        ASSERT_TRUE(std::equal(selected.begin(),selected.end(),wave.ranked.begin()));
     }
 }
 
