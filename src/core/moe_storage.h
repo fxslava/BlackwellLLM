@@ -40,6 +40,10 @@ struct CacheStats {
     // Transient slots are reserved separately from device_experts.
     // stream_bytes is part of upload_bytes. Wait is exposed owner time.
     size_t transient_slots = 0, stream_bytes = 0, stream_useful_bytes = 0;
+    // Early readiness is sampled at GPU projection, before the next router.
+    // Late reuses remain misses to the producer, but require no demand copy.
+    size_t prefetch_uploads = 0, prefetch_ready = 0, prefetch_late = 0;
+    uint64_t last_prefetch_mask = 0, last_late_mask = 0;
     uint64_t demand_wait_ns = 0;
     uint64_t stream_wait_ns = 0, stream_upload_ns = 0;
 };
@@ -180,6 +184,11 @@ public:
     const uint8_t* projected_base() const;
     void project_layer(int* dst, size_t layer, bool incremental) const;
     int projected_slot(size_t layer, int id) const;
+    uint64_t projected_hit_mask() const noexcept;
+    // Owner-only, between the deferred group and the next projection.
+    // Returns admitted IDs padded with -1. A dry run only ranks nonresidents.
+    std::array<int,kBatch> prefetch(size_t layer, size_t target, std::span<const int> candidates,
+                                    size_t budget, size_t dedicated = 0, bool dry = false);
     uint64_t begin_token(uint64_t sequence, size_t rows = 1);
     // Opt into layer streaming for this generation only. Called before
     // attention/recurrence, with no route information. No-op in demand mode.

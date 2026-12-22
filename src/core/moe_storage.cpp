@@ -305,15 +305,28 @@ struct Migration {
     }
 
     using Reserved = std::bitset<ExpertCache::kMaxMigrationSlots>;
-    size_t select_victim(const Reserved& reserved, bool bonus) const {
+    // Predicted keys are private leases through their target layer. The
+    // slot event covers first the upload and then, if consumed, the reader.
+    struct Forecast {
+        size_t count = 0;
+        std::array<size_t,ExpertCache::kBatch> slots{};
+        bool projected = false;
+    };
+    std::array<Forecast,40> forecasts{};
+    Reserved leased{}, invisible{};
+    size_t dedicated = 0;
+    size_t select_victim(const Reserved& reserved, bool bonus, size_t first = 0,
+                         size_t end = SIZE_MAX, size_t avoid_layer = empty_key) const {
         size_t best = keys.size();
-        for (size_t i = 0; i < keys.size(); ++i) {
+        end = (std::min)(end,keys.size());
+        for (size_t i = first; i < end; ++i) {
             if (reserved[i]) continue;
+            if (avoid_layer != empty_key && keys[i]!=empty_key && keys[i]/256==avoid_layer) continue;
             if (keys[i] == empty_key) return i;
             if (best == keys.size() || (bonus ? policy.prefer_decode_victim(keys[i],keys[best])
                                              : policy.prefer_victim(keys[i],keys[best]))) best = i;
         }
-        if (best == keys.size()) throw std::logic_error("MoE: no unleased demand slot");
+        if (best == keys.size() && avoid_layer == empty_key) throw std::logic_error("MoE: no unleased demand slot");
         return best;
     }
 
@@ -610,6 +623,11 @@ struct ExpertCache::Impl {
         }
         if (direct_bytes) {
             QSA_RANGE("QSA.direct");
+#ifdef BLACKWELL_QSA_RESEARCH
+            char label[80];
+            std::snprintf(label,sizeof(label),"wave15.demand.%zu.%zu",move.key/count,move.key%count);
+            QSA_RANGE(label);
+#endif
             CUDA_CHECK_THROW(cudaMemcpyAsync(dst,src,stride,cudaMemcpyHostToDevice,transfer));
             counters.direct_bytes += stride;
         } else if (host[move.key]) {
@@ -686,6 +704,10 @@ struct ExpertCache::Impl {
         auto& m = *migration;
         if (m.poisoned || m.active) throw std::logic_error("MoE: migration cannot be cleared");
         m.queue.clear();
+        m.leased.reset();
+        m.invisible.reset();
+        m.forecasts = {};
+        m.dedicated = 0;
         m.policy.reset();
         m.generation = 0;
         m.rows = 0;
@@ -903,6 +925,8 @@ uint64_t ExpertCache::begin_token(uint64_t sequence, size_t rows) {
     if (!c.migration || c.faulted || c.migration->active)
         throw std::logic_error("MoE: unavailable migration scheduler");
     auto& m = *c.migration;
+    if (m.leased.any()) throw std::logic_error("MoE: unfinished speculative generation");
+    if (rows>1) m.dedicated = 0;
     if (c.pipeline) c.reset_pipeline();
     m.generation = m.policy.begin_token(sequence, rows);
     m.rows = rows;
@@ -936,6 +960,91 @@ void ExpertCache::prepare_layer(size_t layer, std::stop_token stop) {
     if (c.migration->config.eager && layer+1 < c.host.size()/c.count)
         c.issue_layer(layer+1,stop);
     p.requested = layer;
+}
+
+uint64_t ExpertCache::projected_hit_mask() const noexcept {
+    return pending_group() ? impl_->migration->pending_hits : impl_->counters.last_hit_mask;
+}
+
+std::array<int,ExpertCache::kBatch> ExpertCache::prefetch(
+        size_t layer, size_t target, std::span<const int> candidates,
+        size_t budget, size_t dedicated, bool dry) {
+    auto& c = *impl_;
+    if (!pending_group() || !c.direct_bytes || c.count!=256 || c.host.size()!=40*256 ||
+        !c.migration->config.reclaim_banks || !c.migration->config.native_experts ||
+        (c.migration->config.routing & (512|1024|4096)) != (512|4096) ||
+        c.migration->keys.size()!=c.slots.size() || c.faulted ||
+        layer>=target || target>=40 || !budget || budget>kBatch ||
+        dedicated>c.slots.size()-kBatch || layer!=c.migration->moves[0].key/256)
+        throw std::logic_error("MoE: prefetch requires deferred pinned FIFO projection");
+    auto& m = *c.migration;
+    auto& forecast = m.forecasts[target];
+    std::array<int,kBatch> result;
+    result.fill(-1);
+    auto reserved = m.leased;
+    for (const auto& move : m.moves) reserved.set(move.slot);
+    if (!dry) {
+        if (m.dedicated && dedicated!=m.dedicated)
+            throw std::logic_error("MoE: inconsistent speculative partition");
+        m.dedicated = dedicated;
+    }
+    const auto boundary = m.keys.size()-dedicated;
+    size_t chosen = 0;
+    try {
+        for (int id : candidates) {
+            if (unsigned(id)>=256) throw std::invalid_argument("MoE: invalid predicted ID");
+            const auto key = c.index(target,id);
+            if (m.by_key[key]!=empty_key || std::find(result.begin(),result.end(),id)!=result.end()) continue;
+            if (!dry) {
+                if (forecast.count==kBatch) break;
+                // Protect the target layer's existing hits as well as all
+                // current readers and outstanding predictions. Speculation
+                // cannot monopolize the last eight demand destinations.
+                if (m.leased.count()+kBatch>=m.keys.size()) break;
+                const auto i = m.select_victim(reserved,(m.config.routing&2048)!=0,
+                                                dedicated ? boundary : 0,m.keys.size(),target);
+                if (i==m.keys.size()) break;
+                auto& slot = c.slots[i];
+                c.check_readers(key);
+                CUDA_CHECK_THROW(cudaStreamWaitEvent(c.transfer,slot.last_use.value,0));
+                {
+#ifdef BLACKWELL_QSA_RESEARCH
+                    char label[80];
+                    std::snprintf(label,sizeof(label),"wave15.prefetch.%zu.%d",target,id);
+                    QSA_RANGE(label);
+#endif
+                    CUDA_CHECK_THROW(cudaMemcpyAsync(c.address(slot),c.host[key]->data.get(),c.stride,
+                                                     cudaMemcpyHostToDevice,c.transfer));
+                }
+                CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,c.transfer));
+                c.counters.direct_bytes += c.stride;
+                c.counters.upload_bytes += c.stride;
+                ++c.counters.prefetch_uploads;
+                if (m.keys[i]!=empty_key) ++c.counters.evictions;
+                else {
+                    ++c.counters.device_experts;
+                    c.counters.peak_device_experts = (std::max)(c.counters.peak_device_experts,c.counters.device_experts);
+                }
+                slot.layer = target;
+                slot.expert = id;
+                m.assign_slot(i,key);
+                m.leased.set(i);
+                reserved.set(i);
+                forecast.slots[forecast.count++] = i;
+            }
+            result[chosen++] = id;
+            if (chosen==budget) break;
+        }
+        if (!dry && chosen && m.config.query_demand) {
+            const auto status = cudaStreamQuery(c.transfer);
+            if (status!=cudaErrorNotReady) CUDA_CHECK_THROW(status);
+        }
+    } catch (...) {
+        ++c.counters.cancellations;
+        clear();
+        throw;
+    }
+    return result;
 }
 
 void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
@@ -978,6 +1087,9 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     const bool bonus = projected && (m.config.routing & 2048);
     if (projected && (!(m.config.routing & 512) || !after_submit || !group || !early || !m.config.replicate || !m.config.native_experts))
         throw std::logic_error("Invalid projected CPU consumer");
+    if (m.leased.any() && (!fifo_join || layer>=40 || !m.forecasts[layer].projected))
+        throw std::logic_error("MoE: projected prefetch requires a FIFO consumer");
+    c.counters.last_prefetch_mask = c.counters.last_late_mask = 0;
     size_t saved = 0;
     std::array<MigrationQueue::Handle,kBatch> handles{};
     // Validate the entire route before scheduling anything. A duplicate
@@ -1035,8 +1147,40 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 move.slot = m.lookup(move.key);
                 if (move.slot == m.keys.size()) continue;
                 reserved.set(move.slot);
-                hit_mask |= uint64_t{1} << r;
                 move.victim = move.key;
+                if (m.leased[move.slot]) {
+                    if (m.invisible[move.slot]) {
+                        c.counters.last_late_mask |= uint64_t{1} << r;
+#ifdef BLACKWELL_QSA_RESEARCH
+                        char label[80];
+                        std::snprintf(label,sizeof(label),"wave15.late.%zu.%d",layer,ids[r]);
+                        QSA_RANGE(label);
+#endif
+                        records[r] = c.address(c.slots[move.slot]);
+                        continue;
+                    }
+                    c.counters.last_prefetch_mask |= uint64_t{1} << r;
+                }
+                hit_mask |= uint64_t{1} << r;
+            }
+            if (m.leased.any()) {
+                auto& forecast = m.forecasts[layer];
+                // Submission order, not route order. The last late reuse
+                // dominates all earlier ones until a true demand replaces
+                // this terminal event in the same transfer FIFO.
+                for (size_t j=0; j<forecast.count; ++j) {
+                    const auto i = forecast.slots[j];
+                    if (!reserved[i]) {
+                        m.assign_slot(i,empty_key);
+                        c.slots[i].expert = -1;
+                        --c.counters.device_experts;
+                        ++c.counters.evictions;
+                    } else if (m.invisible[i]) terminal = c.slots[i].last_use.value;
+                    m.leased.reset(i);
+                    m.invisible.reset(i);
+                }
+                forecast = {};
+                reserved |= m.leased;
             }
             // The producer has already compacted misses in ascending ID
             // order. Check the entire packet before the first overwrite.
@@ -1053,12 +1197,12 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             const auto count = projected_misses.data() ? projected_misses.size() : ids.size();
             for (size_t i = 0; i < count; ++i) {
                 const size_t r = projected_misses.data() ? projected_misses[i] : i;
-                if (hit_mask & (uint64_t{1} << r)) continue;
+                if ((hit_mask | c.counters.last_late_mask) & (uint64_t{1} << r)) continue;
                 check_cancel();
                 auto& move = m.moves[r];
                 {
                     QSA_RANGE("QSA.victim");
-                    move.slot = m.select_victim(reserved,bonus);
+                    move.slot = m.select_victim(reserved,bonus,0,m.keys.size()-m.dedicated);
                     reserved.set(move.slot);
                     move.victim = m.keys[move.slot];
                     if (move.victim != empty_key && m.policy.protected_now(move.victim)) ++soft;
@@ -1156,7 +1300,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 auto u = usage[r];
                 m.policy.touch(move.key, unsigned(m.rows-1-u.last), u.count);
                 saved += u.count-1;
-            } else if (bonus) m.policy.touch_decode(move.key,move.victim==move.key);
+            } else if (bonus) m.policy.touch_decode(move.key,
+                (hit_mask & ~c.counters.last_prefetch_mask & (uint64_t{1}<<r))!=0);
             else if (row_masks.empty()) m.policy.touch(move.key);
             else {
                 const unsigned mask = row_masks[r];
@@ -1224,10 +1369,13 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
         if (m.moves[r].victim != empty_key && m.moves[r].victim != m.moves[r].key)
             c.counters.last_victim_plus_one[r] = m.moves[r].victim + 1;
         if (hit_mask & (uint64_t{1} << r)) ++c.counters.hits;
+        else if (c.counters.last_late_mask & (uint64_t{1} << r)) ++c.counters.misses;
         else c.publish(r,m.moves[r]);
     }
     ++c.counters.batches;
     c.counters.grouped_savings += saved;
+    c.counters.prefetch_ready += std::popcount(c.counters.last_prefetch_mask);
+    c.counters.prefetch_late += std::popcount(c.counters.last_late_mask);
     c.counters.last_hit_mask = hit_mask;
     c.counters.soft_evictions += soft;
     m.active = false;
@@ -1279,7 +1427,7 @@ const uint8_t* ExpertCache::projected_base() const {
 void ExpertCache::project_layer(int* dst, size_t layer, bool incremental) const {
     if (!dst || !impl_->migration || impl_->migration->by_key.size()!=40*256 || impl_->count!=256)
         throw std::logic_error("Missing projection storage");
-    const auto& m = *impl_->migration;
+    auto& m = *impl_->migration;
     if (layer>=40 || m.poisoned || (m.active && !m.pending))
         throw std::logic_error("Stale projected route");
     if (incremental && layer) {
@@ -1297,6 +1445,28 @@ void ExpertCache::project_layer(int* dst, size_t layer, bool incremental) const 
             dst[i] = slot==empty_key ? -1 : int(slot);
         }
     }
+    if (m.leased.any()) {
+        if (incremental) throw std::logic_error("MoE: prefetch requires complete layer projection");
+        auto& forecast = m.forecasts[layer];
+        for (size_t j=0; j<forecast.count; ++j) {
+            const auto i = forecast.slots[j];
+            const auto& slot = impl_->slots[i];
+            const auto status = cudaEventQuery(slot.last_use.value);
+            if (status==cudaErrorNotReady) {
+                dst[slot.expert] = -1;
+                m.invisible.set(i);
+            } else {
+                CUDA_CHECK_THROW(status);
+                m.invisible.reset(i);
+#ifdef BLACKWELL_QSA_RESEARCH
+                char label[80];
+                std::snprintf(label,sizeof(label),"wave15.ready.%zu.%d",layer,slot.expert);
+                QSA_RANGE(label);
+#endif
+            }
+        }
+        forecast.projected = true;
+    }
 }
 
 int ExpertCache::projected_slot(size_t layer, int id) const {
@@ -1306,7 +1476,7 @@ int ExpertCache::projected_slot(size_t layer, int id) const {
     if (layer>=40 || unsigned(id)>=256 || m.active || m.poisoned)
         throw std::logic_error("Invalid projected lookup");
     const auto slot = m.by_key.at(layer*256+id);
-    return slot==empty_key ? -1 : int(slot);
+    return slot==empty_key || m.invisible[slot] ? -1 : int(slot);
 }
 
 bool ExpertCache::on_device(size_t layer, int expert) const {
@@ -1447,11 +1617,14 @@ void ExpertCache::finish_group(std::span<const int> status, std::stop_token stop
     for (size_t r=0;r<kBatch;++r) {
         const auto& move=m.moves[r];
         if (m.pending_hits & (uint64_t{1}<<r)) ++c.counters.hits;
+        else if (c.counters.last_late_mask & (uint64_t{1}<<r)) ++c.counters.misses;
         else {
             if (move.victim != empty_key) c.counters.last_victim_plus_one[r]=move.victim+1;
             c.publish(r,move);
         }
     }
+    c.counters.prefetch_ready += std::popcount(c.counters.last_prefetch_mask);
+    c.counters.prefetch_late += std::popcount(c.counters.last_late_mask);
     c.counters.last_hit_mask=m.pending_hits;
     c.counters.soft_evictions+=m.pending_soft;
     ++c.counters.batches;
