@@ -5,6 +5,7 @@
 #include "kernels/q4_gemm.cuh"
 #include "moe_storage.h"
 #include "q4_record.h"
+#include "q4_prefetch.h"
 #include "memory_pool.h"
 #include "q4_hybrid.h"
 #include <cstring>
@@ -73,7 +74,7 @@ private:
                 source.records > source.host_budget / Nvfp4Record::stride)
                 throw std::invalid_argument("Q4 async record geometry");
             factors.resize(source.records);
-            if (config.async_route) route.reserve(sizeof(Route));
+            if (config.async_route) route.reserve(sizeof(Route)+Forecast::hidden_bytes());
             if (config.mapped_status) {
                 if (!config.group_decode)
                     throw std::invalid_argument("Q4 mapped status needs grouped decode");
@@ -121,6 +122,12 @@ public:
             CUDA_CHECK_THROW(batch_->graph->initialize(batch_->compute));
         }
         if (config.routing & 512) {
+            if (Forecast::enabled()) {
+                if (config.routing!=6656 || !config.direct_budget || !config.async_route ||
+                    !config.native_experts || !config.defer_status || !config.split_decode || config.elastic)
+                    throw std::invalid_argument("Wave 15 requires the fixed max14 plan");
+                forecast_ = std::make_unique<Forecast>();
+            }
             auto& b = *batch_;
             b.projection.reserve(projection_bytes(config.routing));
             void* ptr = nullptr;
@@ -172,14 +179,24 @@ public:
         return cache_.pinned_bytes() + (hybrid_ ? hybrid_->pinned_bytes() : 0)
              + (batch_ ? batch_->flags.capacity() + batch_->route.capacity() + batch_->projection.capacity() : 0);
     }
-    static constexpr size_t auxiliary_pinned(bool hybrid, bool async_route = false) {
+    static size_t auxiliary_pinned(bool hybrid, bool async_route = false) {
         return batch_flags*sizeof(int) + (hybrid ? HybridTransport::staging_bytes : 0)
-             + (async_route ? sizeof(Route) : 0);
+             + (async_route ? sizeof(Route)+Forecast::hidden_bytes() : 0);
     }
 
     ResidencyView residency() const {
         if (!batch_ || !batch_->view.group) throw std::logic_error("Missing GPU residency binding");
         return batch_->view;
+    }
+    void capture_features(const float* x,cudaStream_t producer) {
+        if (forecast_ && forecast_->width)
+            CUDA_CHECK_THROW(cudaMemcpyAsync(features(),x,forecast_->width,cudaMemcpyDeviceToHost,producer));
+    }
+    float* features() const {
+        return reinterpret_cast<float*>(static_cast<Route*>(batch_->route.base())+1);
+    }
+    void forecast(size_t layer, const Route& route, const std::array<int,8>& sorted, unsigned hits) {
+        if (forecast_) forecast_->submit(cache_,layer,route.ids,sorted,hits,features(),reinterpret_cast<const int*>(static_cast<ResidencyPacket*>(batch_->projection.base())+1));
     }
     void project_layer(size_t layer) {
         auto* packet = static_cast<ResidencyPacket*>(batch_->projection.base());
@@ -318,6 +335,7 @@ public:
         if (batch_) CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
         if (hybrid_) hybrid_->drain();
         cache_.clear();
+        if (forecast_) forecast_->reset();
     }
 
     // One downloaded launch_router_topk row. Validate all ranks before handing
@@ -450,6 +468,7 @@ private:
     size_t experts_;
     std::unique_ptr<Batch> batch_;
     Cache cache_;
+    std::unique_ptr<Forecast> forecast_;
     std::unique_ptr<HybridRuntime> hybrid_;
 };
 

@@ -444,6 +444,7 @@ struct Step {
     void router(const float* x, Scratch tmp, int rows, cudaStream_t stream, ExclusiveExperts& experts) const {
         QSA_RANGE("QSA.router");
         Mlp m(tmp,rows);
+        if (rows==1 && graphs && graphs->fused(512)) experts.capture_features(x,stream);
         project({"mlp.","gate"},x,m.logits,256,H,rows,stream);
         if (graphs && graphs->mirror())
             check(moe::launch_mapped_top8(m.logits,m.ids,m.scores,graphs->mirror(),stream));
@@ -627,6 +628,7 @@ struct Step {
                     check(launch_decode_scatter(bank.down,ranks.data(),scores,routed,compute));
                 }
             },stop,packet);
+            if (packet) experts.forecast(layer,route,ordered,packet->hits);
         } else if (hybrid) {
             const auto offsets = experts.hybrid_dispatch(layer, ordered, weights, x, down, flags,
                 prepare, [&](int id, const uint8_t* record, float* row, int* status) {
