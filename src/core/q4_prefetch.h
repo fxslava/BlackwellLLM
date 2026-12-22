@@ -34,7 +34,10 @@ struct Forecast {
     std::vector<std::array<unsigned char,8>> oracle;
     std::vector<float> weights, freq, cutoff;
     std::array<float,40*256> history{};
-    size_t cursor = 0;
+    // A trace concatenates committed conversations. Only explicit reset
+    // advances the origin. Recovery replays from this origin, including
+    // when an exception interrupted a single layer of the last token.
+    size_t cursor = 0, origin = 0;
     static size_t knob(const char* key,size_t fallback,size_t low,size_t high) {
         const auto text = option(key);
         if (text.empty()) return fallback;
@@ -89,6 +92,8 @@ struct Forecast {
         if (mode=="frequency" || mode=="hybrid") load(freq,base+"freq.bin",40*256);
     }
     void reset() { history.fill(0); }
+    void new_conversation() noexcept { origin = cursor; }
+    void replay_prefix() noexcept { cursor = origin; }
     static void affine(const float* x, const float* w, int n, int m, float* out) {
         std::copy_n(w+n*m,m,out);
         for (int i=0;i<n;++i)

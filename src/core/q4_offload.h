@@ -336,6 +336,11 @@ public:
         return cache_.acquire_record(layer, expert);
     }
     void release() { cache_.release(); }
+    void reset_trace(bool replay) noexcept {
+        if (!forecast_) return;
+        if (replay) forecast_->replay_prefix();
+        else forecast_->new_conversation();
+    }
     void cancel() {
         if (batch_ && batch_->view.group) CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
         if (batch_) CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));

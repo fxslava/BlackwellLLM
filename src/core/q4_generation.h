@@ -56,6 +56,7 @@ public:
         healthy_ = false;
         experts_.cancel();
         session_.reset();
+        experts_.reset_trace(false);
         committed_ = 0;
         resumable_ = false;
         last_ = nullptr;
@@ -198,6 +199,7 @@ private:
         healthy_ = false;
         experts_.cancel();
         session_.reset();
+        experts_.reset_trace(true);
         last_ = nullptr;
         for (size_t i = 0; i < committed_;) {
             size_t end = i+1;
