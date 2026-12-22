@@ -358,6 +358,83 @@ TEST_F(Q4CudaPinned, SplitCancellationDrainsResidentReadersAndIncomingDma) {
     EXPECT_EQ(cache.stats().download_bytes,0u);
 }
 
+TEST_F(Q4CudaPinned, SpeculativeForecastDeduplicatesAndRecoversAfterDeferredFailure) {
+    constexpr size_t width = 16, bytes = 40*256*width, capacity = 544;
+    const ExpertCache::Preload source{40*256,256,width,bytes,[](size_t key,std::span<uint8_t> dst) {
+        std::fill(dst.begin(),dst.end(),uint8_t(key%256));
+        dst[0] = uint8_t(key/256);
+    }};
+    ExpertCache::MigrationConfig cfg{};
+    cfg.direct_budget = bytes;
+    cfg.stream_layers = cfg.replicate = cfg.reclaim_banks = cfg.early_demand = true;
+    cfg.group_decode = cfg.defer_status = cfg.split_decode = cfg.query_demand = true;
+    cfg.native_experts = cfg.mapped_status = true;
+    cfg.routing = 512|2048|4096;
+    constexpr std::array<int,8> ids{0,1,2,3,4,5,6,7};
+    constexpr std::array<int,6> predictions{6,6,17,1,5,42};
+    for (size_t dedicated : {0u,8u}) {
+        ExpertCache cache(source,capacity,cfg);
+        EXPECT_EQ(cache.device_bytes(),capacity*width);
+        EXPECT_EQ(cache.pinned_bytes(),bytes);
+        std::array<int,256> projected{};
+        std::array<int,56> status{};
+        CudaVector<uint8_t> data(ids.size()*width);
+        auto demand = [&](size_t layer) {
+            std::array<int,8> missing{};
+            size_t count = 0;
+            for (int id : ids) {
+                EXPECT_EQ(projected[id],cache.projected_slot(layer,id));
+                if (projected[id]<0) missing[count++] = id;
+            }
+            cache.migrate(layer,ids,stream,{}, {},{},{},[] {},
+                [&](std::span<const uint8_t* const> src) {
+                    for (int id : ids) {
+                        auto* ptr = projected[id]<0 ? src[id] :
+                            cache.projected_base()+size_t(projected[id])*width;
+                        EXPECT_EQ(cudaSuccess,cudaMemcpyAsync(data.d_ptr+id*width,ptr,width,
+                                                            cudaMemcpyDeviceToDevice,stream));
+                    }
+                },[](std::span<const uint8_t* const>,unsigned){},
+                std::span<const int>(missing).first(count));
+        };
+        auto issue = [&] {
+            cache.begin_token(1);
+            cache.project_layer(projected.data(),0,false);
+            demand(0);
+            const auto before = cache.stats().upload_bytes;
+            auto ranking = cache.prefetch(0,1,predictions,4,dedicated,true);
+            EXPECT_EQ(cache.stats().upload_bytes,before);
+            EXPECT_EQ(ranking,(std::array<int,8>{6,17,1,5,-1,-1,-1,-1}));
+            EXPECT_EQ(cache.prefetch(0,1,predictions,4,dedicated),ranking);
+            EXPECT_EQ(cache.prefetch(0,1,std::span(predictions).first(5),4,dedicated)[0],-1);
+            EXPECT_EQ(cache.stats().upload_bytes,before+4*width);
+            cache.project_layer(projected.data(),1,false);
+        };
+        issue();
+        status[0] = 1;
+        EXPECT_THROW(cache.finish_group(status),std::runtime_error);
+        EXPECT_EQ(cache.free_slots(),capacity-512);
+        status[0] = 0;
+        issue();
+        cache.finish_group(status);
+        const auto before = cache.stats().upload_bytes;
+        demand(1);
+        EXPECT_EQ(cache.stats().upload_bytes,before+5*width);
+        EXPECT_EQ(cache.projected_hit_mask(),cache.stats().last_prefetch_mask);
+        cache.finish_group(status);
+        EXPECT_EQ(cache.stats().prefetch_ready+cache.stats().prefetch_late,3u);
+        EXPECT_EQ(cache.stats().prefetch_uploads,8u);
+        EXPECT_FALSE(cache.on_device(1,17));
+        for (int id : ids) EXPECT_TRUE(cache.on_device(1,id));
+        std::vector<uint8_t> output;
+        data.download(output);
+        for (size_t i=0; i<output.size(); ++i)
+            EXPECT_EQ(output[i],i%width ? i/width : 1);
+        cache.clear();
+        EXPECT_EQ(cache.stats().device_experts,0u);
+    }
+}
+
 TEST_F(Q4CudaPinned, DirectLayerTailAndOutstandingUploadAtTeardown) {
     Bank bank;
     ExpertCache::MigrationConfig cfg{};
