@@ -1095,7 +1095,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     const bool projected = projected_misses.data()!=nullptr;
     const bool fifo_join = projected && (m.config.routing & 4096);
     if (cpu_mask && (!fifo_join || !c.direct_bytes || m.leased.any() || (m.config.routing & 1024) ||
-                     cpu_mask>255 || std::popcount(cpu_mask)>4))
+                     cpu_mask>255))
         throw std::logic_error("CPU ranks require fixed pinned FIFO decode");
     if ((!staged.empty() || mapped_mask) &&
         (!fifo_join || !c.direct_bytes || m.leased.any() || (m.config.routing & 1024) ||

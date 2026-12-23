@@ -17,7 +17,8 @@ public:
     HybridTeam(const HybridTeam&) = delete;
     HybridTeam& operator=(const HybridTeam&) = delete;
 
-    // Copies 1..4 pointers. Keep the pointed-to immutable Nvfp4Record
+    // Copies 1..4 pointers in exact mode or 1..8 in integer mode.
+    // Keep the pointed-to immutable Nvfp4Record
     // payloads, the ready 2048-float activation and the disjoint output
     // (2048 floats per record in dispatch order) alive until wait returns.
     void dispatch(std::span<const uint8_t* const> records, const float* input, float* output, int layer);

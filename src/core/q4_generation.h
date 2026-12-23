@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <numeric>
 #include <random>
 #include <span>
@@ -44,6 +46,13 @@ public:
           experts_(experts), weights_(std::move(weights)), logits_(vocab),
           ids_(session.capacity()), modes_(session.capacity()), phases_(session.capacity()) {
         if (session_.position() || !weights_) throw std::invalid_argument("Q4 generation initialization");
+        // Offline, one transcript per Generation. Do not retain logits during ordinary decode.
+        if (const auto* path = std::getenv("BW161_TEACHER")) {
+            teacher_.open(path, std::ios::binary);
+            if (!teacher_) throw std::runtime_error("Missing Q4 teacher sequence");
+            transcript_.open(std::string(path) + ".logits", std::ios::binary);
+            if (!transcript_) throw std::runtime_error("Cannot record Q4 logits");
+        }
         if (graph_mask || fusion) graphs_ = session_.prepare_graphs(graph_mask,experts_,weights_,scale_,fusion);
     }
     Generation(const Generation&) = delete;
@@ -223,7 +232,7 @@ private:
     // Use one checked readback for finite validation and both selections.
     uint32_t select(const float* device, float temperature, float top_p,
                     size_t top_k, std::mt19937& rng) {
-        if (!temperature && graphs_ && graphs_->fused(32)) {
+        if (!teacher_.is_open() && !temperature && graphs_ && graphs_->fused(32)) {
             static_assert(vocab == 248320);
             // forward_tile places x before the returned logits for every tile
             // size. x is dead after the transaction joins. Keep borrowed logits
@@ -238,6 +247,13 @@ private:
         CUDA_CHECK_THROW(cudaMemcpy(logits_.data(),device,vocab*sizeof(float),cudaMemcpyDeviceToHost));
         for (float value : logits_)
             if (!std::isfinite(value)) throw std::runtime_error("Nonfinite Q4 logits");
+        if (teacher_.is_open()) {
+            uint32_t id;
+            if (!teacher_.read(reinterpret_cast<char*>(&id),sizeof(id)) || id >= vocab ||
+                !transcript_.write(reinterpret_cast<const char*>(logits_.data()),vocab*sizeof(float)))
+                throw std::runtime_error("Invalid Q4 teacher transcript");
+            return id;
+        }
         if (!temperature)
             return uint32_t(std::max_element(logits_.begin(),logits_.end())-logits_.begin());
 
@@ -265,6 +281,8 @@ private:
     WeightLookup weights_;
     std::unique_ptr<decoder_detail::NativeGraphs> graphs_;
     std::vector<float> logits_;
+    std::ifstream teacher_;
+    std::ofstream transcript_;
     std::vector<uint32_t> ranks_;
     std::vector<uint32_t> ids_;
     std::vector<HybridMode> modes_;

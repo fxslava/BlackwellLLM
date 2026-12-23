@@ -14,11 +14,13 @@ struct Wave16 {
     static bool enabled() {
         return !Forecast::option("BW16_CPU").empty() || !Forecast::option("BW16_ROUTE").empty();
     }
-    static size_t bytes() { return enabled() ? 5*row+512*sizeof(float) : 0; }
+    static size_t output_rows() { return Forecast::option("BW161_INTEGER").empty() ? 4 : 8; }
+    static size_t bytes() { return enabled() ? (1+output_rows())*row+512*sizeof(float) : 0; }
     const std::string mode = Forecast::option("BW16_ROUTE");
     const bool routing = mode=="B" || mode=="C";
     const bool adaptive = Forecast::option("BW16_CPU")=="auto";
-    const size_t limit = adaptive ? 4 : Forecast::knob("BW16_CPU",0,0,4);
+    const size_t limit = adaptive ? 4 : Forecast::knob("BW16_CPU",0,0,output_rows());
+    const bool last_only = Forecast::knob("BW161_LAST_ONLY",0,0,1)!=0;
     std::vector<uint16_t> gate;
     std::unique_ptr<cpu::HybridTeam> team;
     float *input, *output, *logits;
@@ -29,8 +31,8 @@ struct Wave16 {
     int layer=0;
     unsigned mask=0;
     double service=0, exposed=0, predicted=0;
-    double cost[5]{0,180,340,490,630};
-    unsigned samples[5]{};
+    double cost[9]{0,180,340,490,630};
+    unsigned samples[9]{};
     using Clock=std::chrono::steady_clock;
 
     std::ofstream log,audit;
@@ -41,9 +43,10 @@ struct Wave16 {
     unsigned misses=0;
     bool launched=false;
     cudaStream_t compute;
+    cudaGraphExec_t host_join = nullptr;
 
     Wave16(float* pinned,cudaStream_t stream)
-        : input(pinned),output(pinned+H),logits(pinned+5*H),compute(stream) {
+        : input(pinned),output(pinned+H),logits(pinned+(1+output_rows())*H),compute(stream) {
         reference=logits+256;
         if (!Forecast::option("BW16_AUDIT").empty()) {
             audit.exceptions(std::ios::failbit|std::ios::badbit);
@@ -61,8 +64,31 @@ struct Wave16 {
             log.open(Forecast::option("BW16_LOG"));
             log<<"layer,misses,mask,service_us,wait_us,ready,estimate_us,route_us\n";
         }
+        const auto sync=Forecast::option("BW161_JOIN");
+        if (!sync.empty()) {
+#if CUDART_VERSION >= 13020
+            if (!team || (sync!="blocking" && sync!="spin"))
+                throw std::invalid_argument("BW161_JOIN requires CPU experts and blocking or spin");
+            cudaGraph_t graph=nullptr;
+            CUDA_CHECK_THROW(cudaGraphCreate(&graph,0));
+            cudaGraphNodeParams node{};
+            node.type=cudaGraphNodeTypeHost;
+            node.host=cudaHostNodeParamsV2{join,this,
+                unsigned(sync=="spin" ? cudaHostTaskSpinWait : cudaHostTaskBlocking)};
+            cudaGraphNode_t handle;
+            auto result=cudaGraphAddNode(&handle,graph,nullptr,nullptr,0,&node);
+            if (result==cudaSuccess) result=cudaGraphInstantiate(&host_join,graph,0);
+            cudaGraphDestroy(graph);
+            CUDA_CHECK_THROW(result);
+#else
+            throw std::invalid_argument("BW161_JOIN requires CUDA 13.2");
+#endif
+        }
     }
-    ~Wave16() { cudaStreamSynchronize(compute); }
+    ~Wave16() {
+        cudaStreamSynchronize(compute);
+        if (host_join) cudaGraphExecDestroy(host_join);
+    }
     // Same 32 independent FMA chains as half_gemv_warp_kernel, then
     // shuffle-down 16,8,4,2,1 and RN-even BF16. No horizontal reassociation.
     void project(int l) {
@@ -133,10 +159,10 @@ struct Wave16 {
         mask=0;
         service=exposed=predicted=0;
         early=false;
-        const unsigned n=choose(p.count);
+        const unsigned n=last_only && l!=39 ? 0 : choose(p.count);
         launched=true;
         if (!n) return;
-        std::array<const uint8_t*,4> records{};
+        std::array<const uint8_t*,8> records{};
         char label[96];
         int offset=std::snprintf(label,sizeof(label),"wave16.dispatch.%d",l);
         for(unsigned j=0;j<n;++j) {
@@ -167,6 +193,10 @@ struct Wave16 {
         // The callback touches only worker state. No CUDA call, cache
         // access or engine re-entry. Keep submission asynchronous.
         if (team->ready()) join(this);
+        else if (host_join) {
+            QSA_RANGE("wave161.graph_join");
+            CUDA_CHECK_THROW(cudaGraphLaunch(host_join,compute));
+        }
         else CUDA_CHECK_THROW(cudaLaunchHostFunc(compute,join,this));
         char label[48];
         std::snprintf(label,sizeof(label),"wave16.result.%d",layer);

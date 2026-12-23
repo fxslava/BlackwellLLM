@@ -39,8 +39,15 @@ double us(Time a, Time b) {
     return std::chrono::duration<double, std::micro>(b-a).count();
 }
 
-enum class Mode { avx2, avx512, vnni, packed };
+enum class Mode { avx2, avx512, vnni, packed
+#ifdef BLACKWELL_Q4_FP64_PROBE
+    , reference
+#endif
+};
 Mode choose(std::string_view mode) {
+#ifdef BLACKWELL_Q4_FP64_PROBE
+    if (mode == "reference") return Mode::reference;
+#endif
     int cpu[4];
     __cpuid(cpu, 0);
     if (cpu[0] < 7) throw std::runtime_error("Need AVX2");
@@ -303,6 +310,41 @@ struct IntegerTeam::Impl {
     }
     ~Impl() { stop(); }
 
+#ifdef BLACKWELL_Q4_FP64_PROBE
+    // Validation binary only. Replace just the chosen CPU ranks. All other
+    // ranks and the rest of the decoder retain the native arithmetic.
+    double input64[hidden], product64[8][features];
+    static double project64(const Row& row,size_t p,size_t j,const double* input,size_t width) noexcept {
+        const auto* w=row.raw+p*packed_bytes+j*width/2;
+        const auto* scales=row.raw+3*packed_bytes+p*scale_bytes+j*width/16;
+        double result=0;
+        for(size_t k=0;k<width;k+=16) {
+            double block=0;
+            for(size_t i=k;i<k+16;i+=2) {
+                unsigned x=w[i/2];
+                block+=(int(lut[x&15])-12)*input[i]+(int(lut[x>>4])-12)*input[i+1];
+            }
+            result+=block*e4m3(scales[k/16]);
+        }
+        return result*(.5*row.global[p]);
+    }
+    bool reference(size_t id) noexcept {
+        for(size_t j=n*features*id/count;j<n*features*(id+1)/count;++j) {
+            size_t r=j/features,k=j%features;
+            double g=project64(rows[r],1,k,input64,hidden);
+            product64[r][k]=g/(1+std::exp(-g))*project64(rows[r],2,k,input64,hidden);
+        }
+        if(count>1 && phase.fetch_sub(1,std::memory_order_acq_rel)!=1)
+            while(phase.load(std::memory_order_acquire)) _mm_pause();
+        bool valid=true;
+        for(size_t j=n*hidden*id/count;j<n*hidden*(id+1)/count;++j) {
+            const auto r=j/hidden;
+            output[j]=float(project64(rows[r],0,j%hidden,product64[r],features));
+            valid &= std::isfinite(output[j]);
+        }
+        return valid;
+    }
+#endif
     template<Mode M>
     __declspec(noinline) bool compute(size_t id) noexcept {
         constexpr size_t groups = features/32;
@@ -340,6 +382,9 @@ struct IntegerTeam::Impl {
             QSA_RANGE(label);
 #endif
             switch (mode) {
+#ifdef BLACKWELL_Q4_FP64_PROBE
+                case Mode::reference: lane.valid=reference(id); break;
+#endif
                 case Mode::avx2: lane.valid=compute<Mode::avx2>(id); break;
                 case Mode::avx512: lane.valid=compute<Mode::avx512>(id); break;
                 case Mode::vnni: lane.valid=compute<Mode::vnni>(id); break;
@@ -400,6 +445,10 @@ void IntegerTeam::dispatch(std::span<const uint8_t* const> records,const float* 
     std::snprintf(p.label,sizeof(p.label),"wave16.expert.%d",layer);
 #endif
     auto quant=Clock::now();
+#ifdef BLACKWELL_Q4_FP64_PROBE
+    if(p.mode==Mode::reference) std::copy_n(input,hidden,p.input64);
+    else
+#endif
     for (size_t k=0; k<hidden; k+=32) p.x.group(k,input+k);
     p.published=Clock::now();
     p.sample.quant_us=us(quant,p.published);

@@ -202,7 +202,6 @@ HybridTeam::~HybridTeam() = default;
 void HybridTeam::dispatch(std::span<const uint8_t* const> records,
                           const float* input, float* output, int layer) {
     if (integer_) {
-        if (records.size() > Impl::limit) throw std::invalid_argument("Too many hybrid records");
         return integer_->dispatch(records, input, output, layer);
     }
     auto& p = *impl_;
