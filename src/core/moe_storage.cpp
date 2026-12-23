@@ -969,7 +969,7 @@ uint64_t ExpertCache::projected_hit_mask() const noexcept {
 
 std::array<int,ExpertCache::kBatch> ExpertCache::prefetch(
         size_t layer, size_t target, std::span<const int> candidates,
-        size_t budget, size_t dedicated, bool dry) {
+        size_t budget, size_t dedicated, bool dry, PrefetchSink* sink) {
     auto& c = *impl_;
     if (!pending_group() || !c.direct_bytes || c.count!=256 || c.host.size()!=40*256 ||
         !c.migration->config.reclaim_banks || !c.migration->config.native_experts ||
@@ -990,6 +990,7 @@ std::array<int,ExpertCache::kBatch> ExpertCache::prefetch(
         m.dedicated = dedicated;
     }
     const auto boundary = m.keys.size()-dedicated;
+    std::array<PrefetchSink::Copy,kBatch> copies;
     size_t chosen = 0;
     try {
         for (int id : candidates) {
@@ -1008,7 +1009,8 @@ std::array<int,ExpertCache::kBatch> ExpertCache::prefetch(
                 auto& slot = c.slots[i];
                 c.check_readers(key);
                 CUDA_CHECK_THROW(cudaStreamWaitEvent(c.transfer,slot.last_use.value,0));
-                {
+                if (sink) copies[chosen] = {i,id};
+                else {
 #ifdef BLACKWELL_QSA_RESEARCH
                     char label[80];
                     std::snprintf(label,sizeof(label),"wave15.prefetch.%zu.%d",target,id);
@@ -1016,8 +1018,8 @@ std::array<int,ExpertCache::kBatch> ExpertCache::prefetch(
 #endif
                     CUDA_CHECK_THROW(cudaMemcpyAsync(c.address(slot),c.host[key]->data.get(),c.stride,
                                                      cudaMemcpyHostToDevice,c.transfer));
+                    CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,c.transfer));
                 }
-                CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,c.transfer));
                 c.counters.direct_bytes += c.stride;
                 c.counters.upload_bytes += c.stride;
                 ++c.counters.prefetch_uploads;
@@ -1035,6 +1037,11 @@ std::array<int,ExpertCache::kBatch> ExpertCache::prefetch(
             }
             result[chosen++] = id;
             if (chosen==budget) break;
+        }
+        if (sink && !dry && chosen) {
+            sink->submit(target,{copies.data(),chosen},c.transfer);
+            for (size_t j=0;j<chosen;++j)
+                CUDA_CHECK_THROW(cudaEventRecord(c.slots[copies[j].slot].last_use.value,c.transfer));
         }
         if (!dry && chosen && m.config.query_demand) {
             const auto status = cudaStreamQuery(c.transfer);

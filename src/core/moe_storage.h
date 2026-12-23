@@ -189,10 +189,20 @@ public:
     void project_layer(int* dst, size_t layer, bool incremental) const;
     int projected_slot(size_t layer, int id) const;
     uint64_t projected_hit_mask() const noexcept;
+    // A draft-only batch submission hook. Called once between the victim
+    // reader waits and the new ready records. All DMA must be ordered in
+    // transfer before returning, including any external graph branches.
+    struct PrefetchSink {
+        struct Copy { size_t slot; int id; };
+        virtual void submit(size_t target, std::span<const Copy> copies, cudaStream_t transfer) = 0;
+    protected:
+        ~PrefetchSink() = default;
+    };
     // Owner-only, between the deferred group and the next projection.
     // Returns admitted IDs padded with -1. A dry run only ranks nonresidents.
     std::array<int,kBatch> prefetch(size_t layer, size_t target, std::span<const int> candidates,
-                                    size_t budget, size_t dedicated = 0, bool dry = false);
+                                    size_t budget, size_t dedicated = 0, bool dry = false,
+                                    PrefetchSink* sink = nullptr);
     uint64_t begin_token(uint64_t sequence, size_t rows = 1);
     // Opt into layer streaming for this generation only. Called before
     // attention/recurrence, with no route information. No-op in demand mode.

@@ -265,6 +265,9 @@ public:
                 catch (...) { error = std::current_exception(); }
             }
             healthy_ = false;
+            // Cancellation can fall between a combined launch and the
+            // deferred shared-branch wait in the next layer.
+            if (graphs && graphs->dma()) graphs->dma()->drain();
             const auto drained = cudaStreamSynchronize(transfer_);
             experts.cancel();
             CUDA_CHECK_THROW(drained);

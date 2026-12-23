@@ -1,5 +1,6 @@
 #pragma once
 #include "common.h"
+#include "q4_dma.h"
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -19,6 +20,7 @@ class NativeGraphs {
     static constexpr int regions = static_cast<int>(Region::count);
     std::array<cudaGraphExec_t, 2*layers*regions> exec_{};
     unsigned mask_, fusion_;
+    std::unique_ptr<OracleDma> dma_;
     size_t before_ = 0;
     const int* position_;
     int* mirror_;
@@ -40,6 +42,11 @@ class NativeGraphs {
 public:
     NativeGraphs(unsigned mask, const int* position, const float* first, int* mirror = nullptr, unsigned fusion = 0)
         : mask_(mask), fusion_(fusion), position_(position), mirror_(mirror), first_(first) {
+        const auto mode = Forecast::option("BW17_DMA");
+        if (!mode.empty()) {
+            if (mask!=31 || fusion!=7095) throw std::invalid_argument("BW17_DMA needs max14");
+            dma_ = std::make_unique<OracleDma>(mode);
+        }
         size_t total;
         CUDA_CHECK_THROW(cudaMemGetInfo(&before_,&total));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&capture_,cudaStreamNonBlocking));
@@ -51,6 +58,8 @@ public:
         for (auto handle : exec_) if (handle) cudaGraphExecDestroy(handle);
         cudaStreamDestroy(capture_);
     }
+    OracleDma* dma() const { return dma_.get(); }
+    bool projected(int layer) const { return dma_ && dma_->ahead==layer; }
     int* mirror() const { return mirror_; }
     bool fused(unsigned bit) const { return (fusion_ & bit) != 0; }
     bool hc() const { return mask_ & 1; }
@@ -64,6 +73,10 @@ public:
         if (!pending || (pending != first_ && pending != second_))
             throw std::logic_error("Stale native graph state");
         plane_ = pending != first_;
+        if (dma_) {
+            dma_->plane = plane_;
+            dma_->ahead = -1;
+        }
     }
 
     template<class Emit>
@@ -74,6 +87,13 @@ public:
         if (building_ && plane_ && !rotates) return;
         auto& handle = exec_.at(((rotates ? plane_ : 0)*layers+layer)*regions+int(region));
         if (!building_) {
+            if (projected(layer)) {
+                if (region==Region::front) return;
+                if (region==Region::shared && dma_->shared(layer)) {
+                    dma_->join_shared(layer);
+                    return;
+                }
+            }
             if (!handle) throw std::logic_error("Missing native graph binding");
             CUDA_CHECK_THROW(cudaGraphLaunch(handle,nullptr));
             return;
@@ -96,6 +116,12 @@ public:
         start = Clock::now();
         CUDA_CHECK_THROW(cudaGraphInstantiate(&handle,def.graph,0));
         instantiate_ms_ += elapsed(start);
+        if (dma_ && dma_->unified()) {
+            if (region==Region::front)
+                dma_->front[layer+40*(rotates ? plane_ : 0)] = std::exchange(def.graph,nullptr);
+            else if (region==Region::shared)
+                dma_->resident[layer] = std::exchange(def.graph,nullptr);
+        }
         nodes_ += count;
         ++graphs_;
     }

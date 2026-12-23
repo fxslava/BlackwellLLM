@@ -144,7 +144,8 @@ struct Forecast {
         return count;
     }
     void submit(moe::ExpertCache& cache, size_t layer, const Route& ids,
-                const Route& sorted, unsigned hits, const float* x, const int* directory) {
+                const Route& sorted, unsigned hits, const float* x, const int* directory,
+                moe::ExpertCache::PrefetchSink* sink = nullptr) {
         if (dump.is_open()) {
             std::array<unsigned char,40> row{};
             for (int i=0;i<8;++i) row[i]=static_cast<unsigned char>(ids[i]);
@@ -168,7 +169,7 @@ struct Forecast {
             }
             {
                 QSA_RANGE("wave15.speculate");
-                chosen=cache.prefetch(layer,layer+h,{candidates.data(),n},budget,partition,dry);
+                chosen=cache.prefetch(layer,layer+h,{candidates.data(),n},budget,partition,dry,sink);
             }
         }
         if (log.is_open()) {

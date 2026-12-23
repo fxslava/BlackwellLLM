@@ -243,10 +243,19 @@ public:
     float* features() const {
         return reinterpret_cast<float*>(static_cast<Route*>(batch_->route.base())+1);
     }
-    void forecast(size_t layer, const Route& route, const std::array<int,8>& sorted, unsigned hits) {
+    template<class Dma>
+    void prepare_dma(Dma& dma,size_t count) {
+        if (!forecast_ || forecast_->mode!="oracle" || forecast_->h!=2 || forecast_->dry ||
+            forecast_->budget!=8 || forecast_->partition || !batch_ || !batch_->projection.base())
+            throw std::invalid_argument("BW17_DMA requires the fixed Oracle +2 path");
+        auto* packet = static_cast<ResidencyPacket*>(batch_->projection.base());
+        dma.prepare(cache_,*forecast_,reinterpret_cast<int*>(packet+1),count,batch_->view.capacity);
+    }
+    void forecast(size_t layer, const Route& route, const std::array<int,8>& sorted, unsigned hits,
+                  Cache::PrefetchSink* sink = nullptr) {
         if (forecast_) {
             auto* packet = static_cast<const ResidencyPacket*>(batch_->projection.base());
-            forecast_->submit(cache_,layer,route.ids,sorted,hits,features(),reinterpret_cast<const int*>(packet+1));
+            forecast_->submit(cache_,layer,route.ids,sorted,hits,features(),reinterpret_cast<const int*>(packet+1),sink);
         }
     }
     void project_layer(size_t layer) {

@@ -695,7 +695,7 @@ struct Step {
                     check(launch_decode_scatter(bank.down,ranks.data(),scores,routed,compute));
                 }
             },stop,packet);
-            if (packet) experts.forecast(layer,route,ordered,packet->hits);
+            if (packet) experts.forecast(layer,route,ordered,packet->hits,graphs->dma());
         } else if (hybrid) {
             const auto offsets = experts.hybrid_dispatch(layer, ordered, weights, x, down, flags,
                 prepare, [&](int id, const uint8_t* record, float* row, int* status) {
@@ -859,7 +859,8 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
                 after_attention(stream);
             }
         };
-        if (!building && graphs && graphs->fused(512) && !(experts.wave16() && experts.wave16()->routing))
+        if (!building && graphs && graphs->fused(512) && !graphs->projected(step.layer) &&
+            !(experts.wave16() && experts.wave16()->routing))
             experts.project_layer(step.layer);
         if (hc) graphs->run(Region::front,step.layer,front);
         else if (!building) front(nullptr);

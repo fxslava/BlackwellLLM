@@ -135,6 +135,7 @@ public:
             }
         };
         try {
+            if (graphs_ && graphs_->dma()) experts_.prepare_dma(*graphs_->dma(),max_new);
             const float* next = last_;
             if (!resume) {
                 QSA_RANGE("wave3.prefill");
