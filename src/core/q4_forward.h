@@ -446,7 +446,7 @@ struct Step {
         Mlp m(tmp,rows);
         if (rows==1 && graphs && graphs->fused(512)) {
             if (auto* wave=experts.wave16()) {
-                if (wave->team || !wave->gate.empty())
+                if ((wave->team && (!wave->last_only || layer==39)) || !wave->gate.empty())
                     check(cudaMemcpyAsync(wave->input,x,Wave16::row,cudaMemcpyDeviceToHost,stream));
                 if (wave->routing) {
                     if (wave->audit.is_open() && !wave->gate.empty()) {
