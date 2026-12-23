@@ -1621,6 +1621,80 @@ int ExpertCache::projected_slot(size_t layer, int id) const {
     return slot==empty_key || m.invisible[slot] ? -1 : int(slot);
 }
 
+void ExpertCache::issue_oracle(size_t layer, std::span<const unsigned char,8> ids, OracleRow& row,
+                               cudaEvent_t release, cudaEvent_t ready) {
+    auto& c=*impl_;
+    if (!c.migration || layer>=40 || !c.direct_bytes || c.count!=256 || c.host.size()!=40*256 ||
+        c.slots.size()<320 || c.faulted || !ready)
+        throw std::logic_error("Invalid continuous expert cache");
+    auto& m=*c.migration;
+    if (m.config.routing!=6656 || !m.config.replicate || !m.config.reclaim_banks || m.config.elastic ||
+        m.config.inject || m.active || m.rows!=1 || !m.generation || m.leased.count()!=layer*8)
+        throw std::logic_error("Invalid continuous token order");
+    if (!layer && m.keys.size()<c.slots.size()) c.reclaim_banks();
+    std::fill_n(row.table,256,-1);
+    row.copied=0;
+    for (unsigned r=0;r<8;++r) {
+        const int id=ids[r];
+        if (std::find(ids.begin(),ids.begin()+r,id)!=ids.begin()+r)
+            throw std::invalid_argument("Duplicate continuous expert");
+        const size_t key=c.index(layer,id);
+        c.check_readers(key);
+        const auto i=m.lookup(key);
+        if (i<m.keys.size()) {
+            if (m.leased[i] || c.slots[i].layer!=layer || c.slots[i].expert!=id)
+                throw std::logic_error("Stale continuous expert");
+            m.leased.set(i);
+            row.table[id]=int(i);
+            ++c.counters.hits;
+        }
+    }
+    for (unsigned r=0;r<8;++r) {
+        const int id=ids[r];
+        if (row.table[id]>=0) continue;
+        const size_t key=c.index(layer,id);
+        const auto i=m.select_victim(m.leased,true,0,m.keys.size(),layer);
+        if (i>=m.keys.size()) throw std::logic_error("Missing continuous expert slot");
+        // No in-token reuse. The prior token completed at its terminal
+        // fence. Existing last-use records also cover ordinary prefill.
+        if (!row.copied && release) CUDA_CHECK_THROW(cudaStreamWaitEvent(c.transfer,release,0));
+        auto& slot=c.slots[i];
+        CUDA_CHECK_THROW(cudaStreamWaitEvent(c.transfer,slot.last_use.value,0));
+        upload_record(layer,id,i,c.transfer);
+        if (m.keys[i]!=empty_key) ++c.counters.evictions;
+        else {
+            ++c.counters.device_experts;
+            c.counters.peak_device_experts=(std::max)(c.counters.peak_device_experts,c.counters.device_experts);
+        }
+        m.assign_slot(i,key);
+        slot.layer=layer;
+        slot.expert=id;
+        m.leased.set(i);
+        row.table[id]=int(i);
+        row.copied|=1u<<r;
+        ++c.counters.misses;
+        if (layer>=2) ++c.counters.prefetch_uploads;
+        c.counters.direct_bytes+=c.stride;
+        c.counters.upload_bytes+=c.stride;
+    }
+    std::array<int,8> order{0,1,2,3,4,5,6,7};
+    std::sort(order.begin(),order.end(),[&](int a,int b){return ids[a]<ids[b];});
+    for (int r:order) m.policy.touch_decode(c.index(layer,ids[r]),!(row.copied&(1u<<r)));
+#ifdef BLACKWELL_QSA_RESEARCH
+    char label[48];
+    std::snprintf(label,sizeof(label),"wave18.ready.%zu",layer);
+    QSA_RANGE(label);
+#endif
+    CUDA_CHECK_THROW(cudaEventRecord(ready,c.transfer));
+}
+
+void ExpertCache::finish_oracle() {
+    auto& m=*impl_->migration;
+    if (m.leased.count()!=320) throw std::logic_error("Incomplete continuous token");
+    impl_->counters.batches+=40;
+    m.leased.reset();
+}
+
 bool ExpertCache::on_device(size_t layer, int expert) const {
     const auto& c = *impl_;
     if (c.host.empty() || c.faulted || (c.migration && c.migration->active) ||

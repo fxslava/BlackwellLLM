@@ -268,6 +268,7 @@ public:
             // Cancellation can fall between a combined launch and the
             // deferred shared-branch wait in the next layer.
             if (graphs && graphs->dma()) graphs->dma()->drain();
+            if (graphs && graphs->continuous()) graphs->continuous()->drain();
             const auto drained = cudaStreamSynchronize(transfer_);
             experts.cancel();
             CUDA_CHECK_THROW(drained);

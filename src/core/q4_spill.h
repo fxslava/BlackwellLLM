@@ -88,6 +88,8 @@ class SpillStore {
     DeviceBuffer<float> scratch_{8720/sizeof(float)};
     PinnedHostPool dirty_, upload_, packed_, table_, ids_;
     const kv::PageView* mapped_descriptors_ = nullptr;
+    // Keep host descriptor rows separate while a graph spans KV layers.
+    size_t descriptor_offset(int layer) const { return table_.capacity()>l_.descriptor ? size_t(layer)*l_.pages : 0; }
     std::vector<Page> pages_;
     std::vector<Replica> owners_{size_t(max_slots)};
     std::vector<DeviceBuffer<unsigned char>> blocks_;
@@ -317,7 +319,7 @@ public:
     SpillStore(int capacity, size_t slots, bool async)
         : l_(plan(capacity,slots)),async_(async),
           ring_(l_.dirty),fallback_(support),dirty_(l_.dirty),upload_(l_.upload),
-          packed_(support),table_(l_.descriptor),ids_(size_t(slice)*ranks*sizeof(int)),
+          packed_(support),table_(l_.descriptor*(std::getenv("BW18_LAYERS") ? layers : 1)),ids_(size_t(slice)*ranks*sizeof(int)),
           pages_(layers*l_.pages),selected_(l_.pages) {
         if (const char* flag = std::getenv("BW161_DESCRIPTOR"); flag && std::strcmp(flag,"1")==0) {
             void* ptr = nullptr;
@@ -407,9 +409,30 @@ public:
     // this pinned table before attentionOut and joins its readers at the
     // same router/readback fences that allow the asynchronous copy source
     // to be reused. No wait changes and no graph updates on replay.
-    void capture_descriptors(kv::PageView* table, const int* position, cudaStream_t stream) {
+    bool continuous_prefix(int position, kv::PageView* table) {
+        if (!mapped_descriptors_ || !descriptor_offset(1) || position>=2048 ||
+            trace_.is_open() || groups_.is_open() || pending_>=0) return false;
+        // A missing page needs the original selection/readback and eviction
+        // protocol. Check every layer before making any reservation.
+        for (int l=0;l<layers;++l)
+            for (int p=0;p<position/page_rows;++p)
+                if (pages_[l*l_.pages+p].slot<0) return false;
+        for (int l=0;l<layers;++l) {
+            append(l,position);
+            PagedAttention op{};
+            op.start=position;
+            op.tokens=1;
+            op.capacity=l_.capacity;
+            op.page_rows=page_rows;
+            op.pages={table,size_t(1+position/page_rows)};
+            op.phase=kv::Phase::decode;
+            if (!resident_prefix(l,op,table,true)) throw std::logic_error("Lost continuous KV prefix");
+        }
+        return true;
+    }
+    void capture_descriptors(kv::PageView* table, const int* position, cudaStream_t stream, int layer=0) {
         if (mapped_descriptors_)
-            CUDA_CHECK_THROW(decode_descriptors(table,mapped_descriptors_,position,stream));
+            CUDA_CHECK_THROW(decode_descriptors(table,mapped_descriptors_+descriptor_offset(layer),position,stream));
     }
 
     // Mask-31 decode only. The previous layer's mapped router event has
@@ -432,7 +455,7 @@ public:
         // Through 512 complete groups all causal pages fit the selection.
         // The normal no-fault path touches them in ascending physical order.
         QSA_RANGE("QSA.kv_lookup");
-        auto* views = static_cast<kv::PageView*>(table_.base());
+        auto* views = static_cast<kv::PageView*>(table_.base())+descriptor_offset(layer);
         auto& last = last_[layer];
         last.clear();
         for (int p=0; p<cutoff; ++p) {
@@ -549,6 +572,8 @@ public:
         // Tiled overflow bypasses attentionOut and still needs its table.
         if (!attention_graph || !mapped_descriptors_ || tiled)
             CUDA_CHECK_THROW(cudaMemcpyAsync(table,views,size,cudaMemcpyHostToDevice,nullptr));
+        else if (const auto offset=descriptor_offset(layer))
+            std::memcpy(views+offset,views,size);
         t_.h2d += size;
         t_.peak_device = (std::max)(t_.peak_device,l_.dirty+size_t(used_)*bytes);
         op.sparse = true;

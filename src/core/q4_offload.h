@@ -234,6 +234,15 @@ public:
         view.mapped_layer=batch_->mapped_layers.at(layer);
         return view;
     }
+    Cache& oracle_cache() { return cache_; }
+    Forecast& oracle_plan() {
+        if (!forecast_ || forecast_->mode!="oracle" || forecast_->h!=2 || forecast_->dry ||
+            forecast_->budget!=8 || forecast_->partition || !batch_ ||
+            scatter()!=ScatterPlacement::early || wave_ || forecast_->cursor%40 ||
+            forecast_->cursor+40>forecast_->oracle.size())
+            throw std::logic_error("Continuous decode requires max14 Oracle +2 and early scatter");
+        return *forecast_;
+    }
     Wave16* wave16() const { return wave_.get(); }
     int gate_horizon() const {
         return forecast_ && forecast_->mapped_gate() ? static_cast<int>(forecast_->h) : 0;

@@ -10,6 +10,8 @@ namespace blackwell::qwen4::decoder_detail {
 enum class Region { front, after_attention, router, shared, residents, before_ple, head,
                     attention, attentionPool, attentionLong, attentionLongPool, attentionOut, count };
 
+#include "q4_continuous.h"
+
 // One immutable dispatch table per generation owner. Graphs bind that owner's
 // weights, decoder workspace, cache and shadow state. Only the engine thread
 // touches this table. Capture on a private stream, replay on the same legacy
@@ -22,6 +24,7 @@ class NativeGraphs {
     unsigned mask_, fusion_;
     std::unique_ptr<OracleDma> dma_;
     int posted_front_ = -1, posted_shared_ = -1;
+    std::unique_ptr<Continuous> continuous_;
     size_t before_ = 0;
     const int* position_;
     int* mirror_;
@@ -62,6 +65,12 @@ public:
             if (mask!=31 || fusion!=7095) throw std::invalid_argument("BW17_DMA needs max14");
             dma_ = std::make_unique<OracleDma>(mode);
         }
+        const auto width=Forecast::knob("BW18_LAYERS",0,1,39);
+        if (width) {
+            if (mask!=31 || fusion!=7095 || dma_)
+                throw std::invalid_argument("BW18_LAYERS requires max14 without DMA graphs");
+            continuous_=std::make_unique<Continuous>(int(width));
+        }
         size_t total;
         CUDA_CHECK_THROW(cudaMemGetInfo(&before_,&total));
         CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&capture_,cudaStreamNonBlocking));
@@ -73,6 +82,8 @@ public:
         for (auto handle : exec_) if (handle) cudaGraphExecDestroy(handle);
         cudaStreamDestroy(capture_);
     }
+    Continuous* continuous() const { return continuous_.get(); }
+    int plane() const { return plane_; }
     OracleDma* dma() const { return dma_.get(); }
     enum class Order { original, compute, dma, interleave, advance, flush };
     Order order=Order::original;
@@ -148,6 +159,8 @@ public:
             else if (region==Region::shared)
                 dma_->resident[layer] = std::exchange(def.graph,nullptr);
         }
+        if (continuous_)
+            continuous_->keep(((rotates ? plane_ : 0)*layers+layer)*regions+int(region),std::exchange(def.graph,nullptr));
         nodes_ += count;
         ++graphs_;
     }
@@ -158,6 +171,7 @@ public:
         for (auto handle : exec_) if (handle) CUDA_CHECK_THROW(cudaGraphUpload(handle,capture_));
         CUDA_CHECK_THROW(cudaStreamSynchronize(capture_));
         upload_ms_ = elapsed(start);
+        if (continuous_) continuous_->build(capture_);
         building_ = false;
         size_t after, total;
         CUDA_CHECK_THROW(cudaMemGetInfo(&after,&total));

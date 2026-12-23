@@ -480,7 +480,8 @@ struct Step {
     void score_route(const float* x,Scratch tmp,const Mlp& m,int rows,cudaStream_t stream,
                      ExclusiveExperts& experts) const {
         if (graphs && graphs->mirror())
-            check(moe::launch_mapped_top8(m.logits,m.ids,m.scores,graphs->mirror(),stream));
+            check(moe::launch_mapped_top8(m.logits,m.ids,m.scores,
+                graphs->continuous() ? graphs->continuous()->mirror(layer) : graphs->mirror(),stream));
         else check(moe::launch_router_topk(m.logits,m.ids,m.scores,rows,256,8,stream));
         if (graphs && graphs->fused(512)) {
             // Mirror the small-row arena layout in ffn. This status is
@@ -490,6 +491,7 @@ struct Step {
             tmp.take(H);
             auto* error = tmp.take<int>(ExclusiveExperts::batch_flags);
             auto view=experts.residency(layer);
+            if (graphs->continuous()) graphs->continuous()->bind(layer,view);
             if (residual_scatter(experts.scatter())) view.order=order;
             check(lookup_residency(view,decode_bank(x,tmp,error),m.ids,layer,stream));
         }
@@ -542,7 +544,7 @@ struct Step {
         const auto residents = [&](cudaStream_t stream) {
             auto view=experts.residency(layer);
             check(run_delivery(view,stream));
-            if (layer<39 && experts.scatter()==ScatterPlacement::early) {
+            if ((layer<39 || graphs->continuous()) && experts.scatter()==ScatterPlacement::early) {
                 // Top-8 and its permutation are available in device scratch.
                 // All-hit groups can provisionally finish in this graph.
                 // Mapped status still belongs to the previous group here.
@@ -551,8 +553,13 @@ struct Step {
                 scratch.take(H);
                 auto* error=scratch.take<int>(ExclusiveExperts::batch_flags);
                 const auto bank=decode_bank(x,scratch,error);
-                portable::decode_residual(bank.down,order,scores,routed,nullptr,nullptr,
-                                          shared,scalar,result,true,stream,&view.group->count,true);
+                if (auto* run=graphs->continuous()) {
+                    // Every rank is ready before the lookup in this mode.
+                    // Publish per-layer status with the fused BF16 result.
+                    portable::decode_residual(bank.down,order,scores,routed,error,run->status(layer),
+                                              shared,scalar,result,true,stream);
+                } else portable::decode_residual(bank.down,order,scores,routed,nullptr,nullptr,
+                                                shared,scalar,result,true,stream,&view.group->count,true);
                 check(cudaGetLastError());
             }
         };
@@ -787,6 +794,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     if (graphs && (t!=1 || !step.native || trace)) throw std::logic_error("Invalid graph tile");
     const bool hc = graphs && graphs->hc();
     const bool building = step.building();
+    auto* continuous=graphs ? graphs->continuous() : nullptr;
     step.prefix(Step::root);
     const int rows = static_cast<int>(t);
     auto* x = tmp.take(t*D);
@@ -797,6 +805,10 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     // The compute-to-producer wait already issued by the expert cache
     // dominates this residual, including when fused into the next layer.
     const auto residual = [&](cudaStream_t stream) {
+        if (continuous) {
+            step.join(y,block,injection,x,1,stream);
+            return;
+        }
         auto layout = tmp;
         Step::Mlp m(layout,1);
         // The lookup CTA published the permutation alongside the preceding
@@ -835,6 +847,8 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         check(cudaGetLastError());
     }
 
+    if (continuous && !building)
+        continuous->begin(state.cache()->continuous_prefix(p),p);
     for (; step.layer < 40; ++step.layer) {
         QSA_RANGE("QSA.layer");
         if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 layer");
@@ -857,6 +871,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
             }
             std::swap(x,y);
         }
+        if (continuous && !building && continuous->run(experts,step.layer,graphs->plane())) continue;
         const bool full = step.layer%4 == 3;
         const auto after_attention = [&](cudaStream_t stream) {
             step.emit("attn", block, t*H);
@@ -880,7 +895,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
                 after_attention(stream);
             }
         };
-        if (!building && graphs && graphs->fused(512) && !graphs->projected(step.layer) &&
+        if (!building && graphs && !continuous && graphs->fused(512) && !graphs->projected(step.layer) &&
             !(experts.wave16() && experts.wave16()->routing))
             experts.project_layer(step.layer);
         if (hc) graphs->run(Region::front,step.layer,front);
@@ -900,19 +915,26 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
         }
         {
             QSA_RANGE("QSA.moe");
-            step.ffn(mixed, block, experts, tmp,rows,group);
+            if (continuous && !building) {
+                // A cold or sparse KV layer retained the regular front,
+                // descriptor service and after_attention producer.
+                continuous->split_release(step.layer);
+                graphs->run(Region::shared,step.layer,[](cudaStream_t){});
+            } else step.ffn(mixed, block, experts, tmp,rows,group);
         }
         if (!hc && !building) step.join(y,block,injection,x,rows);
         step.emit("output", x, t*D);
     }
     step.prefix(Step::root);
     if (hc) {
+        if (continuous && !building) continuous->join();
         graphs->run(Region::head,39,[&](cudaStream_t stream) {
             residual(stream);
             step.read("hyper_connection_mixer.",x,mixed,nullptr,tmp,1,stream);
             step.prefix({});
             step.project({{},"lm_head"},mixed,tmp.free.data(),Step::V,H,1,stream);
         });
+        if (continuous && !building) continuous->validate(experts,stop);
         return tmp.free.data();
     }
     if (building) return nullptr;

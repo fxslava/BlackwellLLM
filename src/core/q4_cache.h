@@ -200,8 +200,11 @@ public:
         spill_->capture_append(layer,k,v,position,stream);
     }
 
-    void capture_descriptors(const int* position, cudaStream_t stream) {
-        spill_->capture_descriptors(table_.get(),position,stream);
+    bool continuous_prefix(int position) {
+        return spill_ && phase_==kv::Phase::decode && spill_->continuous_prefix(position,table_.get());
+    }
+    void capture_descriptors(const int* position, cudaStream_t stream, int layer=0) {
+        spill_->capture_descriptors(table_.get(),position,stream,layer);
     }
 
     // The second graph binds stable device and optional mapped tables.

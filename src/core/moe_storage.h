@@ -275,6 +275,15 @@ public:
     void clear();
     // A deferred replica group owns its slots until this call succeeds.
     // The pinned status buffer remains live and immutable through the join.
+    // Wave 18. Each row leases the chosen eight slots through the token
+    // fence. A failed submission or validation requires clear() after drain.
+    struct OracleRow {
+        int table[256];
+        unsigned copied;
+    };
+    void issue_oracle(size_t layer, std::span<const unsigned char,8> ids, OracleRow& row,
+                      cudaEvent_t release, cudaEvent_t ready);
+    void finish_oracle();
     bool pending_group() const noexcept;
     void finish_group(std::span<const int> status, std::stop_token stop = {});
     CacheStats stats() const noexcept;
