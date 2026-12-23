@@ -139,30 +139,36 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("--captures", nargs="*", default=[])
+    parser.add_argument("--reference", choices=("baseline", "repeat"), default="baseline")
     args = parser.parse_args()
     output = {"statistics": ["p50", "p95", "p99"], "isolated": micro(args.input / "delivery.csv")}
     if args.captures:
         folder = args.input / "captures"
         pairs = defaultdict(dict)
-        output["integrated"] = {
-            mode: capture(folder / ("ns-" + mode) / "turn.sqlite", folder / (mode + ".csv"), mode, pairs[mode])
-            for mode in args.captures}
-        if "baseline" in pairs:
-            output["paired"] = {}
-            for mode, observations in pairs.items():
-                if mode == "baseline":
-                    continue
-                groups = defaultdict(list)
-                for key, (n, row) in observations.items():
-                    # Same token and layer, same hit mask and ordered expert IDs.
-                    if key in pairs["baseline"]:
-                        delta = pairs["baseline"][key][1]["span_us"] - row["span_us"]
-                        groups[str(n)].append({"saved_us": delta})
-                        groups["all"].append({"saved_us": delta})
-                output["paired"][mode] = {
-                    k: dict(**summarize(v), wins=sum(x["saved_us"] > 0 for x in v),
-                            mean_saved_us=round(statistics.mean(x["saved_us"] for x in v), 3))
-                    for k, v in groups.items()}
+        output["integrated"] = {}
+        for mode in args.captures:
+            output["integrated"][mode] = capture(
+                folder / ("ns-" + mode) / "turn.sqlite", folder / (mode + ".csv"),
+                "baseline" if mode == "repeat" else mode, pairs[mode])
+        if args.reference not in pairs:
+            parser.error("include the reference arm in --captures")
+        output["reference"] = args.reference
+        output["paired"] = {}
+        reference = pairs[args.reference]
+        for mode, observations in pairs.items():
+            if mode == args.reference:
+                continue
+            groups = defaultdict(list)
+            for key, (n, row) in observations.items():
+                # Same token and layer, same hit mask and ordered expert IDs.
+                if key in reference:
+                    delta = reference[key][1]["span_us"] - row["span_us"]
+                    groups[str(n)].append({"saved_us": delta})
+                    groups["all"].append({"saved_us": delta})
+            output["paired"][mode] = {
+                k: dict(**summarize(v), wins=sum(x["saved_us"] > 0 for x in v),
+                        mean_saved_us=round(statistics.mean(x["saved_us"] for x in v), 3))
+                for k, v in groups.items()}
     print(json.dumps(output, indent=1, allow_nan=False))
 
 
