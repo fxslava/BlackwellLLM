@@ -113,7 +113,7 @@ public:
         if (!building_) {
             if (region==Region::front && posted_front_==layer) { posted_front_=-1; return; }
             if (region==Region::shared && posted_shared_==layer) { posted_shared_=-1; return; }
-            if (projected(layer)) {
+            if (dma_ && dma_->ahead==layer) {
                 if (region==Region::front) return;
                 if (region==Region::shared && dma_->shared(layer)) {
                     dma_->join_shared(layer);
