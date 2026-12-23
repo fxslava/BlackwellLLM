@@ -21,6 +21,7 @@ class NativeGraphs {
     std::array<cudaGraphExec_t, 2*layers*regions> exec_{};
     unsigned mask_, fusion_;
     std::unique_ptr<OracleDma> dma_;
+    int posted_front_ = -1, posted_shared_ = -1;
     size_t before_ = 0;
     const int* position_;
     int* mirror_;
@@ -43,6 +44,20 @@ public:
     NativeGraphs(unsigned mask, const int* position, const float* first, int* mirror = nullptr, unsigned fusion = 0)
         : mask_(mask), fusion_(fusion), position_(position), mirror_(mirror), first_(first) {
         const auto mode = Forecast::option("BW17_DMA");
+        const auto submission = Forecast::option("BW18_ORDER");
+        if (!submission.empty()) {
+            if (mask!=31 || fusion!=7095 || !mirror || !mode.empty() ||
+                !Forecast::option("BW18_LAYERS").empty() ||
+                Forecast::option("BW15_MODE")!="oracle" || Forecast::knob("BW15_H",2,1,39)!=2)
+                throw std::invalid_argument("BW18_ORDER requires independent Oracle +2 max14");
+            if (submission=="compute") order=Order::compute;
+            else if (submission=="dma") order=Order::dma;
+            else if (submission=="interleave") order=Order::interleave;
+            else if (submission=="advance") order=Order::advance;
+            else if (submission=="flush") order=Order::flush;
+            else throw std::invalid_argument("Invalid BW18_ORDER");
+            std::fprintf(stderr,"[wave18-order] mode=%s\n",submission.c_str());
+        }
         if (!mode.empty()) {
             if (mask!=31 || fusion!=7095) throw std::invalid_argument("BW17_DMA needs max14");
             dma_ = std::make_unique<OracleDma>(mode);
@@ -59,7 +74,15 @@ public:
         cudaStreamDestroy(capture_);
     }
     OracleDma* dma() const { return dma_.get(); }
-    bool projected(int layer) const { return dma_ && dma_->ahead==layer; }
+    enum class Order { original, compute, dma, interleave, advance, flush };
+    Order order=Order::original;
+    bool projected(int layer) const { return posted_front_==layer || (dma_ && dma_->ahead==layer); }
+    void post(Region region,int layer) {
+        if (building_ || layer<2 || layer>=40 || (region!=Region::front && region!=Region::shared))
+            throw std::logic_error("Invalid early launch");
+        run(region,layer,[](cudaStream_t){});
+        (region==Region::front ? posted_front_ : posted_shared_)=layer;
+    }
     int* mirror() const { return mirror_; }
     bool fused(unsigned bit) const { return (fusion_ & bit) != 0; }
     bool hc() const { return mask_ & 1; }
@@ -73,6 +96,7 @@ public:
         if (!pending || (pending != first_ && pending != second_))
             throw std::logic_error("Stale native graph state");
         plane_ = pending != first_;
+        posted_front_ = posted_shared_ = -1;
         if (dma_) {
             dma_->plane = plane_;
             dma_->ahead = -1;
@@ -87,6 +111,8 @@ public:
         if (building_ && plane_ && !rotates) return;
         auto& handle = exec_.at(((rotates ? plane_ : 0)*layers+layer)*regions+int(region));
         if (!building_) {
+            if (region==Region::front && posted_front_==layer) { posted_front_=-1; return; }
+            if (region==Region::shared && posted_shared_==layer) { posted_shared_=-1; return; }
             if (projected(layer)) {
                 if (region==Region::front) return;
                 if (region==Region::shared && dma_->shared(layer)) {

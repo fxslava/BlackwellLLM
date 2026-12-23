@@ -3,6 +3,7 @@
 
 #include "q4_offload.h"
 #include "q4_graphs.h"
+#include "q4_order.h"
 #include "q4_record.h"
 #include "q4_state.h"
 #include "kernels/q4_portable.cuh"
@@ -709,7 +710,10 @@ struct Step {
                     check(launch_decode_scatter(bank.down,ranks.data(),scores,routed,compute));
                 }
             },stop,packet);
-            if (packet) experts.forecast(layer,route,ordered,packet->hits,graphs->dma());
+            if (packet && graphs->order!=NativeGraphs::Order::original) {
+                OrderedCopies sink(experts,*graphs);
+                experts.forecast(layer,route,ordered,packet->hits,&sink);
+            } else if (packet) experts.forecast(layer,route,ordered,packet->hits,graphs->dma());
         } else if (hybrid) {
             const auto offsets = experts.hybrid_dispatch(layer, ordered, weights, x, down, flags,
                 prepare, [&](int id, const uint8_t* record, float* row, int* status) {

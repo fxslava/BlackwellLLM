@@ -64,6 +64,7 @@ private:
         std::array<const uint8_t*,40> mapped_layers{};
         std::array<std::bitset<256>,40> recent{};
         cudaEvent_t visible = nullptr;
+        bool posted_route = false;
         std::unique_ptr<DecodeGraph> graph;
         std::unique_ptr<NativeExpertGraphs> native;
         bool early_shared = false;
@@ -310,6 +311,15 @@ public:
         if (!mirror) throw std::runtime_error("Missing mapped route address");
         return static_cast<int*>(mirror);
     }
+    void post_route() {
+        if (!batch_ || !batch_->visible || batch_->posted_route)
+            throw std::logic_error("Invalid advance route");
+        CUDA_CHECK_THROW(cudaEventRecord(batch_->visible,nullptr));
+        batch_->posted_route=true;
+    }
+    void upload_prediction(size_t target,int id,size_t slot,cudaStream_t transfer) {
+        cache_.upload_record(target,id,slot,transfer);
+    }
     void read_route(Route& out, const int* ids) { read_route(out,ids,[] {}); }
     template<class Prepare>
     void read_route(Route& out, const int* ids, Prepare&& prepare, bool mirrored = false, bool ahead = false) {
@@ -323,7 +333,8 @@ public:
             if (!mirrored)
                 CUDA_CHECK_THROW(cudaMemcpyAsync(batch_->route.base(),ids,sizeof(out),
                                                 cudaMemcpyDeviceToHost,nullptr));
-            CUDA_CHECK_THROW(cudaEventRecord(batch_->visible,nullptr));
+            if (batch_->posted_route) batch_->posted_route=false;
+            else CUDA_CHECK_THROW(cudaEventRecord(batch_->visible,nullptr));
             // The route row is immutable in pinned memory after the event.
             // Independent kernels on the producer stream can follow the copy
             // while the CPU waits. No lease or status is published here.
@@ -469,6 +480,7 @@ public:
         else forecast_->new_conversation();
     }
     void cancel() {
+        if (batch_) batch_->posted_route=false;
         if (batch_ && batch_->view.group) CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
         if (batch_) CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
         if (wave_) wave_->cancel();
