@@ -135,6 +135,7 @@ struct ResidencyView {
     Delivery delivery = Delivery::dma;
     const uint8_t* mapped_layer = nullptr;
     DeliveryStage* stage = nullptr;
+    int* order = nullptr; // optional device permutation, ascending expert ID
 };
 cudaError_t lookup_residency(ResidencyView view, BankGroup group, const int* ids,
                              int layer, cudaStream_t stream) noexcept;
@@ -145,6 +146,10 @@ cudaError_t run_residents(const BankGroup* group, cudaStream_t stream) noexcept;
 // be followed by its complementary terminal launch, or drained and discarded
 // on cancellation. A full terminal launch needs no resident phase. The caller
 // retains the stream and all records and scratch until the stream drains.
+enum class ScatterPlacement { expert, s7, trim, graph, fused };
+inline bool residual_scatter(ScatterPlacement mode) {
+    return mode==ScatterPlacement::graph || mode==ScatterPlacement::fused;
+}
 class NativeExpertGraphs {
     static constexpr int n = BankGroup::capacity;
     cudaGraphExec_t resident_[n-1]{}, terminal_[n]{};
@@ -152,20 +157,23 @@ class NativeExpertGraphs {
     void* device_ = nullptr;
     bool ready_ = false;
     bool inline_scales_ = false;
+    bool residual_ = false;
 public:
     static constexpr size_t device_bytes = 448;
     NativeExpertGraphs() = default;
     NativeExpertGraphs(const NativeExpertGraphs&) = delete;
     NativeExpertGraphs& operator=(const NativeExpertGraphs&) = delete;
     ~NativeExpertGraphs();
-    [[nodiscard]] cudaError_t initialize(cudaStream_t stream, bool inline_scales = false) noexcept;
+    [[nodiscard]] cudaError_t initialize(cudaStream_t stream, bool inline_scales = false,
+                                         ScatterPlacement mode = ScatterPlacement::expert) noexcept;
     // With early_error the producer must already have written every
     // unmasked row before the stream input fence. Zero mask then means
-    // terminal scatter alone. Both paths propagate the provisional error.
+    // terminal scatter alone. Residual modes defer scatter and the all-hit
+    // provisional error to the next graph, except on the final layer.
     [[nodiscard]] cudaError_t replay(BankGroup group, unsigned mask, bool terminal,
                                      const int* host_ranks, const float* device_scores,
                                      float* routed, cudaStream_t stream,
-                                     const int* early_error = nullptr) noexcept;
+                                     const int* early_error = nullptr, bool final_layer = false) noexcept;
 };
 
 // Single-token mixed-residency decode. Enqueue two complementary nonempty

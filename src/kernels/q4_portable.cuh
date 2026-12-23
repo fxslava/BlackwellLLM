@@ -26,5 +26,10 @@ void gather_rows(const float* x, float* packed, const int* ranks, int rows, cuda
 void scatter_rows(const float* down, float* routed, const float* scores, const int* ranks, int rows, cudaStream_t stream);
 void scatter_bf16(const float* row, const int* rank, const float* scores, float* routed, cudaStream_t stream);
 void scores(const float* logits, const int* ids, float* weights);
+// Single GPU row. On the producer FIFO after every projection. In fused
+// mode the routed sum stays in registers and result receives the merge.
+void decode_residual(const float* down, const int* order, const float* scores, float* routed,
+                     const int* early_error, int* invalid, float* shared, const float* scalar,
+                     float* result, bool fused, cudaStream_t stream);
 void finish(const float* routed, float* shared, const float* scalar, float* result, bool native = false, int rows = 1, cudaStream_t stream = nullptr);
 } // namespace blackwell::qwen4::portable

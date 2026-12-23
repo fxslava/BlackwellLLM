@@ -215,6 +215,7 @@ __global__ void residency_lookup(ResidencyView v, const __grid_constant__ BankGr
             }
         }
     }
+    if (v.order) v.order[row] = lane;
     v.packet->slots[row] = hit ? slot : -1;
     if (!hit) v.packet->missing[row-prior] = row;
     if (!lane) {
@@ -462,10 +463,12 @@ NativeExpertGraphs::~NativeExpertGraphs() {
     if (device_) cudaFree(device_);
 }
 
-cudaError_t NativeExpertGraphs::initialize(cudaStream_t stream, bool inline_scales) noexcept {
+cudaError_t NativeExpertGraphs::initialize(cudaStream_t stream, bool inline_scales,
+                                            ScatterPlacement mode) noexcept {
     if (stream_ || !stream) return cudaErrorInvalidValue;
     stream_ = stream;
     inline_scales_ = inline_scales;
+    residual_ = residual_scatter(mode);
     if (auto err=cudaMalloc(&device_,device_bytes)) return err;
     auto* binding = static_cast<bound::Binding*>(device_);
     using Clock = std::chrono::steady_clock;
@@ -483,7 +486,7 @@ cudaError_t NativeExpertGraphs::initialize(cudaStream_t stream, bool inline_scal
             bound::bank_quantize<true><<<dim3(I/512,rows),256,0,stream>>>(binding,rows);
             if (inline_scales_) bound::bank_project<true,true><<<dim3(H/8,rows),128,0,stream>>>(binding,rows);
             else bound::bank_project<true,false><<<dim3(H/8,rows),128,0,stream>>>(binding,rows);
-            if (terminal) bound::decode_scatter<<<H/256,256,0,stream>>>(binding);
+            if (terminal && !residual_) bound::decode_scatter<<<H/256,256,0,stream>>>(binding);
             cudaGraph_t graph = nullptr;
             auto err = cudaGetLastError();
             const auto end = cudaStreamEndCapture(stream,&graph);
@@ -492,7 +495,7 @@ cudaError_t NativeExpertGraphs::initialize(cudaStream_t stream, bool inline_scal
             if (!err) err = end;
             size_t nodes = 0;
             if (!err) err = cudaGraphGetNodes(graph,nullptr,&nodes);
-            if (!err && nodes!=size_t(4+terminal)) err = cudaErrorInvalidValue;
+            if (!err && nodes!=size_t(4+(terminal && !residual_))) err = cudaErrorInvalidValue;
             if (!err) err = cudaGraphInstantiate(&exec,graph,0);
             if (graph) {
                 const auto cleanup = cudaGraphDestroy(graph);
@@ -507,16 +510,20 @@ cudaError_t NativeExpertGraphs::initialize(cudaStream_t stream, bool inline_scal
     for (auto exec : terminal_) if (auto err=cudaGraphUpload(exec,stream)) return err;
     if (auto err=cudaStreamSynchronize(stream)) return err;
     ready_ = true;
+    // Capture must use a private stream. Bind all subsequent launches and
+    // descriptor reuse to exactly one FIFO, including destructor drain.
+    if (mode!=ScatterPlacement::expert) stream_=cudaStreamLegacy;
     std::fprintf(stderr,"[expert-graphs] graphs=%d nodes=%d descriptor_bytes=%zu "
                  "capture_ms=%.3f instantiate_ms=%.3f upload_ms=%.3f updates=0\n",
-                 2*n-1,4*(n-1)+5*n,device_bytes,capture.count(),instantiate.count(),
+                 2*n-1,4*(2*n-1)+(residual_ ? 0 : n),device_bytes,capture.count(),instantiate.count(),
                  Ms(Clock::now()-upload).count());
     return cudaSuccess;
 }
 
 cudaError_t NativeExpertGraphs::replay(BankGroup group, unsigned mask, bool terminal,
                                        const int* host_ranks, const float* scores, float* routed,
-                                       cudaStream_t stream, const int* early_error) noexcept {
+                                       cudaStream_t stream, const int* early_error, bool final_layer) noexcept {
+    if (residual_ && (!terminal || !early_error)) return cudaErrorInvalidValue;
     constexpr unsigned full = (1u<<n)-1;
     if (!ready_ || stream!=stream_ || (!mask && (!terminal || !early_error)) || mask>full || (!terminal && mask==full) ||
         group.count!=n || !group.input || !group.restored || uintptr_t(group.restored)%alignof(float2) ||
@@ -538,6 +545,7 @@ cudaError_t NativeExpertGraphs::replay(BankGroup group, unsigned mask, bool term
         binding.group.experts[rows++] = entry;
     }
     if (!rows) {
+        if (residual_ && !final_layer) return cudaSuccess;
         bound::decode_scatter<<<H/256,256,0,stream>>>(group.down,binding.order,scores,routed,
                                                      early_error,group.invalid);
         return cudaGetLastError();
@@ -548,7 +556,15 @@ cudaError_t NativeExpertGraphs::replay(BankGroup group, unsigned mask, bool term
     if (inline_scales_) bound::bank_scales<true><<<dim3(1,rows),256,0,stream>>>(binding,dst,early_error);
     else bound::bank_scales<false><<<dim3(scales_per/256,rows),256,0,stream>>>(binding,dst,early_error);
     if (auto err=cudaGetLastError()) return err;
-    return cudaGraphLaunch(exec,stream);
+    if (auto err=cudaGraphLaunch(exec,stream)) return err;
+    // Layer 39 validates synchronously before the head. Finish here so
+    // slot publication never relies on an unlaunched graph.
+    if (residual_ && final_layer) {
+        bound::decode_scatter<<<H/256,256,0,stream>>>(group.down,binding.order,scores,routed,
+                                                     early_error,group.invalid);
+        return cudaGetLastError();
+    }
+    return cudaSuccess;
 }
 
 cudaError_t launch_decode_group(BankGroup g, const int* host_ranks, const float* device_scores,

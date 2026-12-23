@@ -1062,7 +1062,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                           std::span<const RowUse> usage,
                           const std::function<void()>& after_submit, const GroupConsumer& group,
                           const ResidentConsumer& residents, std::span<const int> projected_misses, unsigned cpu_mask,
-                          std::span<const int> staged, unsigned mapped_mask) {
+                          std::span<const int> staged, unsigned mapped_mask, GroupStream schedule) {
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active || !c.migration->generation)
         throw std::logic_error("MoE: begin a token before migration");
@@ -1106,6 +1106,15 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     const bool bonus = projected && (m.config.routing & 2048);
     if (projected && (!(m.config.routing & 512) || !after_submit || !group || !early || !m.config.replicate || !m.config.native_experts))
         throw std::logic_error("Invalid projected CPU consumer");
+    if (schedule!=GroupStream::expert) {
+        if (!fifo_join || !c.direct_bytes || !m.config.mapped_status || !m.config.defer_status ||
+            !m.config.split_decode || bypass || !staged.empty() || !projected)
+            throw std::logic_error("Invalid producer-stream expert group");
+        // All resident and missing projections, slot retirements, rollback
+        // and the final synchronous status check now share the producer FIFO.
+        // Transfer-ready waits still bridge from the independent copy FIFO.
+        compute=cudaStreamLegacy;
+    }
     if (m.leased.any() && (!fifo_join || layer>=40 || !m.forecasts[layer].projected))
         throw std::logic_error("MoE: projected prefetch requires a FIFO consumer");
     c.counters.last_prefetch_mask = c.counters.last_late_mask = 0;
@@ -1369,9 +1378,10 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
             }
             if (m.config.defer_status && layer+1 < c.host.size()/c.count) {
-                // All reads, scatters and the pinned status copy precede this
-                // record. The legacy continuation may only consume provisional
-                // output after it. Keep the queue and cache projection private.
+                // All record reads precede done. A producer-side residual may
+                // still consume scratch and propagate provisional error on the
+                // same FIFO before the next route visibility fence. Keep the
+                // queue and cache projection private until host validation.
                 // All eight ranks can read immutable host memory. Borrow
                 // the unused first upload event as the common join in that case.
                 if (!done) {
@@ -1379,7 +1389,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                     CUDA_CHECK_THROW(cudaEventRecord(done,compute));
                 }
                 m.pending_cpu = bypass;
-                CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr,done,0));
+                if (schedule!=GroupStream::producer)
+                    CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr,done,0));
                 m.pending_handles = handles;
                 m.pending_hits = hit_mask;
                 m.pending_soft = soft;

@@ -67,6 +67,7 @@ private:
         std::unique_ptr<DecodeGraph> graph;
         std::unique_ptr<NativeExpertGraphs> native;
         bool early_shared = false;
+        ScatterPlacement scatter = ScatterPlacement::expert;
 
         Batch(const Cache::Preload& source, const Cache::MigrationConfig& config) {
             if (config.early_shared && !config.async_route)
@@ -166,11 +167,24 @@ public:
                              delivery.c_str(),b.stage.size_bytes());
             }
         }
+        const auto placement=Forecast::option("BW17_SCATTER");
+        if (!placement.empty()) {
+            if (config.routing!=6656 || !config.direct_budget || !config.async_route ||
+                !config.native_experts || !config.defer_status || !config.split_decode || config.elastic ||
+                !config.mapped_status || wave_ || batch_->view.delivery!=Delivery::dma)
+                throw std::invalid_argument("Wave 17 scatter requires pinned max14 GPU decode");
+            if (placement=="s7") batch_->scatter=ScatterPlacement::s7;
+            else if (placement=="trim") batch_->scatter=ScatterPlacement::trim;
+            else if (placement=="graph") batch_->scatter=ScatterPlacement::graph;
+            else if (placement=="fused") batch_->scatter=ScatterPlacement::fused;
+            else throw std::invalid_argument("Invalid BW17_SCATTER");
+            std::fprintf(stderr,"[scatter] placement=%s updates=0\n",placement.c_str());
+        }
         if (config.native_experts) {
             size_t before, after, total;
             CUDA_CHECK_THROW(cudaMemGetInfo(&before,&total));
             batch_->native = std::make_unique<NativeExpertGraphs>();
-            CUDA_CHECK_THROW(batch_->native->initialize(batch_->compute,config.inline_scales));
+            CUDA_CHECK_THROW(batch_->native->initialize(batch_->compute,config.inline_scales,batch_->scatter));
             CUDA_CHECK_THROW(cudaMemGetInfo(&after,&total));
             std::fprintf(stderr,"[expert-memory] free_delta_bytes=%lld\n",
                          static_cast<long long>(before)-static_cast<long long>(after));
@@ -332,6 +346,7 @@ public:
     }
     DecodeGraph* decode_graph() const { return batch_ ? batch_->graph.get() : nullptr; }
     NativeExpertGraphs* native_experts() const { return batch_ ? batch_->native.get() : nullptr; }
+    ScatterPlacement scatter() const { return batch_ ? batch_->scatter : ScatterPlacement::expert; }
     bool group_decode() const { return group_decode_; }
     int* mapped_status() const { return batch_ ? batch_->mapped : nullptr; }
     void reset_mapped_status() {
@@ -402,7 +417,19 @@ public:
             hits = mask;
             launch(records,hits,true);
         };
-        auto prepare = [&] { setup(hits!=0); fence_inputs(); };
+        // An eager one-row prefill has no projected packet. It keeps the
+        // original expert stream and status/event discipline.
+        using Schedule = Cache::GroupStream;
+        const auto schedule = !projected || scatter()==ScatterPlacement::expert ? Schedule::expert :
+            scatter()==ScatterPlacement::s7 ? Schedule::producer_control : Schedule::producer;
+        auto prepare = [&] {
+            setup(hits!=0);
+            if (schedule==Schedule::expert) fence_inputs();
+            else if (schedule==Schedule::producer_control) {
+                CUDA_CHECK_THROW(cudaEventRecord(batch_->inputs,nullptr));
+                CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr,batch_->inputs,0));
+            }
+        };
         auto issue = [&](std::span<const uint8_t* const> records) {
             // Direct reads finished every row on the producer FIFO.
             // Reuse the native terminal scatter and its sticky status join.
@@ -411,7 +438,7 @@ public:
         };
         cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue),std::ref(first),
                        projected ? std::span<const int>(projected->missing,projected->count) : std::span<const int>{},
-                       wave_ && projected ? wave_->mask : 0,staged,bypass);
+                       wave_ && projected ? wave_->mask : 0,staged,bypass,schedule);
         if (wave_ && projected && !cache_.pending_group()) check_wave();
         if (!cache_.pending_group()) verify_status();
     }

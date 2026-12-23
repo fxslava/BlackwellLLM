@@ -94,9 +94,9 @@ public:
                    config.q4->tensor ? QsaPath::tensor : config.q4->prefill_mode == PrefillMode::wide ? QsaPath::pointer : QsaPath::normal,
                    true,config.q4->chunk,config.q4->kv_slots,config.q4->kv_async) {
         const auto& p = *config.q4;
-        if ((Forecast::enabled() || Wave16::enabled()) && (p.fusion!=7095 || p.native_graphs!=31 || !p.pinned_experts ||
+        if ((Forecast::enabled() || Wave16::enabled() || !Forecast::option("BW17_SCATTER").empty()) && (p.fusion!=7095 || p.native_graphs!=31 || !p.pinned_experts ||
                                     p.dynamic_budget || !p.reclaim_banks || p.schedule!=Execution::gpu))
-            throw std::invalid_argument("Wave 15/16 requires the pinned fixed max14 native decode plan");
+            throw std::invalid_argument("Wave 15/16/17 requires the pinned fixed max14 native decode plan");
         reader_.configure(weights_.parts,ple_mode(p.ple),p.ple_bytes);
         MEMORYSTATUSEX host{};
         host.dwLength = sizeof(host);

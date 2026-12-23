@@ -485,10 +485,12 @@ struct Step {
             // Mirror the small-row arena layout in ffn. This status is
             // device-private until the input fence, independent of the
             // previous layer's mapped status awaiting host validation.
-            tmp.take<int>(8);
+            auto* order=tmp.take<int>(8);
             tmp.take(H);
             auto* error = tmp.take<int>(ExclusiveExperts::batch_flags);
-            check(lookup_residency(experts.residency(layer),decode_bank(x,tmp,error),m.ids,layer,stream));
+            auto view=experts.residency(layer);
+            if (residual_scatter(experts.scatter())) view.order=order;
+            check(lookup_residency(view,decode_bank(x,tmp,error),m.ids,layer,stream));
         }
         if (graphs && graphs->fused(64)) {
             // The mapped mirror already contains unrounded probabilities.
@@ -672,7 +674,12 @@ struct Step {
                         if (mask) check(native_graphs->replay(phase,mask,false,nullptr,nullptr,nullptr,compute,early_error));
                         wave->deliver(bank.down);
                         check(native_graphs->replay(phase,0,true,ranks.data(),scores,routed,compute,early_error));
-                    } else check(native_graphs->replay(phase,mask,!first,ranks.data(),scores,routed,compute,early_error));
+                    } else {
+                        const auto fifo = packet && experts.scatter()!=ScatterPlacement::expert ?
+                            cudaStreamLegacy : compute;
+                        check(native_graphs->replay(phase,mask,!first,ranks.data(),scores,routed,
+                                                    fifo,early_error,layer==39));
+                    }
                 } else if (!hits) {
                     QSA_RANGE("QSA.decode_group");
                     check(launch_decode_group(phase,ranks.data(),scores,routed,compute,experts.decode_graph()));
@@ -774,8 +781,26 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     const auto residual = [&](cudaStream_t stream) {
         auto layout = tmp;
         Step::Mlp m(layout,1);
-        portable::finish(m.routed,m.shared,m.scalar,block,true,1,stream);
-        check(cudaGetLastError());
+        // The lookup CTA published the permutation alongside the preceding
+        // layer's packet. Down, scores and order remain live until this node,
+        // before any next-layer scratch users. Even all-hit rows must publish
+        // the early error before read_route's visibility event. The head
+        // follows the synchronous layer-39 status check and eager scatter.
+        const auto mode=experts.scatter();
+        const bool deferred=step.layer<40 && residual_scatter(mode);
+        if (deferred) {
+            const auto* order=layout.take<int>(8);
+            layout.take(H);
+            auto* error=layout.take<int>(ExclusiveExperts::batch_flags);
+            const auto bank=Step::decode_bank(mixed,layout,error);
+            portable::decode_residual(bank.down,order,m.scores,m.routed,error,experts.mapped_status(),
+                                      m.shared,m.scalar,block,mode==ScatterPlacement::fused,stream);
+            check(cudaGetLastError());
+        }
+        if (!deferred || mode!=ScatterPlacement::fused) {
+            portable::finish(m.routed,m.shared,m.scalar,block,true,1,stream);
+            check(cudaGetLastError());
+        }
         step.join(y,block,injection,x,1,stream);
     };
     if (!building) {

@@ -215,6 +215,9 @@ public:
     // GPU projection only. A non-null empty miss span is all hits. A
     // null span selects ordinary CPU dispatch. For the FIFO join, after_submit
     // must fence the producer stream containing the provisional hit readers.
+    // Explicit projected decode only. Producer work uses the legacy FIFO.
+    // The control retains same-stream joins to measure their cost.
+    enum class GroupStream { expert, producer_control, producer };
     void migrate(size_t layer, std::span<const int> ids, cudaStream_t compute,
                  const std::function<void(size_t, const uint8_t*)>& consume,
                  std::stop_token stop = {}, std::span<const uint8_t> row_masks = {},
@@ -222,7 +225,8 @@ public:
                  const std::function<void()>& after_submit = {},
                  const GroupConsumer& group = {}, const ResidentConsumer& residents = {},
                  std::span<const int> projected_misses = {}, unsigned cpu_mask = 0,
-                 std::span<const int> staged = {}, unsigned mapped_mask = 0);
+                 std::span<const int> staged = {}, unsigned mapped_mask = 0,
+                 GroupStream schedule = GroupStream::expert);
     // Immutable for the entire lifetime of the fixed replicated cache.
     const uint8_t* pinned_replica(size_t layer, int expert) const;
     static constexpr size_t aligned_stride(size_t bytes) {

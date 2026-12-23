@@ -343,6 +343,23 @@ __global__ void permute(const float* src, float* dst, const float* scores, const
     else dst[packed] = src[token];
 }
 
+template<bool Fused>
+__global__ void decode_scatter(const float* down, const int* order, const float* scores,
+                               float* routed, const int* early_error, int* invalid,
+                               float* shared, const float* scalar, float* result) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (!i && *early_error) atomicExch(invalid,1);
+    float sum=0.f;
+    // Match decode_scatter in q4_bank.inl, including every BF16 boundary.
+    #pragma unroll
+    for (int j=0;j<8;++j)
+        sum=activation::bf16(sum + activation::bf16(down[j*H+i] * scores[order[j]]));
+    if constexpr (Fused) {
+        shared[i]=activation::bf16(shared[i] * activation::bf16(sig(*scalar)));
+        result[i]=activation::bf16(sum + shared[i]);
+    } else routed[i]=sum;
+}
+
 __global__ void merge(const float* routed, float* shared, const float* scalar, float* y, bool native) {
     int i = blockIdx.x*blockDim.x+threadIdx.x;
     scalar += i/H;
@@ -406,6 +423,14 @@ void scatter_bf16(const float* row, const int* rank, const float* scores, float*
 }
 void scores(const float* logits, const int* ids, float* weights) {
     probabilities<<<1,1>>>(logits,ids,weights);
+}
+void decode_residual(const float* down, const int* order, const float* scores, float* routed,
+                     const int* early_error, int* invalid, float* shared, const float* scalar,
+                     float* result, bool fused, cudaStream_t stream) {
+    if (fused)
+        decode_scatter<true><<<H/256,256,0,stream>>>(down,order,scores,routed,early_error,invalid,shared,scalar,result);
+    else
+        decode_scatter<false><<<H/256,256,0,stream>>>(down,order,scores,routed,early_error,invalid,shared,scalar,result);
 }
 void finish(const float* routed, float* shared, const float* scalar, float* result, bool native, int rows, cudaStream_t stream) {
     merge<<<rows*H/256,256,0,stream>>>(routed,shared,scalar,result,native);
