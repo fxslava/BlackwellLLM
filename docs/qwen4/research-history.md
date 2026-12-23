@@ -1,5 +1,11 @@
 # Qwen4 research history
 
+## Wave 18 · GPU scheduling and DMA interference
+
+**[Download the interactive Gantt](wave18-gantt.html?raw=true)** and open the 81 MiB HTML file locally. It works offline. Compare 25 configurations at 128 tokens and four at each of 4K, 8K and 16K. Select a layer to inspect graph dependencies, individual DMA fragments and the fitted delays on both sides of scatter.
+
+The timelines show 372 profiled steps. The plain throughput table uses separate Release runs. With Perfect Oracle +2, advance submission and 256 KiB copies averaged 56.38 tok/s at 128 tokens over four rounds on the RTX 5070. The variants labeled beyond +2 allow earlier DMA and are diagnostic only.
+
 ## Wave 16.1 · Expert delivery and the critical path
 
 **[Download the interactive Gantt](wave161-gantt.html?raw=true)** · [Results and controls](wave161.md) · [CPU arithmetic](wave161-integer.md) · [GPU delivery](wave161-delivery.md)
