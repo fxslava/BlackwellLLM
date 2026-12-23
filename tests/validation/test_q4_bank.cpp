@@ -430,6 +430,12 @@ TEST_F(Q4BankCuda, GpuResidencyMatchesOrderedDecodeAndPropagatesEarlyErrors) {
     std::array<int,n> order{5,0,6,2,7,3,1,4};
     auto ref=g;
     ref.down=ref_down;
+    NativeExpertGraphs deferred;
+    ASSERT_EQ(cudaSuccess,deferred.initialize(stream,false,ScatterPlacement::early));
+    CudaVector<int> permutation(n);
+    CudaVector<float> shared(h), ref_shared(h), merged(h), ref_merged(h), gate(1);
+    const auto shared_input=test_utils::random_normal(h,1717);
+    gate.upload({-.637f});
     auto lookup=g;
     lookup.invalid=early;
     // The early producer may use only the table and record bytes.
@@ -484,7 +490,45 @@ TEST_F(Q4BankCuda, GpuResidencyMatchesOrderedDecodeAndPropagatesEarlyErrors) {
         if (bad<0) {
             same_bytes(ref_down,down);
             same_bytes(ref_routed,routed);
-        } else {
+        }
+        if (view.delivery==Delivery::dma && !view.directory) {
+            // Device permutation, all-hit fast path and delayed status must
+            // agree with ordinary scatter even after a failed provisional row.
+            auto test_view=view;
+            test_view.order=permutation;
+            const auto fifo=cudaStreamLegacy;
+            ref_shared.upload(shared_input);
+            portable::finish(ref_routed,ref_shared,gate,ref_merged,true,1,fifo);
+            for (auto mode:{ScatterPlacement::graph,ScatterPlacement::fused,ScatterPlacement::early}) {
+                SCOPED_TRACE(int(mode));
+                const bool fused=mode!=ScatterPlacement::graph;
+                const int* count=mode==ScatterPlacement::early ? &provisional.d_ptr->count : nullptr;
+                shared.upload(shared_input);
+                ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.down,0xff,n*h*sizeof(float),fifo));
+                ASSERT_EQ(cudaSuccess,cudaMemsetAsync(merged.d_ptr,0xff,h*sizeof(float),fifo));
+                ASSERT_EQ(cudaSuccess,lookup_residency(test_view,lookup,ranks,layer,fifo));
+                ASSERT_EQ(cudaSuccess,run_delivery(test_view,fifo));
+                if (count)
+                    portable::decode_residual(down,permutation,scores,routed,nullptr,nullptr,shared,gate,
+                                              merged,true,fifo,count,true);
+                ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.invalid,0,sizeof(int),fifo));
+                ASSERT_EQ(cudaSuccess,deferred.replay(g,terminal,true,order.data(),scores,routed,fifo,early));
+                portable::decode_residual(down,permutation,scores,routed,early,flag,shared,gate,merged,fused,fifo,count);
+                if (!fused) portable::finish(routed,shared,gate,merged,true,1,fifo);
+                ASSERT_EQ(cudaSuccess,cudaGetLastError());
+                ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(fifo));
+                flag.download(status);
+                EXPECT_EQ(status[0],int(bad>=0));
+                std::vector<int> actual;
+                permutation.download(actual);
+                EXPECT_TRUE(std::equal(order.begin(),order.end(),actual.begin()));
+                if (bad<0) {
+                    same_bytes(ref_shared,shared);
+                    same_bytes(ref_merged,merged);
+                }
+            }
+        }
+        if (bad>=0) {
             slots.upload(bytes);
             ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
         }
