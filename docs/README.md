@@ -7,6 +7,8 @@ the *shape* behind them.
 ## Current workspace and develop integration
 
 Start with [Qwen4 architecture and measured limits](qwen4/README.md), [critical path](qwen4/critical-path.md) and [development workflow](workspace/DEVELOPMENT_WORKFLOW.md).
+
+Browse the [Qwen4 research history](qwen4/research-history.md) or [download the Wave 16.1 Gantt](qwen4/wave161-gantt.html?raw=true) to inspect a decode step.
 See [layout](workspace/WORKSPACE_LAYOUT.md), [slot lifecycle](workspace/CODEX_SESSION_SLOTS.md), [branch governance](workspace/BRANCHING_STRATEGY.md), [GPU lease](workspace/GPU_LEASE_PROTOCOL.md), [archive](workspace/EXPERIMENT_ARCHIVE.md) and [recovery](workspace/REPOSITORY_RECOVERY.md).
 Read [attention](workspace/TENSOR_CORE_ATTENTION.md) and [acceptance](workspace/NUMERICAL_ACCEPTANCE.md) before selecting arithmetic.
 See [RAM execution](workspace/WAVE6_EXECUTION.md) and the [verification record](qwen4/verification.md).

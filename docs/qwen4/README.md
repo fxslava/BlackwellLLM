@@ -1,5 +1,7 @@
 # Qwen4 single-session inference
 
+[Research history](research-history.md) · [Wave 16.1 results](wave161.md) · [Download the interactive Gantt](wave161-gantt.html?raw=true)
+
 **Develop includes the ordered Wave 7 and 8 optimizations.** The [12K benchmark](wave8.md) reached **542.25 prefill tokens/s** on one RTX 5070 with late streaming and a 64 MiB asynchronous KV pool. See [verification](verification.md) for the independent develop rerun and limits. Build with `BLACKWELL_Q4_DRAFTS=ON` for the C++20 InferenceSession or interactive CLI. Drafts remain off by default. Keep ordered attention and exact selection for storage and scheduling comparisons. Native upstream parity and the inherited 5/7 answer gate still block public release.
 
 | Question | Maintained reference |

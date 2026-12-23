@@ -4,7 +4,9 @@ See [CPU arithmetic](wave161-integer.md) and [GPU-initiated delivery](wave161-de
 
 **Keep the operational plan unchanged.** On this RTX 5070 and Ryzen 5 7500F the useful short-context change was the KV descriptor read inside the attention graph. The 128-token GPU control averaged 45.05 tokens/s on the new binary. The opt-in descriptor path reached 46.41, recovering 16.76% of the Oracle +2 improvement. No replacement for ordinary expert DMA won the matched decode matrix.
 
-Interactive timeline (`gantt.html`) · Timing tables (`tables.md`) · Selection gap (`gap/README.md`) · Reproduction (`reproduce.md`) · Qualification policy (`policy.md`)
+[Download the interactive Gantt](wave161-gantt.html?raw=true) · [Research history and viewer guide](research-history.md)
+
+Additional Golden evidence includes timing tables (`tables.md`), selection gap analysis (`gap/README.md`), reproduction commands (`reproduce.md`) and the qualification policy (`policy.md`).
 
 ## Plain decode
 
