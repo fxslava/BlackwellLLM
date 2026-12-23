@@ -239,6 +239,9 @@ public:
                  GroupStream schedule = GroupStream::expert);
     // Immutable for the entire lifetime of the fixed replicated cache.
     const uint8_t* pinned_replica(size_t layer, int expert) const;
+    // For a reserved speculative slot on the cache transfer FIFO only.
+    // The owner enqueues the prior-reader wait and subsequent ready record.
+    void upload_record(size_t target, int id, size_t slot, cudaStream_t transfer) const;
     static constexpr size_t aligned_stride(size_t bytes) {
         if (!bytes || bytes > kBudgetBytes / 2)
             throw std::invalid_argument("MoE: two pinned records exceed budget or empty payload");

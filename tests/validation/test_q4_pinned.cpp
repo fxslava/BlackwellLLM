@@ -1,5 +1,7 @@
 #ifdef BLACKWELL_Q4_DRAFTS
 #include "common/cuda_test_utils.h"
+#include "core/memory_pool.h"
+#include "core/moe_dma.h"
 #include "core/operation_cancelled.h"
 #include "core/q4_tuning.h"
 #include "core/q4_weights.h"
@@ -9,6 +11,39 @@ using namespace blackwell;
 using namespace blackwell::qwen4;
 using moe::ExpertCache;
 using Q4CudaPinned = test_utils::CudaStreamTest;
+
+TEST_F(Q4CudaPinned, FragmentedRecordIncludesScalesAndPadding) {
+    constexpr size_t bytes=Nvfp4Record::stride;
+    PinnedHostPool host(2*bytes);
+    auto* src=static_cast<uint8_t*>(host.base());
+    auto* dst=src+bytes;
+    CudaVector<uint8_t> slot(bytes);
+    EXPECT_EQ(moe::detail::decode_chunk(nullptr),0u);
+    EXPECT_THROW(moe::detail::decode_chunk("0"),std::invalid_argument);
+    EXPECT_THROW(moe::detail::decode_chunk("192"),std::invalid_argument);
+    EXPECT_THROW(moe::detail::decode_chunk("128x"),std::invalid_argument);
+    struct Case { const char* setting; size_t pieces; };
+    for (auto [setting,expected]:std::array<Case,6>{{
+            {"",1},{"64",28},{"128",14},{"256",7},{"512",4},{"1024",2}}}) {
+        for (size_t i=0;i<bytes;++i) src[i]=uint8_t(i*13+expected);
+        const size_t chunk=moe::detail::decode_chunk(setting);
+        size_t end=0,pieces=0;
+        moe::detail::upload_pieces(bytes,chunk,[&](size_t offset,size_t n) {
+            ASSERT_EQ(offset,end);
+            ASSERT_GT(n,0u);
+            ASSERT_LE(n,bytes-offset);
+            if (chunk && offset+n<bytes) EXPECT_EQ(n,chunk);
+            EXPECT_EQ(cudaSuccess,cudaMemcpyAsync(slot.d_ptr+offset,src+offset,n,cudaMemcpyHostToDevice,stream));
+            end+=n;
+            ++pieces;
+        });
+        EXPECT_EQ(end,bytes);
+        EXPECT_EQ(pieces,expected);
+        ASSERT_EQ(cudaSuccess,cudaMemcpyAsync(dst,slot.d_ptr,bytes,cudaMemcpyDeviceToHost,stream));
+        ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
+        ASSERT_TRUE(std::equal(src,src+bytes,dst));
+    }
+}
 
 TEST(Q4CpuPinned, FullBankAndAuxiliaryAdmissionIsAtomic) {
     constexpr size_t MiB = 1ull<<20;

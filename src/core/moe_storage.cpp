@@ -1,6 +1,7 @@
 #include "operation_cancelled.h"
 #include "moe_storage.h"
 #include "moe_policy.h"
+#include "moe_dma.h"
 #ifdef BLACKWELL_QSA_RESEARCH
 #include "kernels/q4_wide.h"
 #else
@@ -13,6 +14,7 @@
 #include <bitset>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <cstring>
 #include <climits>
@@ -367,6 +369,7 @@ struct ExpertCache::Impl {
     // misses, with an independent DMA completion event per range.
     std::vector<Event> copied;
     cudaStream_t transfer = nullptr;
+    size_t decode_chunk_bytes = 0;
     size_t next_host = 0;
     Slot* borrowed = nullptr;
     bool faulted = false;
@@ -391,6 +394,15 @@ struct ExpertCache::Impl {
           direct_bytes(config && config->direct_budget ? source.records * stride : 0),
           pinned(direct_bytes ? 0 : 2 * (config ? kBatch : 1) * stride),
           slots(capacity - (config && config->stream_layers && !config->reclaim_banks ? 2 * count : 0)) {
+        std::string priority;
+#ifdef BLACKWELL_Q4_DRAFTS
+        if (config && direct_bytes && config->routing==6656 && config->native_experts) {
+            decode_chunk_bytes = detail::decode_chunk(std::getenv("BW18_CHUNK_KIB"));
+            if (const auto* setting=std::getenv("BW18_DMA_PRIORITY")) priority=setting;
+            if (!priority.empty() && priority!="high" && priority!="low")
+                throw std::invalid_argument("BW18_DMA_PRIORITY must be high or low");
+        }
+#endif
         if (config && config->elastic) {
             slabs.reserve((capacity+slab_slots-1)/slab_slots);
             for (size_t i=0; i<capacity; i+=slab_slots)
@@ -441,7 +453,17 @@ struct ExpertCache::Impl {
             ++counters.host_experts;
             counters.bytes_read += source.raw_bytes;
         }
-        CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking));
+        if (!priority.empty()) {
+            int low,high;
+            CUDA_CHECK_THROW(cudaDeviceGetStreamPriorityRange(&low,&high));
+            const int level = priority=="high" ? high : low;
+            CUDA_CHECK_THROW(cudaStreamCreateWithPriority(&transfer,cudaStreamNonBlocking,level));
+            std::fprintf(stderr,"[wave18-priority] requested=%s level=%d high=%d low=%d\n",
+                         priority.c_str(),level,high,low);
+        } else CUDA_CHECK_THROW(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking));
+        if (decode_chunk_bytes)
+            std::fprintf(stderr,"[wave18-dma] chunk_kib=%zu stride=%zu pieces=%zu\n",
+                         decode_chunk_bytes/1024,stride,(stride+decode_chunk_bytes-1)/decode_chunk_bytes);
     }
 
     ~Impl() {
@@ -602,10 +624,16 @@ struct ExpertCache::Impl {
         counters.transient_slots = 2*count;
     }
 
+    void upload_direct(uint8_t* dst, const uint8_t* src, bool decode) const {
+        detail::upload_pieces(stride,decode ? decode_chunk_bytes : 0,[&](size_t offset,size_t n) {
+            CUDA_CHECK_THROW(cudaMemcpyAsync(dst+offset,src+offset,n,cudaMemcpyHostToDevice,transfer));
+        });
+    }
+
     // Keep host[] and slots[] unchanged through the terminal upload event.
     // If a future demand was displaced earlier in this same batch, its
     // source is the corresponding download, ordered before this upload.
-    void enqueue_move(size_t rank, Migration::Move& move, Slot& slot, cudaStream_t compute) {
+    void enqueue_move(size_t rank, Migration::Move& move, Slot& slot, cudaStream_t compute, bool decode) {
         auto& m = *migration;
         auto* dst = address(slot);
         auto* src = direct_bytes ? host[move.key]->data.get() : staging(rank,false);
@@ -629,7 +657,7 @@ struct ExpertCache::Impl {
             std::snprintf(label,sizeof(label),"wave15.demand.%zu.%zu",move.key/count,move.key%count);
             QSA_RANGE(label);
 #endif
-            CUDA_CHECK_THROW(cudaMemcpyAsync(dst,src,stride,cudaMemcpyHostToDevice,transfer));
+            upload_direct(dst,src,decode);
             counters.direct_bytes += stride;
         } else if (host[move.key]) {
             QSA_RANGE("QSA.stage");
@@ -967,6 +995,19 @@ uint64_t ExpertCache::projected_hit_mask() const noexcept {
     return pending_group() ? impl_->migration->pending_hits : impl_->counters.last_hit_mask;
 }
 
+void ExpertCache::upload_record(size_t target, int id, size_t slot, cudaStream_t transfer) const {
+    auto& c = *impl_;
+    if (transfer!=c.transfer || !c.migration || slot>=c.migration->keys.size() || c.faulted)
+        throw std::logic_error("Invalid expert upload FIFO or destination");
+    const auto* src = pinned_replica(target,id);
+#ifdef BLACKWELL_QSA_RESEARCH
+    char label[80];
+    std::snprintf(label,sizeof(label),"wave15.prefetch.%zu.%d",target,id);
+    QSA_RANGE(label);
+#endif
+    c.upload_direct(c.address(c.slots[slot]),src,true);
+}
+
 std::array<int,ExpertCache::kBatch> ExpertCache::prefetch(
         size_t layer, size_t target, std::span<const int> candidates,
         size_t budget, size_t dedicated, bool dry, PrefetchSink* sink) {
@@ -1011,13 +1052,7 @@ std::array<int,ExpertCache::kBatch> ExpertCache::prefetch(
                 CUDA_CHECK_THROW(cudaStreamWaitEvent(c.transfer,slot.last_use.value,0));
                 if (sink) copies[chosen] = {i,id};
                 else {
-#ifdef BLACKWELL_QSA_RESEARCH
-                    char label[80];
-                    std::snprintf(label,sizeof(label),"wave15.prefetch.%zu.%d",target,id);
-                    QSA_RANGE(label);
-#endif
-                    CUDA_CHECK_THROW(cudaMemcpyAsync(c.address(slot),c.host[key]->data.get(),c.stride,
-                                                     cudaMemcpyHostToDevice,c.transfer));
+                    upload_record(target,id,i,c.transfer);
                     CUDA_CHECK_THROW(cudaEventRecord(slot.last_use.value,c.transfer));
                 }
                 c.counters.direct_bytes += c.stride;
@@ -1262,7 +1297,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                     m.assign_slot(move.slot,move.key);
                 }
                 QSA_RANGE("QSA.submit");
-                c.enqueue_move(r,move,c.slots[move.slot],nullptr);
+                c.enqueue_move(r,move,c.slots[move.slot],nullptr,fifo_join);
                 terminal = move.ready.value;
             }
             check_cancel();
@@ -1330,7 +1365,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             if (!early && move.victim != move.key) {
                 if (move.victim != empty_key && m.policy.protected_now(move.victim)) ++soft;
                 QSA_RANGE("QSA.submit");
-                c.enqueue_move(r,move,slot,compute);
+                c.enqueue_move(r,move,slot,compute,false);
                 terminal = move.ready.value;
             }
             check_cancel();
