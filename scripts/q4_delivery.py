@@ -47,7 +47,7 @@ def micro(path):
     return {f"{n}/{arm}": summarize(rows) for (n, arm), rows in grouped.items()}
 
 
-def capture(path, csv_path, mode):
+def capture(path, csv_path, mode, pairs=None):
     with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
         events = db.execute("""
             WITH gpu AS (
@@ -128,6 +128,8 @@ def capture(path, csv_path, mode):
             post_join_gap_us=dt((computed or [events[-1]])[0][1], last),
             span_us=dt(events[-1][2], t0),
             payload_GBs=n * STRIDE / (1000 * busy) if busy else None)
+        if pairs is not None:
+            pairs[(i, tuple(route[1:12]))] = (n, row)
         buckets[str(n)].append(row)
         buckets["all"].append(row)
     return dict(copies=copies, misses=misses, groups={k: summarize(v) for k, v in buckets.items()})
@@ -141,9 +143,26 @@ def main():
     output = {"statistics": ["p50", "p95", "p99"], "isolated": micro(args.input / "delivery.csv")}
     if args.captures:
         folder = args.input / "captures"
+        pairs = defaultdict(dict)
         output["integrated"] = {
-            mode: capture(folder / ("ns-" + mode) / "turn.sqlite", folder / (mode + ".csv"), mode)
+            mode: capture(folder / ("ns-" + mode) / "turn.sqlite", folder / (mode + ".csv"), mode, pairs[mode])
             for mode in args.captures}
+        if "baseline" in pairs:
+            output["paired"] = {}
+            for mode, observations in pairs.items():
+                if mode == "baseline":
+                    continue
+                groups = defaultdict(list)
+                for key, (n, row) in observations.items():
+                    # Same token and layer, same hit mask and ordered expert IDs.
+                    if key in pairs["baseline"]:
+                        delta = pairs["baseline"][key][1]["span_us"] - row["span_us"]
+                        groups[str(n)].append({"saved_us": delta})
+                        groups["all"].append({"saved_us": delta})
+                output["paired"][mode] = {
+                    k: dict(**summarize(v), wins=sum(x["saved_us"] > 0 for x in v),
+                            mean_saved_us=round(statistics.mean(x["saved_us"] for x in v), 3))
+                    for k, v in groups.items()}
     print(json.dumps(output, indent=1, allow_nan=False))
 
 
