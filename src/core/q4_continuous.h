@@ -21,7 +21,7 @@ class Continuous {
     };
     const int width;
     const bool advance;
-    const bool outside, at_start;
+    const bool outside, paired, at_start;
     PinnedHostPool& host;
     Row* mapped=nullptr;
     Row* rows=static_cast<Row*>(host.base());
@@ -31,6 +31,8 @@ class Continuous {
     std::array<Definition,2*layers*regions> definitions;
     // 0 = ordinary KV decisions, 1 = prefix, 2 = prefix with fourth-row pooling.
     Batch plans[3][2][layers];
+    int source[3][layers]{};
+    cudaEvent_t previous_gate=nullptr;
     int end=0, issued=0, variant=0;
     bool on_compute=false;
     size_t tokens=0, launches=0, singles=0, prefixes=0, total_nodes=0;
@@ -50,8 +52,11 @@ class Continuous {
         for (int l=start;l<stop;++l) {
             const bool attn=l%4==3;
             cudaGraphNode_t next;
+            // One release at the second layer gates both following uploads.
+            // Thus they start at +1 and +2. Last target 39 can use L37.
+            source[kv][l]=paired ? (std::min)(37,stop-1) : l;
             auto publish=[&] {
-                if (advance || l>=38) return;
+                if (advance || l>=38 || l!=source[kv][l]) return;
                 CUDA_CHECK_THROW(cudaGraphAddEventRecordNode(&next,d.graph,prev ? &prev : nullptr,
                                                              prev ? 1 : 0,release[l].e));
                 prev=next;
@@ -65,8 +70,10 @@ class Continuous {
                 child(l,Region::after_attention,false);
             }
             if (!at_start) publish();
-            if (!outside) {
-                CUDA_CHECK_THROW(cudaGraphAddEventWaitNode(&next,d.graph,&prev,1,ready[l].e));
+            if (!outside && (!paired || l==start)) {
+                // All uploads share one FIFO, so the final ready dominates.
+                const int target=paired ? stop-1 : l;
+                CUDA_CHECK_THROW(cudaGraphAddEventWaitNode(&next,d.graph,&prev,1,ready[target].e));
                 prev=next;
                 ++total_nodes;
             }
@@ -82,14 +89,20 @@ class Continuous {
         while (issued<until) {
             const int layer=issued++;
             const auto& ids=forecast.oracle[forecast.cursor+layer];
+            const auto gate=layer<2 || advance ? nullptr : release[source[variant][layer-2]].e;
             experts.oracle_cache().issue_oracle(layer,ids,rows[layer].projection,
-                layer<2 || advance ? nullptr : release[layer-2].e,ready[layer].e);
+                gate==previous_gate ? nullptr : gate,ready[layer].e);
+            // An all-hit first target does not issue a transfer wait.
+            if (rows[layer].projection.copied) previous_gate=gate;
         }
     }
 public:
     Continuous(int n,PinnedHostPool& pool) : width(n), advance(Forecast::knob("BW18_ADVANCE",0,0,1)!=0),
                                 outside(Forecast::knob("BW18_OUTSIDE",0,0,1)!=0),
-                                at_start(Forecast::knob("BW18_START",0,0,1)!=0),host(pool) {
+                                paired(Forecast::knob("BW18_PAIR",0,0,1)!=0),
+                                at_start(paired || Forecast::knob("BW18_START",0,0,1)!=0),host(pool) {
+        if (paired && (width!=2 || advance))
+            throw std::invalid_argument("BW18_PAIR requires two strict layers");
         if (host.capacity()!=sizeof(Row)*layers) throw std::logic_error("Bad continuous host allocation");
         if ((!advance && width>2) || Forecast::option("BW161_DESCRIPTOR")!="1" ||
             Forecast::option("BW17_SCATTER")!="early")
@@ -119,7 +132,7 @@ public:
                 for (int l=0;l<layers;) {
                     // Host PLE separates L0 from L1. Cold or sparse KV always
                     // keeps its real selection and page ownership decisions.
-                    if (!kv && l%4==3) { ++l; continue; }
+                    if (!kv && l%4==3) { source[kv][l]=l; ++l; continue; }
                     int stop=l ? (std::min)(layers,l+width) : 1;
                     if (!kv) stop=(std::min)(stop,l-l%4+3);
                     append(plans[kv][plane][l],l,stop,plane,kv,stream);
@@ -129,14 +142,15 @@ public:
         }
         CUDA_CHECK_THROW(cudaStreamSynchronize(stream));
         const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-        std::fprintf(stderr,"[wave18-plan] width=%d advance=%d outside=%d start=%d graphs=%zu nodes=%zu pinned=%zu build_ms=%.4f\n",
-                     width,int(advance),int(outside),int(at_start),count_graphs,total_nodes,host.capacity(),ms);
+        std::fprintf(stderr,"[wave18-plan] width=%d advance=%d outside=%d start=%d pair=%d graphs=%zu nodes=%zu pinned=%zu build_ms=%.4f\n",
+                     width,int(advance),int(outside),int(at_start),int(paired),count_graphs,total_nodes,host.capacity(),ms);
     }
     void begin(bool prefix,int pos) {
         variant=prefix ? (pos%4==3 ? 2 : 1) : 0;
         ++tokens;
         prefixes+=prefix;
         end=issued=0;
+        previous_gate=nullptr;
         on_compute=false;
         for (int l=0;l<layers;++l) rows[l].invalid=0;
     }

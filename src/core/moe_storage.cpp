@@ -317,6 +317,15 @@ struct Migration {
     };
     std::array<Forecast,40> forecasts{};
     Reserved leased{}, invisible{};
+    // A bit denotes a slot whose last ordinary reader has already been
+    // joined on the transfer stream. Continuous execution does not issue
+    // any further slot events while these bits remain valid.
+    Reserved joined_oracle{};
+    bool oracle_epoch=false;
+    void leave_oracle() {
+        if (oracle_epoch) joined_oracle.reset();
+        oracle_epoch=false;
+    }
     size_t dedicated = 0;
     size_t select_victim(const Reserved& reserved, bool bonus, size_t first = 0,
                          size_t end = SIZE_MAX, size_t avoid_layer = empty_key) const {
@@ -733,6 +742,7 @@ struct ExpertCache::Impl {
         auto& m = *migration;
         if (m.poisoned || m.active) throw std::logic_error("MoE: migration cannot be cleared");
         m.queue.clear();
+        m.leave_oracle();
         m.leased.reset();
         m.invisible.reset();
         m.forecasts = {};
@@ -1114,6 +1124,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     CUDA_CHECK_THROW(cudaStreamGetFlags(compute,&flags));
     if (!(flags & cudaStreamNonBlocking)) throw std::invalid_argument("MoE: blocking expert stream");
     auto& m = *c.migration;
+    m.leave_oracle();
     static_assert(kBatch == 8);
     if (!usage.empty()) {
         if (usage.size()!=ids.size() || !row_masks.empty()) throw std::invalid_argument("MoE: usage extent");
@@ -1632,6 +1643,7 @@ void ExpertCache::issue_oracle(size_t layer, std::span<const unsigned char,8> id
         m.config.inject || m.active || m.rows!=1 || !m.generation || m.leased.count()!=layer*8)
         throw std::logic_error("Invalid continuous token order");
     if (!layer && m.keys.size()<c.slots.size()) c.reclaim_banks();
+    m.oracle_epoch=true;
     std::fill_n(row.table,256,-1);
     row.copied=0;
     for (unsigned r=0;r<8;++r) {
@@ -1659,7 +1671,10 @@ void ExpertCache::issue_oracle(size_t layer, std::span<const unsigned char,8> id
         // fence. Existing last-use records also cover ordinary prefill.
         if (!row.copied && release) CUDA_CHECK_THROW(cudaStreamWaitEvent(c.transfer,release,0));
         auto& slot=c.slots[i];
-        CUDA_CHECK_THROW(cudaStreamWaitEvent(c.transfer,slot.last_use.value,0));
+        if (!m.joined_oracle[i]) {
+            CUDA_CHECK_THROW(cudaStreamWaitEvent(c.transfer,slot.last_use.value,0));
+            m.joined_oracle.set(i);
+        }
         upload_record(layer,id,i,c.transfer);
         if (m.keys[i]!=empty_key) ++c.counters.evictions;
         else {
