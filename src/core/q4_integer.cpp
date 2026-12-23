@@ -117,7 +117,7 @@ template<size_t N> struct alignas(64) Q8 {
 };
 
 float e4m3(uint8_t v) {
-    if (v>126) return std::numeric_limits<float>::quiet_NaN();
+    if (!v || v>126) return std::numeric_limits<float>::quiet_NaN();
     return v < 8 ? float(v)/512.f : float((8u + (v&7)) << (v>>3))/1024.f;
 }
 
@@ -167,7 +167,9 @@ __forceinline float dot(const Row& row, const Q8<N>& x, size_t projection, size_
             auto sub = _mm256_mul_ps(_mm256_cvtepi32_ps(b),_mm256_set1_ps(1.f/512));
             d = _mm256_blendv_ps(d,sub,_mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8),b)));
             d = _mm256_blendv_ps(d,_mm256_set1_ps(std::numeric_limits<float>::quiet_NaN()),
-                _mm256_castsi256_ps(_mm256_cmpgt_epi32(b,_mm256_set1_epi32(126))));
+                _mm256_castsi256_ps(_mm256_or_si256(
+                    _mm256_cmpgt_epi32(b,_mm256_set1_epi32(126)),
+                    _mm256_cmpeq_epi32(b,_mm256_setzero_si256()))));
             acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots),_mm256_mul_ps(d,_mm256_loadu_ps(x.scale+i)),acc);
         }
         auto sum = _mm_add_ps(_mm256_castps256_ps128(acc),_mm256_extractf128_ps(acc,1));
@@ -210,7 +212,8 @@ __forceinline float dot(const Row& row, const Q8<N>& x, size_t projection, size_
                 d = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(code,_mm512_set1_epi32(960)),20));
                 auto subnormalMask = _mm512_cmplt_epi32_mask(code,_mm512_set1_epi32(8));
                 if (subnormalMask) d = _mm512_mask_mul_ps(d,subnormalMask,_mm512_cvtepi32_ps(code),_mm512_set1_ps(1.f/512));
-                d = _mm512_mask_mov_ps(d,_mm512_cmpgt_epi32_mask(code,_mm512_set1_epi32(126)),
+                d = _mm512_mask_mov_ps(d,_mm512_cmpgt_epu32_mask(
+                    _mm512_sub_epi32(code,_mm512_set1_epi32(1)),_mm512_set1_epi32(125)),
                                        _mm512_set1_ps(std::numeric_limits<float>::quiet_NaN()));
             }
             acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots),_mm512_mul_ps(d,_mm512_loadu_ps(x.scale+i)),acc);
@@ -379,6 +382,13 @@ void IntegerTeam::dispatch(std::span<const uint8_t* const> records,const float* 
         if (!row.raw || overlaps(row.raw,raw_bytes)) throw std::invalid_argument("Invalid integer weight source");
         if (p.mode==Mode::packed) row.decoded=p.packed.at(row.raw).get();
         for (size_t j=0; j<3; ++j) {
+            // The input scale is not used by Q8, but the record must
+            // still be a valid NVFP4 source for the exact path.
+            float activation;
+            std::memcpy(&activation,row.raw+pairs_offset+8*j,sizeof(float));
+            if (!(activation>=512.f*std::numeric_limits<float>::min() &&
+                  std::isfinite(activation*448.f*6.f)))
+                throw std::invalid_argument("Invalid activation scale");
             std::memcpy(&row.global[j],row.raw+pairs_offset+8*j+4,sizeof(float));
             if (!(row.global[j]>0.f && std::isfinite(row.global[j])))
                 throw std::invalid_argument("Invalid weight scale");
@@ -387,7 +397,7 @@ void IntegerTeam::dispatch(std::span<const uint8_t* const> records,const float* 
     p.n=records.size();
     p.output=output;
 #ifdef BLACKWELL_QSA_RESEARCH
-    std::snprintf(p.label,sizeof(p.label),"wave161.expert.%d",layer);
+    std::snprintf(p.label,sizeof(p.label),"wave16.expert.%d",layer);
 #endif
     auto quant=Clock::now();
     for (size_t k=0; k<hidden; k+=32) p.x.group(k,input+k);
@@ -412,7 +422,7 @@ double IntegerTeam::wait() {
     p.pending=false;
     auto first=p.lanes[0].begin, last=p.lanes[0].end;
     for (const auto& lane: p.lanes) {
-        if (!lane.valid) throw std::runtime_error("Nonfinite integer expert result");
+        if (!lane.valid) throw std::invalid_argument("Nonfinite integer expert result");
         first=std::min(first,lane.begin);
         last=std::max(last,lane.end);
     }
