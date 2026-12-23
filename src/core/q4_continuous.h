@@ -4,13 +4,7 @@
 class Continuous {
     static constexpr int regions=int(Region::count);
     static constexpr int layers=40;
-    using Cache=moe::ExpertCache;
-    struct Row {
-        alignas(16) ExclusiveExperts::Route route;
-        Cache::OracleRow projection;
-        ResidencyPacket packet;
-        int invalid;
-    };
+    using Row=ExclusiveExperts::OracleBinding;
     struct Event {
         cudaEvent_t e=nullptr;
         Event() { CUDA_CHECK_THROW(cudaEventCreateWithFlags(&e,cudaEventDisableTiming)); }
@@ -28,7 +22,7 @@ class Continuous {
     const int width;
     const bool advance;
     const bool outside;
-    PinnedHostPool host{sizeof(Row)*layers};
+    PinnedHostPool& host;
     Row* mapped=nullptr;
     Row* rows=static_cast<Row*>(host.base());
     std::array<Event,layers> ready, release;
@@ -90,8 +84,9 @@ class Continuous {
         }
     }
 public:
-    explicit Continuous(int n) : width(n), advance(Forecast::knob("BW18_ADVANCE",0,0,1)!=0),
-                                outside(Forecast::knob("BW18_OUTSIDE",0,0,1)!=0) {
+    Continuous(int n,PinnedHostPool& pool) : width(n), advance(Forecast::knob("BW18_ADVANCE",0,0,1)!=0),
+                                outside(Forecast::knob("BW18_OUTSIDE",0,0,1)!=0),host(pool) {
+        if (host.capacity()!=sizeof(Row)*layers) throw std::logic_error("Bad continuous host allocation");
         if ((!advance && width>2) || Forecast::option("BW161_DESCRIPTOR")!="1" ||
             Forecast::option("BW17_SCATTER")!="early")
             throw std::invalid_argument("Continuous Oracle needs descriptor + early; widths above two require advance");
@@ -188,7 +183,6 @@ public:
         // The visibility fence covers all records, scores and error words.
         // No slot or mapped row is reused until this completion.
         QSA_RANGE("wave18.validate");
-        CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
         auto& f=experts.oracle_plan();
         for (int l=0;l<layers;++l) {
             const auto& r=rows[l];

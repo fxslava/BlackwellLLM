@@ -33,6 +33,15 @@ public:
         std::array<float,8> scores;
     };
     static_assert(std::is_trivially_copyable_v<Route> && sizeof(Route) == 16*sizeof(float));
+    struct OracleBinding {
+        alignas(16) Route route;
+        moe::ExpertCache::OracleRow projection;
+        ResidencyPacket packet;
+        int invalid;
+    };
+    static size_t oracle_pinned() {
+        return Forecast::option("BW18_LAYERS").empty() ? 0 : sizeof(OracleBinding)*40;
+    }
     struct Routes {
         static constexpr int capacity = 8*1024;
         std::array<int,capacity> selected, order;
@@ -57,6 +66,7 @@ private:
         Routes routes;
         PinnedHostPool route;
         PinnedHostPool projection;
+        PinnedHostPool oracle_rows{oracle_pinned()};
         DeviceBuffer<BankGroup> provisional;
         DeviceBuffer<int> directory;
         ResidencyView view{};
@@ -221,10 +231,11 @@ public:
     }
     size_t pinned_bytes() const {
         return cache_.pinned_bytes() + (hybrid_ ? hybrid_->pinned_bytes() : 0)
+             + (batch_ ? batch_->oracle_rows.capacity() : 0)
              + (batch_ ? batch_->flags.capacity() + batch_->route.capacity() + batch_->projection.capacity() : 0);
     }
     static size_t auxiliary_pinned(bool hybrid, bool async_route = false) {
-        return batch_flags*sizeof(int) + (hybrid ? HybridTransport::staging_bytes : 0)
+        return batch_flags*sizeof(int) + oracle_pinned() + (hybrid ? HybridTransport::staging_bytes : 0)
              + (async_route ? sizeof(Route)+Forecast::hidden_bytes()+Wave16::bytes() : 0);
     }
 
@@ -233,6 +244,13 @@ public:
         auto view=batch_->view;
         view.mapped_layer=batch_->mapped_layers.at(layer);
         return view;
+    }
+    PinnedHostPool& oracle_rows() {
+        if (!batch_ || !batch_->oracle_rows.capacity() || !forecast_ || forecast_->mode!="oracle" ||
+            forecast_->h!=2 || forecast_->dry || forecast_->budget!=8 || forecast_->partition ||
+            scatter()!=ScatterPlacement::early || wave_)
+            throw std::logic_error("Missing continuous Oracle bindings");
+        return batch_->oracle_rows;
     }
     Cache& oracle_cache() { return cache_; }
     Forecast& oracle_plan() {

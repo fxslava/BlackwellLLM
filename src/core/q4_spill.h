@@ -51,7 +51,8 @@ class SpillStore {
         const size_t dirty = size_t(stride)*layers*bytes;
         const size_t count = size_t(n)*layers;
         const size_t sealed = count*bytes;
-        const size_t descriptor = n*sizeof(kv::PageView);
+        const auto* window=std::getenv("BW18_LAYERS");
+        const size_t descriptor = n*sizeof(kv::PageView)*(window && *window ? layers : 1);
         const size_t upload = (std::min)(block,n)*bytes;
         // Reserve metadata for the maximum physical pool once. Resizing
         // changes only whole device blocks, never the pinned or host charge.
@@ -89,7 +90,10 @@ class SpillStore {
     PinnedHostPool dirty_, upload_, packed_, table_, ids_;
     const kv::PageView* mapped_descriptors_ = nullptr;
     // Keep host descriptor rows separate while a graph spans KV layers.
-    size_t descriptor_offset(int layer) const { return table_.capacity()>l_.descriptor ? size_t(layer)*l_.pages : 0; }
+    size_t descriptor_offset(int layer) const {
+        if (layer<0 || layer>=layers) throw std::logic_error("Invalid descriptor layer");
+        return table_.capacity()>size_t(l_.pages)*sizeof(kv::PageView) ? size_t(layer)*l_.pages : 0;
+    }
     std::vector<Page> pages_;
     std::vector<Replica> owners_{size_t(max_slots)};
     std::vector<DeviceBuffer<unsigned char>> blocks_;
@@ -319,7 +323,7 @@ public:
     SpillStore(int capacity, size_t slots, bool async)
         : l_(plan(capacity,slots)),async_(async),
           ring_(l_.dirty),fallback_(support),dirty_(l_.dirty),upload_(l_.upload),
-          packed_(support),table_(l_.descriptor*(std::getenv("BW18_LAYERS") ? layers : 1)),ids_(size_t(slice)*ranks*sizeof(int)),
+          packed_(support),table_(l_.descriptor),ids_(size_t(slice)*ranks*sizeof(int)),
           pages_(layers*l_.pages),selected_(l_.pages) {
         if (const char* flag = std::getenv("BW161_DESCRIPTOR"); flag && std::strcmp(flag,"1")==0) {
             void* ptr = nullptr;
@@ -410,7 +414,8 @@ public:
     // same router/readback fences that allow the asynchronous copy source
     // to be reused. No wait changes and no graph updates on replay.
     bool continuous_prefix(int position, kv::PageView* table) {
-        if (!mapped_descriptors_ || !descriptor_offset(1) || position>=2048 ||
+        if (!active_ || sealed_ || position!=position_ || position<0 || end_!=position+1 || !table ||
+            !mapped_descriptors_ || !descriptor_offset(1) || position>=2048 ||
             trace_.is_open() || groups_.is_open() || pending_>=0) return false;
         // A missing page needs the original selection/readback and eviction
         // protocol. Check every layer before making any reservation.

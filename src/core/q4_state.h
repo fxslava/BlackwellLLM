@@ -5,6 +5,7 @@
 #include "q4_cache.h"
 #include "q4_decoder.h"
 #include "q4_ngram.h"
+#include <type_traits>
 
 namespace blackwell::qwen4 {
 
@@ -116,20 +117,22 @@ public:
 
     // One callback runs all layers of one token. A throw rolls back the
     // entire chunk, including earlier tokens. No partial position is exposed.
-    template<class Step>
-    void run(std::span<const uint32_t> ids, Step&& step, kv::Phase phase = kv::Phase::prefill) {
+    template<class Step,class Validate=std::nullptr_t>
+    void run(std::span<const uint32_t> ids, Step&& step, kv::Phase phase = kv::Phase::prefill,
+             Validate validate=nullptr) {
         transaction(ids,[&](int start) {
             for (size_t i = 0; i < ids.size(); ++i) {
                 step(i, start + static_cast<int>(i));
                 advance_ple();
             }
-        },phase);
+        },phase,validate);
     }
 
     void advance_ple() { phase_ ^= 1; }
 
-    template<class Tile>
-    void transaction(std::span<const uint32_t> ids, Tile&& tile, kv::Phase phase) {
+    template<class Tile,class Validate=std::nullptr_t>
+    void transaction(std::span<const uint32_t> ids, Tile&& tile, kv::Phase phase,
+                     Validate validate=nullptr) {
         if (!valid_ || active_) throw std::logic_error("Unavailable Q4 state");
         for (auto id : ids) if (id >= 248320) throw std::out_of_range("Q4 token");
         cursor_.begin(ids.size());
@@ -145,6 +148,9 @@ public:
                                                 cudaMemcpyDeviceToDevice, nullptr));
             if (cache_) cache_->seal();
             CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
+            // Validate mapped rows at the existing terminal fence, before
+            // publishing either KV or the pending recurrent plane.
+            if constexpr (!std::is_same_v<Validate,std::nullptr_t>) validate();
             if (cache_) cache_->commit();
             cursor_.finish_layer(0); // whole chunk is the sole commit unit
             std::swap(live_, pending_);

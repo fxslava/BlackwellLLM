@@ -44,7 +44,7 @@ class NativeGraphs {
     };
 
 public:
-    NativeGraphs(unsigned mask, const int* position, const float* first, int* mirror = nullptr, unsigned fusion = 0)
+    NativeGraphs(unsigned mask, const int* position, const float* first, int* mirror = nullptr, unsigned fusion = 0, ExclusiveExperts* experts = nullptr)
         : mask_(mask), fusion_(fusion), position_(position), mirror_(mirror), first_(first) {
         const auto mode = Forecast::option("BW17_DMA");
         const auto submission = Forecast::option("BW18_ORDER");
@@ -67,9 +67,9 @@ public:
         }
         const auto width=Forecast::knob("BW18_LAYERS",0,1,39);
         if (width) {
-            if (mask!=31 || fusion!=7095 || dma_)
+            if (mask!=31 || fusion!=7095 || dma_ || !experts || !mirror)
                 throw std::invalid_argument("BW18_LAYERS requires max14 without DMA graphs");
-            continuous_=std::make_unique<Continuous>(int(width));
+            continuous_=std::make_unique<Continuous>(int(width),experts->oracle_rows());
         }
         size_t total;
         CUDA_CHECK_THROW(cudaMemGetInfo(&before_,&total));

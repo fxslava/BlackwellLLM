@@ -848,7 +848,7 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
     }
 
     if (continuous && !building)
-        continuous->begin(state.cache()->continuous_prefix(p),p);
+        continuous->begin(state.cache() && state.cache()->continuous_prefix(p),p);
     for (; step.layer < 40; ++step.layer) {
         QSA_RANGE("QSA.layer");
         if (stop.stop_requested()) throw OperationCancelled("Cancelled Q4 layer");
@@ -934,7 +934,6 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
             step.prefix({});
             step.project({{},"lm_head"},mixed,tmp.free.data(),Step::V,H,1,stream);
         });
-        if (continuous && !building) continuous->validate(experts,stop);
         return tmp.free.data();
     }
     if (building) return nullptr;

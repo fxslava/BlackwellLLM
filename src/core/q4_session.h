@@ -69,7 +69,7 @@ private:
             throw std::logic_error("Unsupported graph session");
         auto graphs = std::make_unique<decoder_detail::NativeGraphs>(mask,
             reinterpret_cast<int*>(rows_.get()+row),state_.recurrent(0),
-            (mask & 16) ? experts.route_mirror() : nullptr,fusion);
+            (mask & 16) ? experts.route_mirror() : nullptr,fusion,&experts);
         const uint32_t dummy = 0;
         state_.bind_planes([&] {
             graphs->select(state_.recurrent(0));
@@ -253,10 +253,19 @@ public:
             } else state_.run(ids, [&](size_t i, int p) {
                 check();
                 experts.begin_token(sequence_);
-                result = forward_tile(ids.subspan(i,1), p, state_, experts, weights, weight_key_, rows_.get() + i*row,
-                                     scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop, group_, native_small, graphs);
-                check();
-            },phase);
+                try {
+                    result = forward_tile(ids.subspan(i,1), p, state_, experts, weights, weight_key_, rows_.get() + i*row,
+                                         scale, {scratch_.get(), scratch_.count()}, trace, wait, arithmetic_, stop, group_, native_small, graphs);
+                    check();
+                } catch (...) {
+                    // A partial window can own KV pages on the private FIFO.
+                    // Drain it before transaction() invokes cache.cancel().
+                    if (graphs && graphs->continuous()) graphs->continuous()->drain();
+                    throw;
+                }
+            },phase,[&] {
+                if (graphs && graphs->continuous()) graphs->continuous()->validate(experts,stop);
+            });
         } catch (...) {
             auto error = std::current_exception();
             if (producer.valid()) {
