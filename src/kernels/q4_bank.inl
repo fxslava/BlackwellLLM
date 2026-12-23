@@ -242,13 +242,20 @@ __global__ void residency_lookup(ResidencyView v, const __grid_constant__ BankGr
 // Independent adaptation of Magnitude's routed_stage_host.cu strategy.
 // One row per selected record. The compact table is produced by GPU lookup.
 // Keep multiple aligned transactions in flight before retiring to VRAM.
-template<int Depth, bool Streaming>
-__global__ void sm_stage_host(const DeliveryStage* stage) {
+template<int Depth, bool Streaming, bool Measure=false>
+__global__ void sm_stage_host(const DeliveryStage* stage, unsigned long long* stamp) {
     constexpr int n=1769504/sizeof(uint4);
     if (blockIdx.y>=stage->count) return;
     const auto* src=reinterpret_cast<const uint4*>(stage->src[blockIdx.y]);
     auto* dst=reinterpret_cast<uint4*>(stage->dst[blockIdx.y]);
     const int stride=gridDim.x*blockDim.x;
+    if constexpr (Measure) {
+        if (!blockIdx.x && !blockIdx.y && !threadIdx.x) {
+            unsigned long long now;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now) :: "memory");
+            *stamp=now;
+        }
+    }
     for (int i=blockIdx.x*blockDim.x+threadIdx.x; i<n; i+=Depth*stride) {
         uint4 row[Depth];
         #pragma unroll
@@ -430,7 +437,7 @@ cudaError_t lookup_residency(ResidencyView view, BankGroup group, const int* ids
 cudaError_t run_delivery(ResidencyView view, cudaStream_t stream) noexcept {
     const auto* g=view.group;
     if (view.delivery==Delivery::sm || view.delivery==Delivery::adaptive)
-        sm_stage_host<4,false><<<dim3(64,8),256,0,stream>>>(view.stage);
+        sm_stage_host<4,false><<<dim3(64,8),256,0,stream>>>(view.stage,nullptr);
     if (view.delivery==Delivery::sm || view.delivery==Delivery::dma) return run_residents(g,stream);
     mapped_expert_scales<<<dim3(scales_per/256,8),256,0,stream>>>(g);
     early_quantize<false><<<dim3(H/512,8,2),256,0,stream>>>(g);
