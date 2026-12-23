@@ -7,6 +7,7 @@
 #include "kernels/q4_ple.cuh"
 #include "kernels/q4_portable.cuh"
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -438,8 +439,17 @@ TEST_F(Q4BankCuda, GpuResidencyMatchesOrderedDecodeAndPropagatesEarlyErrors) {
         std::memset(packet,0xcc,sizeof(*packet));
         if (!view.directory) {
             std::fill_n(projected,256,-1);
-            for (int i=0;i<n;++i)
-                if (hits & (1u<<i)) projected[ids[i]]=slot[i];
+            int free=0;
+            const auto path=delivery_path(view.delivery,n-std::popcount(hits));
+            for (int i=0;i<n;++i) {
+                if (hits & (1u<<i)) projected[view.stage ? i : ids[i]]=slot[i];
+                else if (path==Delivery::sm || path==Delivery::direct) {
+                    // Poison every missing VRAM copy. SM must overwrite it.
+                    // Direct must produce valid results without consuming it.
+                    projected[256+free++]=slot[i];
+                    ASSERT_EQ(cudaSuccess,cudaMemsetAsync(slots.d_ptr+slot[i]*R::stride,0,R::stride,stream));
+                }
+            }
         }
         if (bad>=0) {
             const auto offset=slot[bad]*R::stride+R::packed+R::scales-1;
@@ -449,9 +459,10 @@ TEST_F(Q4BankCuda, GpuResidencyMatchesOrderedDecodeAndPropagatesEarlyErrors) {
         ASSERT_EQ(cudaSuccess,cudaMemsetAsync(g.invalid,0,sizeof(int),stream));
         ASSERT_EQ(cudaSuccess,cudaMemsetAsync(lookup.invalid,0xff,sizeof(int),stream));
         ASSERT_EQ(cudaSuccess,lookup_residency(view,lookup,ranks.d_ptr,layer,stream));
-        ASSERT_EQ(cudaSuccess,run_residents(view.group,stream));
-        // All hits leave just the sticky check and ordered scatter.
-        const unsigned terminal=255u^hits;
+        ASSERT_EQ(cudaSuccess,run_delivery(view,stream));
+        // All hits or a direct mapped group leave only the sticky check and scatter.
+        const bool direct=delivery_path(view.delivery,n-std::popcount(hits))==Delivery::direct;
+        const unsigned terminal=direct ? 0u : (255u^hits);
         ASSERT_EQ(cudaSuccess,native.replay(g,terminal,true,order.data(),scores,routed,stream,early.d_ptr));
         ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(stream));
         EXPECT_EQ(packet->hits,hits);
@@ -517,6 +528,38 @@ TEST_F(Q4BankCuda, GpuResidencyMatchesOrderedDecodeAndPropagatesEarlyErrors) {
     std::vector<int> actual;
     directory.download(actual);
     EXPECT_EQ(actual,expected);
+
+    // Reindex the same sorted expert records to a small contiguous host bank.
+    PinnedHostPool host(n*R::stride);
+    void* mirror=nullptr;
+    ASSERT_EQ(cudaSuccess,cudaHostGetDevicePointer(&mirror,host.base(),0));
+    CudaVector<DeliveryStage> stage(1);
+    view.mapped_layer=static_cast<const uint8_t*>(mirror);
+    view.directory=nullptr;
+    view.stage=stage.d_ptr;
+    std::vector<int> top(n);
+    for (int i=0;i<n;++i) {
+        top[order[i]]=i;
+        std::memcpy(static_cast<uint8_t*>(host.base())+i*R::stride,bytes.data()+slot[i]*R::stride,R::stride);
+    }
+    ranks.upload(top);
+    for (auto mode:{Delivery::sm,Delivery::direct,Delivery::adaptive,Delivery::promote}) {
+        view.delivery=mode;
+        for (unsigned hits:{0u,0x80u,0x21u,0x49u,0xaau,0xd3u,0x7eu,0xfeu,255u}) {
+            slots.upload(bytes);
+            ASSERT_EQ(cudaSuccess,cudaStreamSynchronize(nullptr));
+            ASSERT_NO_FATAL_FAILURE(run(hits));
+        }
+    }
+    auto& scale=static_cast<uint8_t*>(host.base())[7*R::stride+R::packed+R::scales-1];
+    const auto saved=scale;
+    for (auto mode:{Delivery::sm,Delivery::direct}) {
+        view.delivery=mode;
+        scale=0;
+        ASSERT_NO_FATAL_FAILURE(run(0x7f,0,7));
+        scale=saved;
+        ASSERT_NO_FATAL_FAILURE(run(0x7f));
+    }
 }
 
 TEST_F(Q4BankCuda, RaggedExpertTailsAndStickyFailure) {
