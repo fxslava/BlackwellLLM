@@ -6,8 +6,8 @@ class Continuous {
     static constexpr int layers=40;
     using Cache=moe::ExpertCache;
     struct Row {
-        Cache::OracleRow projection;
         alignas(16) ExclusiveExperts::Route route;
+        Cache::OracleRow projection;
         ResidencyPacket packet;
         int invalid;
     };
