@@ -488,7 +488,7 @@ struct Step {
             tmp.take<int>(8);
             tmp.take(H);
             auto* error = tmp.take<int>(ExclusiveExperts::batch_flags);
-            check(lookup_residency(experts.residency(),decode_bank(x,tmp,error),m.ids,layer,stream));
+            check(lookup_residency(experts.residency(layer),decode_bank(x,tmp,error),m.ids,layer,stream));
         }
         if (graphs && graphs->fused(64)) {
             // The mapped mirror already contains unrounded probabilities.
@@ -537,7 +537,7 @@ struct Step {
         const bool gpu_hits = graphs && graphs->fused(512);
         const bool ahead = graphs && graphs->fused(256);
         const auto residents = [&](cudaStream_t stream) {
-            check(run_residents(experts.residency().group,stream));
+            check(run_delivery(experts.residency(layer),stream));
         };
         auto* wave=gpu_hits ? experts.wave16() : nullptr;
         const bool host_route=wave && wave->routing;

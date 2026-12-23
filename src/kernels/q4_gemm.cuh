@@ -111,6 +111,20 @@ struct ResidencyPacket {
     unsigned hits, count;
     int missing[8]; // compact indices into slots
 };
+// Captured once per layer. Lookup publishes the compact pairs in device
+// memory before the producer FIFO may read mapped weights.
+enum class Delivery : int { dma, sm, direct, adaptive, promote };
+__host__ __device__ inline Delivery delivery_path(Delivery mode, int misses) {
+    if (!misses) return Delivery::dma;
+    if (mode == Delivery::adaptive)
+        return misses==1 ? Delivery::direct : misses<=3 ? Delivery::sm : Delivery::dma;
+    return mode==Delivery::promote ? Delivery::direct : mode;
+}
+struct DeliveryStage {
+    const uint8_t* src[8];
+    uint8_t* dst[8];
+    int count;
+};
 struct ResidencyView {
     const int* projected;
     int* directory; // optional GPU-maintained inverse map
@@ -118,9 +132,13 @@ struct ResidencyView {
     const uint8_t* base;
     int capacity;
     BankGroup* group;
+    Delivery delivery = Delivery::dma;
+    const uint8_t* mapped_layer = nullptr;
+    DeliveryStage* stage = nullptr;
 };
 cudaError_t lookup_residency(ResidencyView view, BankGroup group, const int* ids,
                              int layer, cudaStream_t stream) noexcept;
+cudaError_t run_delivery(ResidencyView view, cudaStream_t stream) noexcept;
 cudaError_t run_residents(const BankGroup* group, cudaStream_t stream) noexcept;
 
 // One private device binding per compute stream. Each resident launch must

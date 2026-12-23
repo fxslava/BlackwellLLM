@@ -170,6 +170,7 @@ __global__ void decode_scatter(const float* down, DecodeRanks order, const float
 // Single CTA. A new token reseeds the optional device directory from
 // all projected tags. Subsequent layers apply only the preceding eight
 // reservations. Distinct slots and all-hit reservation exclude conflicts.
+template<bool Deliver>
 __global__ void residency_lookup(ResidencyView v, const __grid_constant__ BankGroup g,
                                  const int* ids, int layer) {
     const int lane = threadIdx.x;
@@ -194,6 +195,26 @@ __global__ void residency_lookup(ResidencyView v, const __grid_constant__ BankGr
     // Convert rank order to ascending ID order for the ordered scatter.
     const unsigned sorted = __reduce_or_sync(255,hit ? 1u<<row : 0u);
     const unsigned prior = __popc(sorted & ((1u<<row)-1));
+    constexpr size_t stride=1769504;
+    const int misses=8-__popc(mask);
+    bool mapped=false;
+    const uint8_t* src=nullptr;
+    if constexpr (Deliver) {
+        const auto path=delivery_path(v.delivery,misses);
+        mapped=path==Delivery::direct;
+        if (!lane) v.stage->count=path==Delivery::sm ? misses : 0;
+        // Invalid IDs are rejected at the existing host validation fence.
+        // Never allow them to escape the mapped layer, even speculatively.
+        if (!hit) {
+            src=v.mapped_layer+size_t(unsigned(id)<256 ? id : 0)*stride;
+            if (path==Delivery::sm) {
+                const auto i=row-prior;
+                const int target=v.projected[256+i];
+                v.stage->src[i]=src;
+                v.stage->dst[i]=const_cast<uint8_t*>(v.base)+size_t(target)*stride;
+            }
+        }
+    }
     v.packet->slots[row] = hit ? slot : -1;
     if (!hit) v.packet->missing[row-prior] = row;
     if (!lane) {
@@ -201,7 +222,7 @@ __global__ void residency_lookup(ResidencyView v, const __grid_constant__ BankGr
         v.packet->count = 8-__popc(mask);
         *g.invalid = 0;
         auto& dst = *v.group;
-        dst.count = __popc(sorted);
+        dst.count = mapped ? 8 : __popc(sorted);
         dst.invalid = g.invalid;
         dst.input = g.input;
         dst.down = g.down;
@@ -209,13 +230,48 @@ __global__ void residency_lookup(ResidencyView v, const __grid_constant__ BankGr
         dst.gate_up = g.gate_up;
         dst.scales = g.scales;
     }
-    if (hit) {
-        auto& entry = v.group->experts[prior];
+    if (hit || mapped) {
+        auto& entry = v.group->experts[mapped ? row : prior];
         entry.end = row+1;
-        entry.record = v.base + size_t(slot)*1769504;
+        entry.record = hit ? v.base + size_t(slot)*stride : src;
         const auto* factors = reinterpret_cast<const float*>(entry.record+3*H*I/2+scales_per);
         for (int j=0; j<6; ++j) entry.factors[j] = factors[j];
     }
+}
+
+// Independent adaptation of Magnitude's routed_stage_host.cu strategy.
+// One row per selected record. The compact table is produced by GPU lookup.
+// Keep multiple aligned transactions in flight before retiring to VRAM.
+template<int Depth, bool Streaming>
+__global__ void sm_stage_host(const DeliveryStage* stage) {
+    constexpr int n=1769504/sizeof(uint4);
+    if (blockIdx.y>=stage->count) return;
+    const auto* src=reinterpret_cast<const uint4*>(stage->src[blockIdx.y]);
+    auto* dst=reinterpret_cast<uint4*>(stage->dst[blockIdx.y]);
+    const int stride=gridDim.x*blockDim.x;
+    for (int i=blockIdx.x*blockDim.x+threadIdx.x; i<n; i+=Depth*stride) {
+        uint4 row[Depth];
+        #pragma unroll
+        for (int j=0;j<Depth;++j) {
+            const int k=i+j*stride;
+            if (k<n) row[j]=Streaming ? __ldcs(src+k) : src[k];
+        }
+        #pragma unroll
+        for (int j=0;j<Depth;++j) {
+            const int k=i+j*stride;
+            if (k<n) dst[k]=row[j];
+        }
+    }
+}
+
+// Reuse the production bank arithmetic, with explicit symbols for profiling.
+// For adaptive launches these may also cover an all-VRAM resident phase.
+__global__ void mapped_expert_scales(const BankGroup* g) {
+    if (blockIdx.y<g->count) expand_scales(*g);
+}
+template<bool Down>
+__global__ void mapped_expert_project(const BankGroup* g) {
+    if (blockIdx.y<g->count) project_rows<Down,true,Down>(*g,g->count);
 }
 
 __global__ void early_scales(const BankGroup* g) {
@@ -365,7 +421,22 @@ cudaError_t DecodeGraph::initialize(cudaStream_t stream) noexcept {
 
 cudaError_t lookup_residency(ResidencyView view, BankGroup group, const int* ids,
                              int layer, cudaStream_t stream) noexcept {
-    residency_lookup<<<1,256,0,stream>>>(view,group,ids,layer);
+    if (view.delivery!=Delivery::dma) {
+        if (!view.mapped_layer || !view.stage || view.directory) return cudaErrorInvalidValue;
+        residency_lookup<true><<<1,256,0,stream>>>(view,group,ids,layer);
+    } else residency_lookup<false><<<1,256,0,stream>>>(view,group,ids,layer);
+    return cudaGetLastError();
+}
+cudaError_t run_delivery(ResidencyView view, cudaStream_t stream) noexcept {
+    const auto* g=view.group;
+    if (view.delivery==Delivery::sm || view.delivery==Delivery::adaptive)
+        sm_stage_host<4,false><<<dim3(64,8),256,0,stream>>>(view.stage);
+    if (view.delivery==Delivery::sm || view.delivery==Delivery::dma) return run_residents(g,stream);
+    mapped_expert_scales<<<dim3(scales_per/256,8),256,0,stream>>>(g);
+    early_quantize<false><<<dim3(H/512,8,2),256,0,stream>>>(g);
+    mapped_expert_project<false><<<dim3(I/8,8,2),128,0,stream>>>(g);
+    early_quantize<true><<<dim3(I/512,8),256,0,stream>>>(g);
+    mapped_expert_project<true><<<dim3(H/8,8),128,0,stream>>>(g);
     return cudaGetLastError();
 }
 cudaError_t run_residents(const BankGroup* g, cudaStream_t stream) noexcept {

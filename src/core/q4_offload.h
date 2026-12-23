@@ -39,8 +39,9 @@ public:
         std::array<float,capacity> probabilities;
     };
 
-    static constexpr size_t projection_bytes(unsigned mask) {
-        return mask & 512 ? sizeof(ResidencyPacket)+256*sizeof(int)*(mask&1024 ? 40 : 1) : 0;
+    static size_t projection_bytes(unsigned mask) {
+        const size_t extra=Forecast::option("BW161_DELIVERY").empty() ? 0 : 8*sizeof(int);
+        return mask & 512 ? sizeof(ResidencyPacket)+256*sizeof(int)*(mask&1024 ? 40 : 1)+extra : 0;
     }
 
 private:
@@ -59,6 +60,9 @@ private:
         DeviceBuffer<BankGroup> provisional;
         DeviceBuffer<int> directory;
         ResidencyView view{};
+        DeviceBuffer<DeliveryStage> stage;
+        std::array<const uint8_t*,40> mapped_layers{};
+        std::array<std::bitset<256>,40> recent{};
         cudaEvent_t visible = nullptr;
         std::unique_ptr<DecodeGraph> graph;
         std::unique_ptr<NativeExpertGraphs> native;
@@ -144,6 +148,23 @@ public:
             if (config.routing & 1024) b.directory.allocate(40*256);
             b.view = {reinterpret_cast<int*>(packet+1), b.directory.get(),packet,
                       cache_.projected_base(),int(slots),b.provisional.get()};
+            const auto delivery=Forecast::option("BW161_DELIVERY");
+            if (!delivery.empty()) {
+                if (config.routing!=6656 || !config.direct_budget || !config.async_route ||
+                    !config.native_experts || !config.defer_status || !config.split_decode || config.elastic ||
+                    wave_ || (forecast_ && forecast_->mode!="baseline"))
+                    throw std::invalid_argument("Wave 16.1 delivery requires pinned max14 without prediction or CPU");
+                if (delivery=="direct") b.view.delivery=Delivery::direct;
+                else if (delivery=="sm") b.view.delivery=Delivery::sm;
+                else if (delivery=="adaptive") b.view.delivery=Delivery::adaptive;
+                else if (delivery=="promote") b.view.delivery=Delivery::promote;
+                else throw std::invalid_argument("Invalid BW161_DELIVERY");
+                b.stage.allocate(1);
+                b.view.stage=b.stage.get();
+                for (size_t i=0;i<40;++i) b.mapped_layers[i]=cache_.mapped_layer(i);
+                std::fprintf(stderr,"[expert-delivery] mode=%s stage_bytes=%zu updates=0\n",
+                             delivery.c_str(),b.stage.size_bytes());
+            }
         }
         if (config.native_experts) {
             size_t before, after, total;
@@ -191,9 +212,11 @@ public:
              + (async_route ? sizeof(Route)+Forecast::hidden_bytes()+Wave16::bytes() : 0);
     }
 
-    ResidencyView residency() const {
+    ResidencyView residency(int layer=0) const {
         if (!batch_ || !batch_->view.group) throw std::logic_error("Missing GPU residency binding");
-        return batch_->view;
+        auto view=batch_->view;
+        view.mapped_layer=batch_->mapped_layers.at(layer);
+        return view;
     }
     Wave16* wave16() const { return wave_.get(); }
     int gate_horizon() const {
@@ -214,7 +237,11 @@ public:
     }
     void project_layer(size_t layer) {
         auto* packet = static_cast<ResidencyPacket*>(batch_->projection.base());
-        cache_.project_layer(reinterpret_cast<int*>(packet+1),layer,batch_->view.directory!=nullptr);
+        auto* projected=reinterpret_cast<int*>(packet+1);
+        const auto mode=batch_->view.delivery;
+        if (mode==Delivery::sm || mode==Delivery::adaptive)
+            cache_.stage_destinations({projected+256,mode==Delivery::sm ? 8u : 3u});
+        cache_.project_layer(projected,layer,batch_->view.directory!=nullptr);
     }
     const ResidencyPacket* check_projection(size_t layer, const std::array<int,8>& sorted) const {
         if (wave_ && wave_->routing) {
@@ -234,6 +261,8 @@ public:
                 throw std::logic_error("Stale GPU slot");
             if (p.slots[i]>=0) {
                 hits |= 1u<<i;
+            } else if (p.missing[miss++]!=i) throw std::logic_error("Bad GPU miss list");
+            if (p.slots[i]>=0 || delivery_path(batch_->view.delivery,p.count)==Delivery::direct) {
                 const auto* scales = factors(layer,sorted[i]);
                 for (int j=0; j<6; j+=2) {
                     const float a = scales[j], b = scales[j+1];
@@ -242,7 +271,6 @@ public:
                         throw std::runtime_error("Invalid resident factors");
                 }
             }
-            else if (p.missing[miss++]!=i) throw std::logic_error("Bad GPU miss list");
         }
         if (p.hits!=hits || p.count!=miss) throw std::logic_error("Bad GPU hit mask");
         return &p;
@@ -350,18 +378,40 @@ public:
             throw std::logic_error("Foreign or malformed projected route");
         if (wave_ && projected) wave_->dispatch(cache_,int(layer),ids,*projected);
         unsigned hits = projected ? projected->hits : 0;
+        const auto mode=batch_->view.delivery;
+        const auto path=projected ? delivery_path(mode,projected->count) : Delivery::dma;
+        unsigned bypass=0;
+        std::span<const int> staged;
+        if (path==Delivery::sm) {
+            staged={reinterpret_cast<const int*>(projected+1)+256,projected->count};
+        } else if (path==Delivery::direct) {
+            bypass=255u^hits;
+        }
+        if (mode==Delivery::promote && projected) {
+            // A second consecutive use triggers asynchronous promotion on
+            // the copy FIFO. The current result still reads mapped memory.
+            auto& previous=batch_->recent.at(layer);
+            std::bitset<256> current;
+            for (size_t i=0;i<ids.size();++i) {
+                if (previous.test(ids[i])) bypass &= ~(1u<<i);
+                current.set(ids[i]);
+            }
+            previous=current;
+        }
         auto first = [&](std::span<const uint8_t* const> records, unsigned mask) {
             hits = mask;
             launch(records,hits,true);
         };
         auto prepare = [&] { setup(hits!=0); fence_inputs(); };
         auto issue = [&](std::span<const uint8_t* const> records) {
-            launch(records,hits,false);
+            // Direct reads finished every row on the producer FIFO.
+            // Reuse the native terminal scatter and its sticky status join.
+            launch(records,path==Delivery::direct ? 255u : hits,false);
             if (!batch_->mapped) copy_status(flags);
         };
         cache_.migrate(layer,ids,stream(),{},stop,{},{},std::ref(prepare),std::ref(issue),std::ref(first),
                        projected ? std::span<const int>(projected->missing,projected->count) : std::span<const int>{},
-                       wave_ && projected ? wave_->mask : 0);
+                       wave_ && projected ? wave_->mask : 0,staged,bypass);
         if (wave_ && projected && !cache_.pending_group()) check_wave();
         if (!cache_.pending_group()) verify_status();
     }
@@ -385,6 +435,7 @@ public:
         if (batch_ && batch_->view.group) CUDA_CHECK_THROW(cudaStreamSynchronize(nullptr));
         if (batch_) CUDA_CHECK_THROW(cudaStreamSynchronize(stream()));
         if (wave_) wave_->cancel();
+        if (batch_ && batch_->view.delivery==Delivery::promote) batch_->recent={};
         if (hybrid_) hybrid_->drain();
         cache_.clear();
         if (forecast_) forecast_->reset();

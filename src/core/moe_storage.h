@@ -182,6 +182,10 @@ public:
     // Single-owner decode only. Snapshot the private projection (the
     // preceding layer can still await its status publication).
     const uint8_t* projected_base() const;
+    const uint8_t* mapped_layer(size_t layer) const;
+    // At most eight unowned destinations. No tag is installed until the
+    // normal grouped consumer has validated the full ordered miss list.
+    void stage_destinations(std::span<int> slots);
     void project_layer(int* dst, size_t layer, bool incremental) const;
     int projected_slot(size_t layer, int id) const;
     uint64_t projected_hit_mask() const noexcept;
@@ -217,7 +221,8 @@ public:
                  std::span<const RowUse> usage = {},
                  const std::function<void()>& after_submit = {},
                  const GroupConsumer& group = {}, const ResidentConsumer& residents = {},
-                 std::span<const int> projected_misses = {}, unsigned cpu_mask = 0);
+                 std::span<const int> projected_misses = {}, unsigned cpu_mask = 0,
+                 std::span<const int> staged = {}, unsigned mapped_mask = 0);
     // Immutable for the entire lifetime of the fixed replicated cache.
     const uint8_t* pinned_replica(size_t layer, int expert) const;
     static constexpr size_t aligned_stride(size_t bytes) {

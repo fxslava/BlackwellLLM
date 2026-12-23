@@ -1061,7 +1061,8 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                           std::stop_token stop, std::span<const uint8_t> row_masks,
                           std::span<const RowUse> usage,
                           const std::function<void()>& after_submit, const GroupConsumer& group,
-                          const ResidentConsumer& residents, std::span<const int> projected_misses, unsigned cpu_mask) {
+                          const ResidentConsumer& residents, std::span<const int> projected_misses, unsigned cpu_mask,
+                          std::span<const int> staged, unsigned mapped_mask) {
     auto& c = *impl_;
     if (!c.migration || c.faulted || c.migration->active || !c.migration->generation)
         throw std::logic_error("MoE: begin a token before migration");
@@ -1096,6 +1097,12 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
     if (cpu_mask && (!fifo_join || !c.direct_bytes || m.leased.any() || (m.config.routing & 1024) ||
                      cpu_mask>255 || std::popcount(cpu_mask)>4))
         throw std::logic_error("CPU ranks require fixed pinned FIFO decode");
+    if ((!staged.empty() || mapped_mask) &&
+        (!fifo_join || !c.direct_bytes || m.leased.any() || (m.config.routing & 1024) ||
+         cpu_mask || mapped_mask>255 || (!staged.empty() &&
+            (staged.size()!=projected_misses.size() || mapped_mask))))
+        throw std::logic_error("Invalid GPU-initiated delivery");
+    const unsigned bypass = cpu_mask | mapped_mask;
     const bool bonus = projected && (m.config.routing & 2048);
     if (projected && (!(m.config.routing & 512) || !after_submit || !group || !early || !m.config.replicate || !m.config.native_experts))
         throw std::logic_error("Invalid projected CPU consumer");
@@ -1203,16 +1210,33 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                         throw std::logic_error("Unordered projected demand");
                     expected |= 1u<<r;
                 }
-                if ((cpu_mask & expected)!=cpu_mask) throw std::logic_error("CPU rank is not a miss");
+                if ((bypass & expected)!=bypass) throw std::logic_error("Bypassed rank is not a miss");
                 if ((expected ^ hit_mask) != (1u<<ids.size())-1)
                     throw std::logic_error("Stale projected demand");
             }
             const auto count = projected_misses.data() ? projected_misses.size() : ids.size();
             for (size_t i = 0; i < count; ++i) {
                 const size_t r = projected_misses.data() ? projected_misses[i] : i;
-                if ((hit_mask | cpu_mask | c.counters.last_late_mask) & (uint64_t{1} << r)) continue;
+                if ((hit_mask | bypass | c.counters.last_late_mask) & (uint64_t{1} << r)) continue;
                 check_cancel();
                 auto& move = m.moves[r];
+                if (!staged.empty()) {
+                    // GPU writes on the producer FIFO. after_submit's input
+                    // event joins the producer before any missing-rank read.
+                    QSA_RANGE("QSA.sm_delivery");
+                    const size_t slot=staged[i];
+                    if (slot>=m.keys.size() || reserved[slot] || m.keys[slot]!=empty_key ||
+                        c.slots[slot].expert>=0)
+                        throw std::logic_error("Stale SM destination");
+                    move.slot=slot;
+                    move.victim=empty_key;
+                    reserved.set(slot);
+                    m.assign_slot(slot,move.key);
+                    c.counters.upload_bytes+=c.stride;
+                    c.counters.direct_bytes+=c.stride;
+                    if (m.config.inject) m.config.inject(FaultPoint::Uploaded,r);
+                    continue;
+                }
                 {
                     QSA_RANGE("QSA.victim");
                     move.slot = m.select_victim(reserved,bonus,0,m.keys.size()-m.dedicated);
@@ -1281,7 +1305,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 move.slot = m.select(move.key);
                 move.victim = m.keys[move.slot];
             }
-            if (cpu_mask & (1u<<r)) {
+            if (bypass & (1u<<r)) {
                 if (bonus) m.policy.touch_decode(move.key,false);
                 else m.policy.touch(move.key);
                 continue;
@@ -1339,7 +1363,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             group(records);
             cudaEvent_t done = nullptr;
             for (size_t r = 0; r < kBatch; ++r) {
-                if (cpu_mask & (1u<<r)) continue;
+                if (bypass & (1u<<r)) continue;
                 done = c.slots[m.moves[r].slot].last_use.value;
                 CUDA_CHECK_THROW(cudaEventRecord(done,compute));
                 if (m.config.inject) m.config.inject(FaultPoint::Consumed,r);
@@ -1348,7 +1372,13 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
                 // All reads, scatters and the pinned status copy precede this
                 // record. The legacy continuation may only consume provisional
                 // output after it. Keep the queue and cache projection private.
-                m.pending_cpu = cpu_mask; // at least four GPU readers own the common join
+                // All eight ranks can read immutable host memory. Borrow
+                // the unused first upload event as the common join in that case.
+                if (!done) {
+                    done=m.moves[0].ready.value;
+                    CUDA_CHECK_THROW(cudaEventRecord(done,compute));
+                }
+                m.pending_cpu = bypass;
                 CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr,done,0));
                 m.pending_handles = handles;
                 m.pending_hits = hit_mask;
@@ -1387,7 +1417,7 @@ void ExpertCache::migrate(size_t layer, std::span<const int> ids, cudaStream_t c
             }
             continue;
         }
-        if (cpu_mask & (1u<<r)) { ++c.counters.misses; continue; }
+        if (bypass & (1u<<r)) { ++c.counters.misses; continue; }
         if (m.moves[r].victim != empty_key && m.moves[r].victim != m.moves[r].key)
             c.counters.last_victim_plus_one[r] = m.moves[r].victim + 1;
         if (hit_mask & (uint64_t{1} << r)) ++c.counters.hits;
@@ -1444,6 +1474,43 @@ const uint8_t* ExpertCache::projected_base() const {
         !c.device.get() || c.count!=256 || c.host.size()!=40*256)
         throw std::logic_error("Invalid fixed expert projection");
     return c.device.get();
+}
+
+const uint8_t* ExpertCache::mapped_layer(size_t layer) const {
+    (void)projected_base();
+    if (layer>=40) throw std::logic_error("Invalid mapped expert layer");
+    void* device=nullptr;
+    CUDA_CHECK_THROW(cudaHostGetDevicePointer(&device,impl_->host[layer*256]->data.get(),0));
+    if (!device) throw std::logic_error("Unmapped expert layer");
+    return static_cast<const uint8_t*>(device);
+}
+
+void ExpertCache::stage_destinations(std::span<int> slots) {
+    auto& c=*impl_;
+    (void)projected_base();
+    auto& m=*c.migration;
+    if (slots.size()>kBatch || !m.config.replicate || m.leased.any() || m.dedicated ||
+        m.poisoned || (m.active && !m.pending) || m.keys.size()<2*kBatch)
+        throw std::logic_error("Invalid staging pool");
+    // Reserve BEFORE projection. Streaming banks are excluded while active.
+    // Prior groups use the same producer FIFO and already enqueued the
+    // terminal wait. Keep every pending slot out of the free set as well.
+    Migration::Reserved reserved;
+    if (m.pending)
+        for (const auto& move:m.moves)
+            if (move.slot<m.keys.size()) reserved.set(move.slot);
+    for (auto& index:slots) {
+        const auto i=m.select_victim(reserved,true);
+        reserved.set(i);
+        if (m.keys[i]!=empty_key) {
+            if (m.policy.protected_now(m.keys[i])) ++c.counters.soft_evictions;
+            m.assign_slot(i,empty_key);
+            c.slots[i].expert=-1;
+            --c.counters.device_experts;
+            ++c.counters.evictions;
+        }
+        index=int(i);
+    }
 }
 
 void ExpertCache::project_layer(int* dst, size_t layer, bool incremental) const {
@@ -1660,6 +1727,8 @@ void ExpertCache::clear() {
     if (pending_group()) {
         // Replica-only. drain_slots waits for all last-use records before
         // discarding both maps, including projected but unpublished keys.
+        if (cache.migration->pending_cpu==255)
+            CUDA_CHECK_THROW(cudaEventSynchronize(cache.migration->pending));
         cache.migration->pending=nullptr;
         cache.migration->active=false;
     }
