@@ -200,7 +200,11 @@ public:
         spill_->capture_append(layer,k,v,position,stream);
     }
 
-    // The second graph binds only the persistent page table and invalid word.
+    void capture_descriptors(const int* position, cudaStream_t stream) {
+        spill_->capture_descriptors(table_.get(),position,stream);
+    }
+
+    // The second graph binds stable device and optional mapped tables.
     // Resolve page payloads anew, then launch behind the original upload wait.
     template<class Launch>
     bool decode_attention(size_t layer, int position, const float* q, const int* ids,
@@ -213,7 +217,7 @@ public:
             return true;
         }
         op.pages.count = describe(layer,position);
-        if (prefix && spill_->resident_prefix(int(layer),op,table_.get())) {
+        if (prefix && spill_->resident_prefix(int(layer),op,table_.get(),true)) {
             QSA_RANGE("QSA.kv_service");
             launch(op);
             return true;
@@ -222,7 +226,7 @@ public:
         spill_->attend(int(layer),op,table_.get(),[&](PagedAttention sparse,float*) {
             launch(sparse);
             launched = true;
-        });
+        },true);
         // The ordered overflow gather already wrote out if no callback ran.
         return launched;
     }

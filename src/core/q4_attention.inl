@@ -109,6 +109,7 @@ void graph_full(const float* x, float* result, Scratch tmp) const {
     const bool projected = cache->decode_attention(layer/4,position,q,ids,gate,out,building,graphs->fused(128),
         [&](PagedAttention op) {
             graphs->run(Region::attentionOut,layer,[&](cudaStream_t stream) {
+                cache->capture_descriptors(pos,stream);
                 decode_pointed(op,compact,pos,stream);
                 check(cudaGetLastError());
                 project({base,"o_proj"},out,result,H,4096,1,stream);

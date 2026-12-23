@@ -101,6 +101,7 @@ TEST_F(Q4Spill, LazyBackingCrossBlockCancelAndRetry) {
 TEST_F(Q4Spill, ResidentPrefixRequiresHitsAndPreservesOpenPageOnRetry) {
     SpillStore store(48,10,true);
     CudaVector<kv::PageView> table(2);
+    CudaVector<int> position(1);
     CudaVector<int> ids(2051);
     std::vector<int> selected(2051,-1);
     std::iota(selected.begin(),selected.begin()+17,0);
@@ -117,6 +118,7 @@ TEST_F(Q4Spill, ResidentPrefixRequiresHitsAndPreservesOpenPageOnRetry) {
     commit();
     for (int pass=0;pass<4;++pass) {
         const int pos = pass==0 ? 16 : pass==3 ? 18 : 17;
+        position.upload(std::vector<int>{pos});
         store.begin(pos,1);
         for (int l=0;l<10;++l) {
             store.prefetch(l);
@@ -124,10 +126,11 @@ TEST_F(Q4Spill, ResidentPrefixRequiresHitsAndPreservesOpenPageOnRetry) {
             CUDA_CHECK_THROW(cudaMemsetAsync(row,pass+10,2048));
             PagedAttention op{pos,1,48,16,{table,2},{},{ids,2051},{},{},kv::Phase::decode,{}};
             const auto prior = store.stats();
-            const bool hit = store.resident_prefix(l,op,table.d_ptr);
+            const bool hit = store.resident_prefix(l,op,table.d_ptr,true);
             // cancel discards clean replicas before the retry.
             ASSERT_EQ(hit,pass==1 || pass==3);
-            if (!hit) store.attend(l,op,table.d_ptr,[](PagedAttention,float*) {});
+            if (!hit) store.attend(l,op,table.d_ptr,[](PagedAttention,float*) {},true);
+            store.capture_descriptors(table.d_ptr,position.d_ptr,nullptr);
             std::vector<kv::PageView> pages;
             table.download(pages); // models the router visibility join
             ASSERT_NE(pages[0].data,nullptr);

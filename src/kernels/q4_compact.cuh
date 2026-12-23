@@ -271,6 +271,24 @@ void pointed(blackwell::qwen4::PagedAttention op, float* scratch, cudaStream_t s
 }
 
 namespace blackwell::qwen4 {
+// The graph's position is validated on the host. Read only the live
+// descriptor prefix, one page per 16 rows. The kernel boundary publishes
+// the staged pointers before any attention block can dereference them.
+namespace {
+__global__ void stage_page_views(kv::PageView* table, const kv::PageView* mapped,
+                                 const int* position) {
+    const int count = 1+*position/16;
+    for (int i=blockDim.x*blockIdx.x+threadIdx.x; i<count; i+=blockDim.x*gridDim.x)
+        table[i] = mapped[i];
+}
+}
+
+cudaError_t decode_descriptors(kv::PageView* table, const kv::PageView* mapped,
+                               const int* position, cudaStream_t stream) {
+    stage_page_views<<<8,128,0,stream>>>(table,mapped,position);
+    return cudaGetLastError();
+}
+
 // Captured only with sparse BF16 pages. The table address is fixed but
 // the payloads are leased anew after each CPU page decision.
 void decode_pointed(PagedAttention op, float* scratch, const int* position, cudaStream_t stream) {

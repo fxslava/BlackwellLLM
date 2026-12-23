@@ -28,6 +28,8 @@ cudaError_t decode_qk(float*, const __nv_bfloat16*, int heads, const int* positi
 cudaError_t decode_indexer(Indexer, const int* position, bool pool, bool radix, cudaStream_t);
 cudaError_t decode_append(const float* k, const float* v, __nv_bfloat16* ring, int rows,
                           const int* position, cudaStream_t);
+cudaError_t decode_descriptors(kv::PageView* table, const kv::PageView* mapped,
+                               const int* position, cudaStream_t);
 void decode_pointed(PagedAttention, float* scratch, const int* position, cudaStream_t);
 }
 

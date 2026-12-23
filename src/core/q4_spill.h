@@ -87,6 +87,7 @@ class SpillStore {
     DeviceBuffer<unsigned char> ring_, fallback_;
     DeviceBuffer<float> scratch_{8720/sizeof(float)};
     PinnedHostPool dirty_, upload_, packed_, table_, ids_;
+    const kv::PageView* mapped_descriptors_ = nullptr;
     std::vector<Page> pages_;
     std::vector<Replica> owners_{size_t(max_slots)};
     std::vector<DeviceBuffer<unsigned char>> blocks_;
@@ -318,6 +319,11 @@ public:
           ring_(l_.dirty),fallback_(support),dirty_(l_.dirty),upload_(l_.upload),
           packed_(support),table_(l_.descriptor),ids_(size_t(slice)*ranks*sizeof(int)),
           pages_(layers*l_.pages),selected_(l_.pages) {
+        if (const char* flag = std::getenv("BW161_DESCRIPTOR"); flag && std::strcmp(flag,"1")==0) {
+            void* ptr = nullptr;
+            CUDA_CHECK_THROW(cudaHostGetDevicePointer(&ptr,table_.base(),0));
+            mapped_descriptors_ = static_cast<const kv::PageView*>(ptr);
+        }
         backing_.reserve((l_.pages+block-1)/block);
         blocks_.reserve(1+max_slots/block);
         demand_.reserve(l_.pages);
@@ -397,12 +403,22 @@ public:
         CUDA_CHECK_THROW(decode_append(k,v,base,l_.stride*page_rows,position,stream));
     }
 
+    // Graph address is immutable for the store lifetime. The owner writes
+    // this pinned table before attentionOut and joins its readers at the
+    // same router/readback fences that allow the asynchronous copy source
+    // to be reused. No wait changes and no graph updates on replay.
+    void capture_descriptors(kv::PageView* table, const int* position, cudaStream_t stream) {
+        if (mapped_descriptors_)
+            CUDA_CHECK_THROW(decode_descriptors(table,mapped_descriptors_,position,stream));
+    }
+
     // Mask-31 decode only. The previous layer's mapped router event has
     // joined every earlier attention reader, including any overflow gather
     // and transfer. No replica is restored or evicted here. Supply a superset
     // of valid page views, leaving the actual sparse IDs and reduction order
     // entirely on device. Traced selections always take the regular path.
-    bool resident_prefix(int layer, const PagedAttention& op, kv::PageView* table) {
+    bool resident_prefix(int layer, const PagedAttention& op, kv::PageView* table,
+                         bool attention_graph = false) {
         if (!active_ || sealed_ || layer<0 || layer>=layers || pending_>=0 ||
             trace_.is_open() || groups_.is_open() || op.phase!=kv::Phase::decode ||
             position_>=2048 || op.start!=position_ || op.tokens!=1 ||
@@ -430,7 +446,8 @@ public:
         }
         views[cutoff] = {active(layer,cutoff),1+position_%page_rows,kv::Format::bf16};
         const size_t size = op.pages.count*sizeof(kv::PageView);
-        CUDA_CHECK_THROW(cudaMemcpyAsync(table,views,size,cudaMemcpyHostToDevice,nullptr));
+        if (!attention_graph || !mapped_descriptors_)
+            CUDA_CHECK_THROW(cudaMemcpyAsync(table,views,size,cudaMemcpyHostToDevice,nullptr));
         t_.h2d += size;
         t_.peak_device = (std::max)(t_.peak_device,l_.dirty+size_t(used_)*bytes);
         return true;
@@ -470,7 +487,8 @@ public:
     }
 
     template<class Launch>
-    void attend(int layer, PagedAttention op, kv::PageView* table, Launch launch) {
+    void attend(int layer, PagedAttention op, kv::PageView* table, Launch launch,
+                bool attention_graph = false) {
         if (table!=op.pages.data || (pending_>=0 && pending_!=layer))
             throw std::logic_error("QSA RAM mismatched prediction or table");
         if (pending_>=0) {
@@ -528,7 +546,9 @@ public:
             t_.h2d += used;
         }
         const size_t size = op.pages.count*sizeof(kv::PageView);
-        CUDA_CHECK_THROW(cudaMemcpyAsync(table,views,size,cudaMemcpyHostToDevice,nullptr));
+        // Tiled overflow bypasses attentionOut and still needs its table.
+        if (!attention_graph || !mapped_descriptors_ || tiled)
+            CUDA_CHECK_THROW(cudaMemcpyAsync(table,views,size,cudaMemcpyHostToDevice,nullptr));
         t_.h2d += size;
         t_.peak_device = (std::max)(t_.peak_device,l_.dirty+size_t(used_)*bytes);
         op.sparse = true;
