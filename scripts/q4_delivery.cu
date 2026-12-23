@@ -306,4 +306,3 @@ int main(int argc,char** argv) {
         std::fprintf(stderr,"%s\n",e.what()); return 1;
     }
 }
-
