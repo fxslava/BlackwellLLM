@@ -1,5 +1,8 @@
 #include "q4_hybrid_cpu.h"
 #include "q4_cpu_detail.h"
+#include "q4_integer.h"
+#include <cstdlib>
+#include <string_view>
 #include "kernels/q4_wide.h"
 #include <algorithm>
 #include <atomic>
@@ -179,6 +182,16 @@ struct HybridTeam::Impl {
 
 HybridTeam::HybridTeam(size_t workers, bool affinity) {
     if (!workers || workers > 64) throw std::invalid_argument("Invalid hybrid worker count");
+    if (const auto* mode = std::getenv("BW161_INTEGER"); mode && *mode) {
+        static_assert(Nvfp4Record::raw == 1769496);
+        if (std::string_view(mode) == "packed")
+            throw std::invalid_argument("Offline packing requires an immutable bounded record set");
+        const auto* spin = std::getenv("BW161_SPIN");
+        if (spin && *spin && std::string_view(spin) != "1" && std::string_view(spin) != "0")
+            throw std::invalid_argument("BW161_SPIN expects 0 or 1");
+        integer_ = std::make_unique<IntegerTeam>(workers, affinity, spin && *spin == '1', mode);
+        return;
+    }
     if (resolve(Isa::native) != Isa::native)
         throw std::runtime_error("Hybrid experts require native AVX-512F/DQ support");
     impl_ = std::make_unique<Impl>(workers, affinity);
@@ -188,6 +201,10 @@ HybridTeam::~HybridTeam() = default;
 
 void HybridTeam::dispatch(std::span<const uint8_t* const> records,
                           const float* input, float* output, int layer) {
+    if (integer_) {
+        if (records.size() > Impl::limit) throw std::invalid_argument("Too many hybrid records");
+        return integer_->dispatch(records, input, output, layer);
+    }
     auto& p = *impl_;
     if (p.pending) throw std::logic_error("Previous hybrid batch was not consumed");
     if (!input || !output || !records.data() || records.empty() || records.size() > Impl::limit ||
@@ -217,10 +234,12 @@ void HybridTeam::dispatch(std::span<const uint8_t* const> records,
 }
 
 bool HybridTeam::ready() const noexcept {
+    if (integer_) return integer_->ready();
     return impl_->remaining.load(std::memory_order_acquire) == 0;
 }
 
 double HybridTeam::wait() {
+    if (integer_) return integer_->wait();
     auto& p = *impl_;
     if (!p.pending) throw std::logic_error("No outstanding hybrid batch");
     p.drain();

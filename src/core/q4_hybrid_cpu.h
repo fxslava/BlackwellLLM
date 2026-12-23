@@ -9,6 +9,7 @@ namespace blackwell::qwen4::cpu {
 
 // One outstanding batch. Serialise dispatch and wait, which may run on
 // different threads. Workers have no engine, CUDA or cache access.
+class IntegerTeam;
 class HybridTeam {
 public:
     explicit HybridTeam(size_t workers, bool affinity = false);
@@ -27,6 +28,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::unique_ptr<IntegerTeam> integer_;
 };
 
 } // namespace blackwell::qwen4::cpu
