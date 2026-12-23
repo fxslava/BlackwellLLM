@@ -9,6 +9,7 @@ namespace blackwell::qwen4::cpu {
 // Draft-only approximate arithmetic over immutable 1,769,496 byte NVFP4
 // records. No CUDA dependencies. A single producer dispatches 1..8 records,
 // then consumes with wait(); output holds n disjoint rows of 2048 floats.
+// Requires round-to-nearest-even, FTZ and DAZ off, as for q4_cpu.h.
 // The caller retains all buffers through completion. Zero workers runs inline.
 class IntegerTeam {
 public:
