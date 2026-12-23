@@ -21,7 +21,7 @@ class Continuous {
     };
     const int width;
     const bool advance;
-    const bool outside;
+    const bool outside, at_start;
     PinnedHostPool& host;
     Row* mapped=nullptr;
     Row* rows=static_cast<Row*>(host.base());
@@ -50,20 +50,23 @@ class Continuous {
         for (int l=start;l<stop;++l) {
             const bool attn=l%4==3;
             cudaGraphNode_t next;
-            if (!outside) {
-                CUDA_CHECK_THROW(cudaGraphAddEventWaitNode(&next,d.graph,prev ? &prev : nullptr,
-                                                           prev ? 1 : 0,ready[l].e));
+            auto publish=[&] {
+                if (advance || l>=38) return;
+                CUDA_CHECK_THROW(cudaGraphAddEventRecordNode(&next,d.graph,prev ? &prev : nullptr,
+                                                             prev ? 1 : 0,release[l].e));
                 prev=next;
                 ++total_nodes;
-            }
+            };
+            if (at_start) publish();
             child(l,Region::front,!attn);
             if (attn) {
                 child(l,kv==2 ? Region::attentionPool : Region::attention,true);
                 child(l,Region::attentionOut,false);
                 child(l,Region::after_attention,false);
             }
-            if (!advance && l<38) {
-                CUDA_CHECK_THROW(cudaGraphAddEventRecordNode(&next,d.graph,&prev,1,release[l].e));
+            if (!at_start) publish();
+            if (!outside) {
+                CUDA_CHECK_THROW(cudaGraphAddEventWaitNode(&next,d.graph,&prev,1,ready[l].e));
                 prev=next;
                 ++total_nodes;
             }
@@ -85,7 +88,8 @@ class Continuous {
     }
 public:
     Continuous(int n,PinnedHostPool& pool) : width(n), advance(Forecast::knob("BW18_ADVANCE",0,0,1)!=0),
-                                outside(Forecast::knob("BW18_OUTSIDE",0,0,1)!=0),host(pool) {
+                                outside(Forecast::knob("BW18_OUTSIDE",0,0,1)!=0),
+                                at_start(Forecast::knob("BW18_START",0,0,1)!=0),host(pool) {
         if (host.capacity()!=sizeof(Row)*layers) throw std::logic_error("Bad continuous host allocation");
         if ((!advance && width>2) || Forecast::option("BW161_DESCRIPTOR")!="1" ||
             Forecast::option("BW17_SCATTER")!="early")
@@ -125,8 +129,8 @@ public:
         }
         CUDA_CHECK_THROW(cudaStreamSynchronize(stream));
         const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-        std::fprintf(stderr,"[wave18-plan] width=%d advance=%d outside=%d graphs=%zu nodes=%zu pinned=%zu build_ms=%.4f\n",
-                     width,int(advance),int(outside),count_graphs,total_nodes,host.capacity(),ms);
+        std::fprintf(stderr,"[wave18-plan] width=%d advance=%d outside=%d start=%d graphs=%zu nodes=%zu pinned=%zu build_ms=%.4f\n",
+                     width,int(advance),int(outside),int(at_start),count_graphs,total_nodes,host.capacity(),ms);
     }
     void begin(bool prefix,int pos) {
         variant=prefix ? (pos%4==3 ? 2 : 1) : 0;
@@ -150,7 +154,10 @@ public:
             if (variant || l%4!=3) throw std::logic_error("Missing continuous window");
             join();
             submit(experts,l+1);
-            CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr,ready[l].e,0));
+            if (!advance && at_start && l<38) {
+                CUDA_CHECK_THROW(cudaEventRecord(release[l].e,nullptr));
+                submit(experts,l+3);
+            }
             ++singles;
             return false;
         }
@@ -170,13 +177,17 @@ public:
             CUDA_CHECK_THROW(cudaGraphLaunch(b.exec,compute));
         }
         end=b.end;
+        // Submit the next pair immediately while this graph is executing.
+        // Its release records throttle actual DMA on the transfer stream.
+        if (!advance) submit(experts,(std::min)(layers,end+2));
         ++launches;
         longest=(std::max)(longest,size_t(end-l));
         if (!l) join(); // next consumer is the PLE residual on the legacy FIFO
         return true;
     }
     void split_release(int layer) {
-        if (!advance && layer<38) CUDA_CHECK_THROW(cudaEventRecord(release[layer].e,nullptr));
+        if (!advance && !at_start && layer<38) CUDA_CHECK_THROW(cudaEventRecord(release[layer].e,nullptr));
+        CUDA_CHECK_THROW(cudaStreamWaitEvent(nullptr,ready[layer].e,0));
     }
     void drain() { CUDA_CHECK_THROW(cudaStreamSynchronize(compute)); }
     void validate(ExclusiveExperts& experts,std::stop_token stop) {

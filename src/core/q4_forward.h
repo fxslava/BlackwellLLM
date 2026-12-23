@@ -483,7 +483,7 @@ struct Step {
             check(moe::launch_mapped_top8(m.logits,m.ids,m.scores,
                 graphs->continuous() ? graphs->continuous()->mirror(layer) : graphs->mirror(),stream));
         else check(moe::launch_router_topk(m.logits,m.ids,m.scores,rows,256,8,stream));
-        if (graphs && graphs->fused(512)) {
+        if (graphs && graphs->fused(512) && !graphs->continuous()) {
             // Mirror the small-row arena layout in ffn. This status is
             // device-private until the input fence, independent of the
             // previous layer's mapped status awaiting host validation.
@@ -491,7 +491,6 @@ struct Step {
             tmp.take(H);
             auto* error = tmp.take<int>(ExclusiveExperts::batch_flags);
             auto view=experts.residency(layer);
-            if (graphs->continuous()) graphs->continuous()->bind(layer,view);
             if (residual_scatter(experts.scatter())) view.order=order;
             check(lookup_residency(view,decode_bank(x,tmp,error),m.ids,layer,stream));
         }
@@ -543,6 +542,16 @@ struct Step {
         const bool ahead = graphs && graphs->fused(256);
         const auto residents = [&](cudaStream_t stream) {
             auto view=experts.residency(layer);
+            if (auto* run=graphs->continuous()) {
+                // Lookup reads six embedded factors from each record. Keep it
+                // behind the DMA wait, even though its slot map is immutable.
+                auto scratch=tmp;
+                run->bind(layer,view);
+                view.order=scratch.take<int>(8);
+                scratch.take(H);
+                auto* error=scratch.take<int>(ExclusiveExperts::batch_flags);
+                check(lookup_residency(view,decode_bank(x,scratch,error),ids,layer,stream));
+            }
             check(run_delivery(view,stream));
             if ((layer<39 || graphs->continuous()) && experts.scatter()==ScatterPlacement::early) {
                 // Top-8 and its permutation are available in device scratch.
