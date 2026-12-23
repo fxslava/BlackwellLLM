@@ -343,12 +343,15 @@ __global__ void permute(const float* src, float* dst, const float* scores, const
     else dst[packed] = src[token];
 }
 
-template<bool Fused>
+template<bool Fused, bool Early>
 __global__ void decode_scatter(const float* down, const int* order, const float* scores,
                                float* routed, const int* early_error, int* invalid,
-                               float* shared, const float* scalar, float* result) {
+                               float* shared, const float* scalar, float* result, const int* resident_count) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (!i && *early_error) atomicExch(invalid,1);
+    if constexpr (!Early) {
+        if (!i && *early_error) atomicExch(invalid,1);
+    }
+    if ((resident_count && *resident_count==8)!=Early) return;
     float sum=0.f;
     // Match decode_scatter in q4_bank.inl, including every BF16 boundary.
     #pragma unroll
@@ -426,11 +429,16 @@ void scores(const float* logits, const int* ids, float* weights) {
 }
 void decode_residual(const float* down, const int* order, const float* scores, float* routed,
                      const int* early_error, int* invalid, float* shared, const float* scalar,
-                     float* result, bool fused, cudaStream_t stream) {
-    if (fused)
-        decode_scatter<true><<<H/256,256,0,stream>>>(down,order,scores,routed,early_error,invalid,shared,scalar,result);
+                     float* result, bool fused, cudaStream_t stream, const int* resident_count, bool early) {
+    if (early)
+        decode_scatter<true,true><<<H/256,256,0,stream>>>(down,order,scores,routed,nullptr,nullptr,
+                                                          shared,scalar,result,resident_count);
+    else if (fused)
+        decode_scatter<true,false><<<H/256,256,0,stream>>>(down,order,scores,routed,early_error,invalid,
+                                                           shared,scalar,result,resident_count);
     else
-        decode_scatter<false><<<H/256,256,0,stream>>>(down,order,scores,routed,early_error,invalid,shared,scalar,result);
+        decode_scatter<false,false><<<H/256,256,0,stream>>>(down,order,scores,routed,early_error,invalid,
+                                                            shared,scalar,result,nullptr);
 }
 void finish(const float* routed, float* shared, const float* scalar, float* result, bool native, int rows, cudaStream_t stream) {
     merge<<<rows*H/256,256,0,stream>>>(routed,shared,scalar,result,native);

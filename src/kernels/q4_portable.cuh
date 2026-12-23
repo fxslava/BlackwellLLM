@@ -28,8 +28,11 @@ void scatter_bf16(const float* row, const int* rank, const float* scores, float*
 void scores(const float* logits, const int* ids, float* weights);
 // Single GPU row. On the producer FIFO after every projection. In fused
 // mode the routed sum stays in registers and result receives the merge.
+// When resident_count is supplied, run once early for eight resident ranks
+// and once late for the complement. Only the late node touches status.
 void decode_residual(const float* down, const int* order, const float* scores, float* routed,
                      const int* early_error, int* invalid, float* shared, const float* scalar,
-                     float* result, bool fused, cudaStream_t stream);
+                     float* result, bool fused, cudaStream_t stream,
+                     const int* resident_count = nullptr, bool early = false);
 void finish(const float* routed, float* shared, const float* scalar, float* result, bool native = false, int rows = 1, cudaStream_t stream = nullptr);
 } // namespace blackwell::qwen4::portable

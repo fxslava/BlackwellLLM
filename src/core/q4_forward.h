@@ -539,7 +539,21 @@ struct Step {
         const bool gpu_hits = graphs && graphs->fused(512);
         const bool ahead = graphs && graphs->fused(256);
         const auto residents = [&](cudaStream_t stream) {
-            check(run_delivery(experts.residency(layer),stream));
+            auto view=experts.residency(layer);
+            check(run_delivery(view,stream));
+            if (layer<39 && experts.scatter()==ScatterPlacement::early) {
+                // Top-8 and its permutation are available in device scratch.
+                // All-hit groups can provisionally finish in this graph.
+                // Mapped status still belongs to the previous group here.
+                auto scratch=tmp;
+                const auto* order=scratch.take<int>(8);
+                scratch.take(H);
+                auto* error=scratch.take<int>(ExclusiveExperts::batch_flags);
+                const auto bank=decode_bank(x,scratch,error);
+                portable::decode_residual(bank.down,order,scores,routed,nullptr,nullptr,
+                                          shared,scalar,result,true,stream,&view.group->count,true);
+                check(cudaGetLastError());
+            }
         };
         auto* wave=gpu_hits ? experts.wave16() : nullptr;
         const bool host_route=wave && wave->routing;
@@ -793,11 +807,14 @@ inline const float* forward_tile(std::span<const uint32_t> tokens, int p, Decode
             layout.take(H);
             auto* error=layout.take<int>(ExclusiveExperts::batch_flags);
             const auto bank=Step::decode_bank(mixed,layout,error);
+            // The producer graph has not run the next residency lookup yet.
+            // In early mode only misses still need the fused merge here.
+            const int* count=mode==ScatterPlacement::early ? &experts.residency().group->count : nullptr;
             portable::decode_residual(bank.down,order,m.scores,m.routed,error,experts.mapped_status(),
-                                      m.shared,m.scalar,block,mode==ScatterPlacement::fused,stream);
+                                      m.shared,m.scalar,block,mode!=ScatterPlacement::graph,stream,count);
             check(cudaGetLastError());
         }
-        if (!deferred || mode!=ScatterPlacement::fused) {
+        if (!deferred || mode==ScatterPlacement::graph) {
             portable::finish(m.routed,m.shared,m.scalar,block,true,1,stream);
             check(cudaGetLastError());
         }

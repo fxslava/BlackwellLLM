@@ -146,9 +146,9 @@ cudaError_t run_residents(const BankGroup* group, cudaStream_t stream) noexcept;
 // be followed by its complementary terminal launch, or drained and discarded
 // on cancellation. A full terminal launch needs no resident phase. The caller
 // retains the stream and all records and scratch until the stream drains.
-enum class ScatterPlacement { expert, s7, trim, graph, fused };
+enum class ScatterPlacement { expert, s7, trim, graph, fused, early };
 inline bool residual_scatter(ScatterPlacement mode) {
-    return mode==ScatterPlacement::graph || mode==ScatterPlacement::fused;
+    return mode==ScatterPlacement::graph || mode==ScatterPlacement::fused || mode==ScatterPlacement::early;
 }
 class NativeExpertGraphs {
     static constexpr int n = BankGroup::capacity;

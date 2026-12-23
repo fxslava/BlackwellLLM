@@ -177,6 +177,7 @@ public:
             else if (placement=="trim") batch_->scatter=ScatterPlacement::trim;
             else if (placement=="graph") batch_->scatter=ScatterPlacement::graph;
             else if (placement=="fused") batch_->scatter=ScatterPlacement::fused;
+            else if (placement=="early") batch_->scatter=ScatterPlacement::early;
             else throw std::invalid_argument("Invalid BW17_SCATTER");
             std::fprintf(stderr,"[scatter] placement=%s updates=0\n",placement.c_str());
         }
